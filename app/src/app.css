@@ -1,0 +1,70 @@
+@import "@fontsource-variable/geist";
+@import "@fontsource-variable/geist-mono";
+
+:root {
+  --bg: #0d0e10;
+  --panel: #15171a;
+  --well: #0a0b0d;
+  --line: #24272c;
+  --text: #e9e7e2;
+  --muted: #8b8e94;
+  --accent: #ff6a2b;
+  --accent-ink: #160803;
+  --danger: #ff5a5a;
+
+  --radius: 10px;          /* panels */
+  --radius-sm: 6px;        /* inputs, rows */
+  --pill: 999px;           /* toggles and chips */
+  --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+  --sans: "Geist Variable", system-ui, sans-serif;
+  --mono: "Geist Mono Variable", ui-monospace, monospace;
+
+  color-scheme: dark;
+  font-family: var(--sans);
+  font-size: 14px;
+  line-height: 1.45;
+  color: var(--text);
+  background: var(--bg);
+  -webkit-font-smoothing: antialiased;
+  font-feature-settings: "ss01", "cv11";
+}
+:root[data-mode="light"] { color-scheme: light; }
+
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; overflow: hidden; background: var(--bg); }
+button, input, select { font: inherit; color: inherit; }
+button { cursor: pointer; }
+::selection { background: color-mix(in oklab, var(--accent) 35%, transparent); }
+
+.mono { font-family: var(--mono); font-variant-numeric: tabular-nums; letter-spacing: -0.01em; }
+.muted { color: var(--muted); }
+
+/* Buttons: one shape system. Rows and inputs 6px, panels 10px, toggles pill. */
+.btn {
+  display: inline-flex; align-items: center; gap: 8px;
+  height: 34px; padding: 0 14px; border-radius: var(--radius-sm);
+  border: 1px solid var(--line); background: var(--panel);
+  transition: border-color 120ms var(--ease-out), background 120ms var(--ease-out);
+  white-space: nowrap;
+}
+.btn:hover { border-color: color-mix(in oklab, var(--text) 30%, var(--line)); }
+.btn:active { transform: translateY(1px); }
+.btn.primary { background: var(--accent); color: var(--accent-ink); border-color: transparent; font-weight: 600; }
+.btn.primary:hover { background: color-mix(in oklab, var(--accent) 88%, var(--text)); }
+.btn:disabled { opacity: 0.45; cursor: default; transform: none; }
+.btn.ghost { background: transparent; }
+
+.input {
+  height: 34px; padding: 0 12px; border-radius: var(--radius-sm);
+  border: 1px solid var(--line); background: var(--well); outline: none;
+}
+.input:focus-visible, .btn:focus-visible, button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.input::placeholder { color: color-mix(in oklab, var(--muted) 85%, var(--bg)); }
+
+.label { font-size: 12px; color: var(--muted); }
+.h1 { font-size: 22px; font-weight: 600; letter-spacing: -0.02em; margin: 0; }
+.h2 { font-size: 15px; font-weight: 600; letter-spacing: -0.01em; margin: 0; }
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { transition-duration: 0ms !important; animation-duration: 0ms !important; }
+}

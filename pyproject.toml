@@ -1,0 +1,35 @@
+[project]
+name = "mydj"
+version = "0.1.0"
+description = "AI DJ mixing engine: analyses local tracks and renders beatmatched, phrase-aware transitions."
+requires-python = ">=3.12,<3.13"
+license = "MIT"
+dependencies = [
+    "numpy>=1.26",
+    "scipy>=1.13",
+    "librosa>=0.10.2",
+    "soundfile>=0.12",
+    "pyloudnorm>=0.1.1",
+    "pedalboard>=0.9.16",
+    "torch>=2.3",
+    "beat-this>=0.1",
+    "demucs>=4.0.1",
+    "imageio-ffmpeg>=0.5",
+]
+
+[project.scripts]
+mydj = "mydj.cli:main"
+
+[build-system]
+requires = ["uv_build>=0.12.23,<0.13.0"]
+build-backend = "uv_build"
+
+# CPU build of PyTorch for now: beat tracking is fast enough on CPU and the
+# CUDA wheels are several GB. Switch to a CUDA index when stem separation lands.
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[tool.uv.sources]
+torch = { index = "pytorch-cpu" }

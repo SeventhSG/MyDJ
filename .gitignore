@@ -1,0 +1,33 @@
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+*.nbc
+*.nbi
+
+# Build output
+app/src-tauri/target/
+app/src-tauri/gen/schemas/
+
+# Audio: renders of real songs are copyrighted, never commit them
+mixes/
+_eval/
+*.wav
+*.mp3
+*.flac
+*.m4a
+*.ogg
+
+# Local backups, logs and scratch
+_backup/
+*.log
+*.err
+overnight.*
+
+# Secrets
+.env
+.env.*
+!.env.example
+
+# uv.exe copied in by tools/build-release.ps1
+app/src-tauri/bin/

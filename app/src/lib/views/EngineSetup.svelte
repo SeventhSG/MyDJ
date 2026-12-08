@@ -1,0 +1,39 @@
+<script lang="ts">
+  // First start on a new PC: the engine downloads Python and its AI libraries once.
+  import { app } from "../state.svelte";
+  import Logo from "../ui/Logo.svelte";
+
+  const failed = $derived(app.engineSetup?.stage === "failed");
+</script>
+
+<div class="scrim" role="dialog" aria-modal="true" aria-label="Setting up MyDJ">
+  <div class="card">
+    <div class="mark"><Logo size={44} /></div>
+    {#if failed}
+      <h2>The setup did not finish</h2>
+      <p class="muted">{app.engineSetup?.line}</p>
+      <p class="muted">Close MyDJ and open it again to pick up where it stopped.</p>
+    {:else}
+      <h2>Setting up MyDJ</h2>
+      <p class="muted">
+        One time only. MyDJ is downloading its own copy of Python and the AI libraries that listen to your songs.
+        Depending on your connection this takes a few minutes or more. Keep the app open.
+      </p>
+      <div class="pbar" aria-hidden="true"><div></div></div>
+      <p class="line mono">{app.engineSetup?.line}</p>
+    {/if}
+  </div>
+</div>
+
+<style>
+  .scrim { position: fixed; inset: 0; z-index: 40; display: grid; place-items: center; background: var(--bg); }
+  .card { width: min(480px, calc(100vw - 48px)); display: grid; gap: 14px; justify-items: start; }
+  .mark { color: var(--accent); margin-bottom: 6px; }
+  h2 { margin: 0; font-size: 22px; font-weight: 600; letter-spacing: -0.02em; }
+  p { margin: 0; line-height: 1.5; }
+  .line { font-size: 12px; color: var(--muted); min-height: 1.5em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; }
+  .pbar { width: 100%; height: 4px; border-radius: 2px; background: var(--well); overflow: hidden; }
+  .pbar div { width: 30%; height: 100%; background: var(--accent); animation: slide 1.4s ease-in-out infinite; }
+  @keyframes slide { from { transform: translateX(-100%); } to { transform: translateX(340%); } }
+  @media (prefers-reduced-motion: reduce) { .pbar div { animation: none; width: 100%; opacity: 0.4; } }
+</style>

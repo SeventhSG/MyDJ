@@ -1,0 +1,947 @@
+"""The AI side of the MyDJ app: a sidecar process the Rust core talks to over stdin/stdout.
+
+Protocol: one JSON object per line.
+  in   {"id": 7, "cmd": "set.plan", "args": {...}}
+  out  {"id": 7, "ok": true, "result": {...}}  or  {"id": 7, "ok": false, "error": "..."}
+  out  {"event": "progress", "data": {...}}   (unsolicited)
+
+Live playback: every deck of the planned set is rendered once, ahead of time, into a disk
+cache (raw float32, memory mapped). Chunks of the master are summed from those decks and
+limited, which takes milliseconds, and handed to the Rust core as files. The core reports
+the play position; the streamer keeps CHUNK_AHEAD seconds rendered in front of it.
+
+A request plays after the next song, so the song that is playing never changes under the
+listener (that is also how a DJ takes requests).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import queue
+import sys
+import threading
+import time
+import traceback
+from pathlib import Path
+
+import numpy as np
+
+CHUNK_S = 10.0           # seconds per chunk handed to the player
+AHEAD_S = 40.0           # keep this much audio rendered ahead of the play head
+WARMUP_S = 0.5           # limiter context rendered before each chunk
+
+
+def cache_root() -> Path:
+    return Path(os.getenv("LOCALAPPDATA", Path.home())) / "MyDJ" / "live"
+
+
+LIVE_CAP = 2 * 1024 ** 3     # rendered decks kept on disk at most (oldest go first)
+
+
+def cap_cache(keep: set[Path] = frozenset(), cap: int = LIVE_CAP) -> int:
+    """Delete the oldest rendered decks until the cache is under the cap. Decks in `keep` (the
+    playing set) always stay. Returns how many bytes were freed."""
+    files = []
+    for f in cache_root().glob("*.f32"):
+        try:
+            st = f.stat()
+            files.append((st.st_mtime, st.st_size, f))
+        except OSError:
+            pass
+    total = sum(sz for _, sz, _ in files)
+    freed = 0
+    for _, sz, f in sorted(files):
+        if total - freed <= cap:
+            break
+        if f in keep:
+            continue
+        try:
+            f.unlink()
+            f.with_suffix(".json").unlink(missing_ok=True)
+            freed += sz
+        except OSError:
+            pass
+    return freed
+
+
+class Out:
+    """Thread-safe JSON-lines writer on the real stdout. Library prints go to stderr."""
+
+    def __init__(self, stream):
+        self.stream = stream
+        self.lock = threading.Lock()
+
+    def send(self, obj: dict) -> None:
+        line = json.dumps(obj, default=_jsonable)   # ASCII escapes: safe on any console encoding
+        with self.lock:
+            self.stream.write(line + "\n")
+            self.stream.flush()
+
+    def event(self, name: str, **data) -> None:
+        self.send({"event": name, "data": data})
+
+
+def _jsonable(o):
+    if isinstance(o, (np.floating, np.integer)):
+        return o.item()
+    if isinstance(o, np.ndarray):
+        return o.tolist()
+    if isinstance(o, Path):
+        return str(o)
+    raise TypeError(type(o).__name__)
+
+
+# --------------------------------------------------------------------------- the session
+
+RENDER_SLOTS = 3   # decks rendering at once (each needs a few hundred MB)
+BG_WORKERS = 2     # of those, background workers; the rest is kept for jumps
+
+
+class Session:
+    def __init__(self, out: Out):
+        self.out = out
+        self.compute = threading.Lock()          # one heavy job at a time (memory)
+        self.tracks: dict[str, object] = {}      # path -> TrackAnalysis
+        self.ctx: dict[str, object] = {}         # path -> TrackContext
+        self.order: list[str] = []               # paths of the set, in play order
+        self.mood = "normal"
+        self.mix = None
+        self.deck_files: dict[int, tuple[Path, int, int]] = {}   # deck -> (file, start sample, frames)
+        self.play_t = 0.0                        # seconds, reported by the player
+        self.next_chunk_t = 0.0
+        self.streaming = False
+        self.stream_gen = 0
+        self.lock = threading.RLock()            # session state
+        # Decks render in parallel (up to RENDER_SLOTS at once, never the same deck twice). The
+        # background renderer uses BG_WORKERS of the slots, so a jump always finds one free.
+        self.render_slots = threading.Semaphore(RENDER_SLOTS)
+        self.deck_locks: dict[int, threading.Lock] = {}
+        self.in_progress: set[int] = set()
+        self._bg: list[threading.Thread] | None = None  # background renderers for the whole set
+        self._bg_wake = threading.Event()
+        self._bg_failed: dict[int, int] = {}
+        self.started_at = 0.0
+        self._append_q: list[str] = []           # songs to add to the end of the playing set
+        self._appender: threading.Thread | None = None
+        self._fp_memo: dict[tuple, str] = {}     # (path, size, mtime) -> audio fingerprint
+        self._learn_q: list[str] = []            # library songs to learn while the app is idle
+        self._learn_wake = threading.Event()
+        self._learner: threading.Thread | None = None
+        self._plans: dict = {}                   # planned moves of the playing set, reused on replans
+        self.genres: dict[str, str] = {}         # path -> genre, from the library's playlists
+        self._watch_mtimes: dict[str, float] = {}
+        cache_root().mkdir(parents=True, exist_ok=True)
+        # Rendered decks are raw audio (about 60 MB a song) and take seconds to redo:
+        # keep only the last day's, so the cache never fills the disk.
+        old = time.time() - 24 * 3600
+        for f in cache_root().iterdir():
+            try:
+                # Chunks are handed to the player once and deleted by it; any left over belong to
+                # a stream that no longer exists.
+                if f.is_file() and (f.name.startswith("chunk_") or f.stat().st_mtime < old):
+                    f.unlink()
+            except OSError:
+                pass
+        cap_cache()
+
+    # ---- library
+
+    def analyze(self, paths: list[str]) -> list[dict]:
+        from .analysis import analyze_file
+        from .planner_vocal import load_context
+
+        out = []
+        for i, p in enumerate(paths):
+            self.out.event("progress", task="analyze", i=i, n=len(paths), path=p)
+            try:
+                with self.compute:
+                    ta = self.tracks.get(p) or analyze_file(p)
+                    self.tracks[p] = ta
+                    if p not in self.ctx:
+                        self.ctx[p] = load_context(ta)
+                out.append(track_info(ta))
+            except Exception as e:  # noqa: BLE001 - one bad file must not stop the library
+                out.append({"path": p, "error": str(e)})
+        self.out.event("progress", task="analyze", i=len(paths), n=len(paths), path=None)
+        return out
+
+    def learn_later(self, paths: list[str]) -> None:
+        """Queue library songs to analyse in the background, so a set made from them later
+        preps in seconds. Runs only while nothing plays or renders, one song at a time."""
+        with self.lock:
+            known = set(self._learn_q)
+            self._learn_q += [p for p in paths if p not in self.ctx and p not in known]
+            if self._learner is None or not self._learner.is_alive():
+                self._learner = threading.Thread(target=self._learn_loop, daemon=True, name="learn")
+                self._learner.start()
+        self._learn_wake.set()
+
+    def prune_cache(self, folders: list[str], files: list[str]) -> int:
+        """Delete the vocal stems and analysis of songs no longer in the library. Skipped when
+        a library folder is missing (an unplugged drive is not a removed song) or nothing was
+        found. Songs in the playing set are always kept. Returns how many files were deleted."""
+        from .analysis import fingerprint
+        from .stems import stems_dir
+
+        if not files or not all(Path(f).is_dir() for f in folders):
+            return 0
+        # A song taken out of the library may come back (a folder removed by mistake, a playlist
+        # moved): its stems took minutes of GPU time, so only files untouched for a month go.
+        old = time.time() - 30 * 24 * 3600
+        keep: set[str] = set()
+        with self.lock:
+            paths = set(files) | set(self.order)
+        for p in paths:
+            try:
+                st = Path(p).stat()
+                k = (p, st.st_size, st.st_mtime)
+                if k not in self._fp_memo:
+                    self._fp_memo[k] = fingerprint(Path(p).resolve())
+                keep.add(self._fp_memo[k])
+            except OSError:
+                pass
+        if not keep:
+            return 0
+        gone = 0
+        ana = Path(os.getenv("LOCALAPPDATA", Path.home())) / "MyDJ" / "analysis"
+        for d in (stems_dir(), ana):
+            if not d.is_dir():
+                continue
+            for f in d.iterdir():
+                fp = f.name.split("_")[0].split(".")[0]
+                if len(fp) == 32 and fp not in keep:
+                    try:
+                        if f.stat().st_mtime > old:
+                            continue
+                        f.unlink()
+                        gone += 1
+                    except OSError:
+                        pass
+        return gone
+
+    def _prefetch_next(self, current: str) -> None:
+        """Split the next queued song's vocals on the GPU while the CPU analyses this one, so
+        the graphics card works steadily instead of in bursts."""
+        from . import stems
+
+        with self.lock:
+            q = [p for p in self._learn_q if p != current]
+            nxt = q[0] if q else None
+            busy = getattr(self, "_prefetch", None)
+        if nxt is None or (busy is not None and busy.is_alive()):
+            return
+        try:
+            if stems.vocals_path(nxt).exists():
+                return
+        except OSError:
+            return
+
+        def run():
+            try:
+                stems.separate_vocals(nxt)
+            except Exception:  # noqa: BLE001 - the learner retries it in order
+                pass
+
+        self._prefetch = threading.Thread(target=run, daemon=True, name="prefetch")
+        self._prefetch.start()
+
+    def _idle(self) -> bool:
+        return not self.streaming and not self.in_progress
+
+    def _learn_loop(self) -> None:
+        from .analysis import analyze_file
+        from .planner_vocal import load_context
+
+        while True:
+            with self.lock:
+                self._learn_q = [p for p in self._learn_q if p not in self.ctx]
+                p = self._learn_q[0] if self._learn_q else None
+            if p is None:
+                self._learn_wake.clear()
+                self._learn_wake.wait(60)
+                continue
+            if not self._idle() or not self.compute.acquire(blocking=False):
+                time.sleep(2)                    # the user comes first
+                continue
+            self._prefetch_next(p)
+            try:
+                ta = self.tracks.get(p) or analyze_file(p)
+                self.tracks[p] = ta
+                self.ctx[p] = load_context(ta)   # includes the vocal split, the slow part
+            except Exception:  # noqa: BLE001 - a bad file is reported when it is used
+                pass
+            finally:
+                self.compute.release()
+                with self.lock:
+                    if p in self._learn_q:
+                        self._learn_q.remove(p)
+                    left = len(self._learn_q)
+            self.out.event("progress", task="learn", left=left)
+
+    # ---- planning
+
+    def _genres(self, order: list[str]) -> list[str]:
+        return [self.genres.get(p, "") for p in order]
+
+    def plan(self, paths: list[str], mood: str, keep_order: bool, genres: dict | None = None) -> dict:
+        from .livemix import build_live_mix, plan_order
+
+        # Learn just enough to start (songs already learned count); the rest joins the set in
+        # the background while it plays, so a big playlist never blocks the start.
+        START_WITH = 4
+        pending = [p for p in paths if p not in self.ctx]
+        ready_n = len(paths) - len(pending)
+        self.analyze(pending[:max(0, min(START_WITH, len(paths)) - ready_n)])
+        later = [p for p in paths if p not in self.ctx]
+        paths = [p for p in paths if p in self.ctx]
+        if len(paths) < 2:
+            self.analyze(later[:2])
+            later = [p for p in later if p not in self.ctx]
+            paths = [p for p in paths if p in self.ctx] + [p for p in self.ctx if p in later]
+            if len(paths) < 2:
+                raise ValueError("A set needs at least two songs that analysed cleanly.")
+        if genres is not None:
+            self.genres = {str(k): str(v) for k, v in genres.items() if v}
+        with self.compute:
+            tracks = [self.tracks[p] for p in paths]
+            ctx = [self.ctx[p] for p in paths]
+            if not keep_order:
+                idx = plan_order(tracks, ctx, mood, log=lambda *_: None, genres=self._genres(paths))
+                tracks, ctx, paths = [tracks[i] for i in idx], [ctx[i] for i in idx], [paths[i] for i in idx]
+            self._plans = {}
+            mix = build_live_mix(tracks, ctx, mood, reuse=self._plans, genres=self._genres(paths))
+        with self.lock:
+            self.order, self.mood = paths, mood
+            self._adopt(mix)
+        self.prerender(0, 2)
+        if later:
+            self.append_later(later)
+        return {**timeline(self.mix, self.ctx), "pending": len(later)}
+
+    def append_later(self, paths: list[str]) -> int:
+        """Queue songs for the end of the playing set; each is learned, then added on its own,
+        so a party set can grow forever. Returns how many are waiting."""
+        with self.lock:
+            if self.mix is None:
+                raise ValueError("No set is playing.")
+            have = set(self.order) | set(self._append_q)
+            self._append_q += [p for p in paths if p not in have]
+            n = len(self._append_q)
+            if self._appender is None or not self._appender.is_alive():
+                self._appender = threading.Thread(target=self._append_loop, daemon=True, name="append")
+                self._appender.start()
+        return n
+
+    def _append_loop(self) -> None:
+        from .livemix import build_live_mix
+
+        while True:
+            with self.lock:
+                if not self._append_q or self.mix is None:
+                    self._append_q.clear()
+                    return
+                path = self._append_q[0]
+            try:
+                if path not in self.ctx:
+                    self.analyze([path])
+                if path in self.ctx:
+                    with self.lock:
+                        order = [p for p in self.order if p != path] + [path]
+                        tracks, ctx, mood = [self.tracks[p] for p in order], [self.ctx[p] for p in order], self.mood
+                    with self.compute:
+                        mix = build_live_mix(tracks, ctx, mood, reuse=self._plans, genres=self._genres(order))
+                    with self.lock:
+                        self.order = order
+                        self._adopt(mix)
+                        tl = timeline(self.mix, self.ctx)
+                        cur = max([i for i, d in enumerate(self.mix.decks) if d.g_start <= self.play_t] or [0])
+                    self.prerender(cur, 3)
+                    self.out.event("timeline", **tl)
+            except Exception as e:  # noqa: BLE001 - one bad file must not stop the rest
+                self.out.event("progress", task="append_failed", path=path, error=str(e))
+            finally:
+                with self.lock:
+                    if path in self._append_q:
+                        self._append_q.remove(path)
+                    left = len(self._append_q)
+            self.out.event("progress", task="append", left=left)
+
+    REQUEST_LEAD_S = 75.0   # time a requested song needs before it plays: replan and render
+
+    def request(self, path: str) -> dict:
+        """Put a song in the set after the next one, or later if it could not be ready in time,
+        and replan from there."""
+        from .livemix import build_live_mix
+
+        if path not in self.ctx:
+            self.analyze([path])
+        with self.lock:
+            if self.mix is None:
+                raise ValueError("No set is playing.")
+            now = self.play_t
+            cur = max([i for i, d in enumerate(self.mix.decks) if d.g_start <= now] or [0])
+            nxt = cur + 1
+            # Locked: the playing song and the next one once it is close (its audio is rendered
+            # or rendering now). A request never changes those, or the music would stall.
+            if nxt < len(self.mix.decks) and self.mix.decks[nxt].g_start - now < self.REQUEST_LEAD_S:
+                nxt += 1
+            if path in self.order[: nxt + 1]:
+                # Already playing or coming up next: nothing to move.
+                return {**timeline(self.mix, self.ctx), "request": {"after": self.order.index(path) - cur}}
+            order = [p for p in self.order if p != path]
+            at = min(nxt + 1, len(order))
+            # Its slot starts when the song now at that slot starts; push it back a song at a
+            # time until there is enough lead to render it (learning it was done above).
+            decks = self.mix.decks
+            while at < len(order) and at < len(decks) and decks[at].g_start - now < self.REQUEST_LEAD_S:
+                at += 1
+            after = at - cur                     # 1 = right after the playing song
+            order.insert(at, path)
+            tracks, ctx = [self.tracks[p] for p in order], [self.ctx[p] for p in order]
+            mood = self.mood
+        with self.compute:
+            mix = build_live_mix(tracks, ctx, mood, reuse=self._plans, genres=self._genres(order))
+        with self.lock:
+            self.order = order
+            self._adopt(mix)
+        cur = max([i for i, d in enumerate(self.mix.decks) if d.g_start <= self.play_t] or [0])
+        self.prerender(cur, 3)
+        return {**timeline(self.mix, self.ctx), "request": {"after": after}}
+
+    def clear(self) -> None:
+        """Take everything off the decks: stop the music, forget the set and the songs waiting to
+        join it. Learned songs and rendered audio stay cached."""
+        self.stop_stream()
+        with self.lock:
+            self.mix = None
+            self.order = []
+            self.deck_files = {}
+            self._append_q.clear()
+            self._plans = {}
+            self._bg_failed = {}
+            self.play_t = 0.0
+
+    def _adopt(self, mix) -> None:
+        """Take a new plan; keep rendered decks whose plan did not change."""
+        self._bg_failed = {}
+        old = {k: v for k, v in self.deck_files.items()}
+        self.mix = mix
+        self.deck_files = {}
+        for i, d in enumerate(mix.decks):
+            f = deck_file(d)
+            if f.exists() and f.with_suffix(".json").exists():
+                try:
+                    self.deck_files[i] = _deck_meta(f, d)
+                except (OSError, ValueError, KeyError):
+                    pass
+        for f, _, _ in old.values():
+            if f not in [v[0] for v in self.deck_files.values()]:
+                f.unlink(missing_ok=True)
+                f.with_suffix(".json").unlink(missing_ok=True)
+
+    # ---- rendering
+
+    def prerender(self, *_ignored) -> None:
+        """Wake the background renderer: it renders the whole set, nearest to the play position first."""
+        with self.lock:
+            self._bg = [t for t in (self._bg or []) if t.is_alive()]
+            while len(self._bg) < BG_WORKERS:
+                t = threading.Thread(target=self._render_all, name=f"render-{len(self._bg)}", daemon=True)
+                t.start()
+                self._bg.append(t)
+        self._bg_wake.set()
+
+    def _next_to_render(self) -> int | None:
+        """The unrendered deck to do next: the one playing at play_t, then the ones after it, then earlier ones."""
+        with self.lock:
+            if self.mix is None:
+                return None
+            decks = self.mix.decks
+            cur = max([i for i, d in enumerate(decks) if d.g_start <= self.play_t] or [0])
+            order = list(range(cur, len(decks))) + list(range(cur - 1, -1, -1))
+            for i in order:
+                if i not in self.deck_files and i not in self.in_progress and self._bg_failed.get(i, 0) < 2:
+                    return i
+        return None
+
+    def _render_all(self) -> None:
+        while True:
+            self._bg_wake.clear()
+            i = self._next_to_render()
+            if i is None:
+                self._bg_wake.wait()
+                continue
+            try:
+                self.render_deck(i)
+            except Exception as e:  # the stream also renders on demand; keep going with the rest
+                print(f"background render {i} failed: {e}", file=sys.stderr)
+                self._bg_failed[i] = self._bg_failed.get(i, 0) + 1
+                time.sleep(2)
+
+    def render_deck(self, i: int) -> None:
+        with self.lock:
+            lk = self.deck_locks.setdefault(i, threading.Lock())
+            self.in_progress.add(i)
+        try:
+            with lk:
+                self._render_deck(i)
+        finally:
+            with self.lock:
+                self.in_progress.discard(i)
+        with self.lock:
+            ready = sorted(self.deck_files)
+        self.out.event("progress", task="rendered", deck=i, ready=ready)
+
+    def _render_deck(self, i: int) -> None:
+        from .render import SR, Mix, iter_parts
+
+        with self.lock:
+            if i in self.deck_files or self.mix is None or i >= len(self.mix.decks):
+                return
+            d = self.mix.decks[i]
+        f = deck_file(d)
+        if not f.exists():
+            self.out.event("progress", task="render", deck=i, title=d.ta.title)
+            with self.render_slots:
+                parts = list(iter_parts(Mix([d], []), progress=lambda *_: None))
+            spans = [(p.start, p.start + p.instrumental.shape[1]) for p in parts]
+            spans += [(p.echo[0], p.echo[0] + p.echo[1].shape[1]) for p in parts if p.echo]
+            s0, s1 = min(a for a, _ in spans), max(b for _, b in spans)
+            _check_vocals(d, parts)
+            y = np.zeros((s1 - s0, 2), dtype=np.float32)
+            for p in parts:
+                n = p.instrumental.shape[1]
+                y[p.start - s0:p.start - s0 + n] += (p.instrumental + p.vocals).T
+                if p.echo:
+                    e0, e = p.echo
+                    y[e0 - s0:e0 - s0 + e.shape[1]] += e.T
+            tmp = f.with_suffix(".tmp")
+            y.tofile(tmp)
+            tmp.replace(f)
+            g0 = int(round(float(d.g_start) * SR))
+            f.with_suffix(".json").write_text(json.dumps({"start_rel": s0 - g0, "frames": len(y)}), encoding="utf-8")
+        with self.lock:
+            if self.mix is not None and i < len(self.mix.decks) and self.mix.decks[i] is d:
+                self.deck_files[i] = _deck_meta(f, d)
+            keep = {v[0] for v in self.deck_files.values()}
+        cap_cache(keep)
+
+    def chunk(self, t0: float, t1: float) -> np.ndarray:
+        """Master audio for [t0, t1), limited, from the cached decks."""
+        from .render import SR, limit
+
+        a0, a1 = int(round((t0 - WARMUP_S) * SR)), int(round(t1 * SR))
+        out = np.zeros((a1 - a0, 2), dtype=np.float32)
+        with self.lock:
+            metas = dict(self.deck_files)
+            decks = list(self.mix.decks)
+        for i, d in enumerate(decks):
+            if d.t_last + 1 < t0 - WARMUP_S or d.g_start - 1 > t1:
+                continue
+            if i not in metas:
+                raise RuntimeError(f"deck {i} not rendered")
+            f, s0, n = metas[i]
+            lo, hi = max(a0, s0), min(a1, s0 + n)
+            if hi <= lo:
+                continue
+            mm = np.memmap(f, dtype=np.float32, mode="r", shape=(n, 2))
+            out[lo - a0:hi - a0] += mm[lo - s0:hi - s0]
+            del mm
+        y = limit(out.T).T
+        return np.ascontiguousarray(y[int(round(WARMUP_S * SR)):])
+
+    # ---- streaming
+
+    def start_stream(self, from_t: float) -> None:
+        with self.lock:
+            self.stream_gen += 1
+            self.play_t = from_t
+            self.started_at = time.time()
+            self.next_chunk_t = from_t
+            self.streaming = True
+            gen = self.stream_gen
+        threading.Thread(target=self._stream, args=(gen,), daemon=True).start()
+        self.prerender()  # a jump reprioritises the background renderer around the new spot
+
+    def stop_stream(self) -> None:
+        with self.lock:
+            self.streaming = False
+            self.stream_gen += 1
+
+    def _decks_needed(self, t0: float, t1: float) -> list[int]:
+        return [i for i, d in enumerate(self.mix.decks) if not (d.t_last + 1 < t0 - WARMUP_S or d.g_start - 1 > t1)]
+
+    def _stream(self, gen: int) -> None:
+        from .render import SR
+
+        try:
+            while True:
+                with self.lock:
+                    if not self.streaming or gen != self.stream_gen:
+                        return
+                    t0, play, end = self.next_chunk_t, self.play_t, self.mix.duration
+                if t0 >= end:
+                    self.out.event("stream_end", t=end)
+                    return
+                if t0 > play + AHEAD_S:
+                    # Ahead enough: use the time to render the next decks.
+                    with self.lock:
+                        todo = [i for i in self._decks_needed(play, play + AHEAD_S + 240) if i not in self.deck_files]
+                    if todo:
+                        self.render_deck(todo[0])
+                    else:
+                        time.sleep(0.2)
+                    continue
+                t1 = min(end, t0 + CHUNK_S)
+                for i in self._decks_needed(t0, t1):
+                    self.render_deck(i)
+                y = self.chunk(t0, t1)
+                with self.lock:
+                    if gen != self.stream_gen:
+                        return
+                f = cache_root() / f"chunk_{gen}_{int(t0 * 1000):09d}.f32"
+                y.tofile(f)
+                self.out.event("chunk", path=str(f), t=t0, frames=len(y), sr=SR, gen=gen)
+                with self.lock:
+                    self.next_chunk_t = t1
+        except Exception as e:  # noqa: BLE001
+            self.out.event("error", where="stream", message=str(e), trace=traceback.format_exc(limit=4))
+
+
+def _deck_key(d) -> dict:
+    """Everything that shapes a deck's audio, with times relative to the deck's own start, so
+    a deck that only moved on the timeline (a song requested earlier in the set) keeps its file."""
+    g0 = round(float(d.g_start), 4)
+
+    def sh(t) -> float:
+        return round(float(t) - g0, 4)
+
+    def pts(points) -> list:
+        return [[sh(t), round(float(v), 4)] for t, v in points]
+
+    loops = []
+    for lp in d.loops:
+        v = {k: x for k, x in vars(lp).items() if k != "seam"}
+        v["start"], v["hp"] = sh(lp.start), pts(lp.hp)
+        loops.append(v)
+    plats = []
+    for pl in d.platters:
+        v = dict(vars(pl))
+        v["start"] = sh(pl.start)
+        plats.append(v)
+    return {
+        "v": 6, "path": d.ta.path, "in": [round(d.in_start, 4), round(d.in_end, 4)],
+        "anchors": [[round(float(t), 4), sh(g)] for t, g in d.anchors],
+        "env": {k: pts(v) for k, v in d.env.items()},
+        "echo": [sh(d.echo[0]), *d.echo[1:]] if d.echo else None, "stems": d.use_stems,
+        "loops": loops, "platters": plats,
+    }
+
+
+def deck_file(d) -> Path:
+    """Cache file for a deck, named by everything that shapes its audio (relative to its start)."""
+    key = json.dumps(_deck_key(d), sort_keys=True, default=_jsonable)
+    return cache_root() / f"deck_{hashlib.sha256(key.encode()).hexdigest()[:24]}.f32"
+
+
+def _deck_meta(f: Path, d) -> tuple[Path, int, int]:
+    """(file, global start sample, frames): the file stores its start relative to the deck's."""
+    from .render import SR
+
+    m = json.loads(f.with_suffix(".json").read_text(encoding="utf-8"))
+    return f, int(round(float(d.g_start) * SR)) + int(m["start_rel"]), int(m["frames"])
+
+
+def _check_vocals(d, parts) -> None:
+    """A rendered deck must carry its singer: if the song has sung lines but its vocal stem came
+    out (near) silent, the stem is broken (a GPU fault can leave zeros). Drop the bad stem, so
+    the next render splits the song again, and fail this render rather than play it voiceless."""
+    if not d.use_stems:
+        return
+    from .stems import vocals_path
+    from .vocals import get_vocal_map
+
+    vm = get_vocal_map(d.ta.path, d.ta)
+    sung = sum(min(ln.end, d.in_end) - max(ln.start, d.in_start) for ln in vm.lines
+               if ln.end > d.in_start and ln.start < d.in_end)
+    if sung < 5.0:
+        return
+    v = max(float(np.abs(p.vocals).max()) if p.vocals.size else 0.0 for p in parts)
+    if v < 1e-3:
+        vocals_path(d.ta.path).unlink(missing_ok=True)
+        raise RuntimeError(f"{d.ta.title}: the vocal stem is silent, splitting it again")
+
+
+def track_info(ta) -> dict:
+    return {"path": ta.path, "title": ta.title, "duration": round(ta.duration, 2), "bpm": round(ta.bpm, 1),
+            "key": ta.key, "camelot": ta.camelot_str, "lufs": round(ta.lufs, 1)}
+
+
+def _lvl(db: float, floor: float = -30.0) -> float:
+    """Loudness relative to the track's loud level (0 dB) as 0..1 for drawing."""
+    return round(max(0.0, min(1.0, (float(db) - floor) / -floor)), 3)
+
+
+def deck_shape(d, c) -> dict:
+    """Per-bar picture of the part of a song this deck plays, in set time: loudness, bass,
+    tonal content and vocals, plus the vocal lines. Drawn as the deck waveform and the vocal lane."""
+    ta = d.ta
+    db = list(ta.downbeats)
+    act = list(getattr(c.vm, "bar_activity", []) or []) if c is not None else []
+    bars = []
+    for i in range(len(db) - 1):
+        t0, t1 = db[i], db[i + 1]
+        if t1 < d.in_start or t0 > d.in_end:
+            continue
+        g0, g1 = (float(x) for x in d.to_global([max(t0, d.in_start), min(t1, d.in_end)]))
+        # Playback rate in this bar: track seconds per set second (1.0 = original tempo).
+        rate = (min(t1, d.in_end) - max(t0, d.in_start)) / (g1 - g0) if g1 - g0 > 1e-3 else 1.0
+        bars.append([round(g0, 3), round(g1, 3), _lvl(ta.bar_energy_db[i]), _lvl(ta.bar_bass_db[i]),
+                     _lvl(ta.bar_harmonic_db[i]), round(float(act[i]), 3) if i < len(act) else 0.0,
+                     round(float(rate), 4)])
+    lines = []
+    for ln in (getattr(c.vm, "lines", []) or []) if c is not None else []:
+        if ln.end < d.in_start or ln.start > d.in_end:
+            continue
+        g0, g1 = (float(x) for x in d.to_global([max(ln.start, d.in_start), min(ln.end, d.in_end)]))
+        lines.append([round(g0, 3), round(g1, 3)])
+    sec = []
+    for sg in ta.sections:
+        if sg.end_bar - 1 >= len(db) or sg.start_bar >= len(db):
+            continue
+        t0, t1 = db[sg.start_bar], db[min(sg.end_bar, len(db) - 1)]
+        if t1 < d.in_start or t0 > d.in_end:
+            continue
+        g0 = float(d.to_global(max(t0, d.in_start)))
+        sec.append([round(g0, 3), sg.level, sg.density])
+    beats = [float(x) for x in d.to_global([b for b in ta.downbeats if d.in_start <= b <= d.in_end][:2])]
+    return {"bars": bars, "lines": lines, "sections": sec,
+            "bar_s": round(beats[1] - beats[0], 4) if len(beats) == 2 else round(240.0 / ta.bpm, 4),
+            "phase0": round(beats[0], 4) if beats else round(float(d.g_start), 4)}
+
+
+def timeline(mix, ctx: dict | None = None) -> dict:
+    """What the UI needs to show the set and animate the hands on the board."""
+    decks = []
+    for i, d in enumerate(mix.decks):
+        c = (ctx or {}).get(d.ta.path)
+        try:
+            shape = deck_shape(d, c)
+        except Exception as e:  # drawing data must never break playback
+            shape = {"bars": [], "lines": [], "sections": [], "bar_s": round(240.0 / d.ta.bpm, 4), "phase0": float(d.g_start)}
+            print(f"deck_shape failed for {d.ta.title}: {e}", file=sys.stderr)
+        decks.append({
+            **shape,
+            "index": i, "path": d.ta.path, "title": d.ta.title, "bpm": round(d.ta.bpm, 1),
+            "duration": round(d.ta.duration, 2), "key": d.ta.camelot_str,
+            "start": round(float(d.g_start), 3), "end": round(float(d.t_last), 3),
+            "env": {k: [[round(float(t), 3), round(float(v), 3)] for t, v in pts] for k, pts in d.env.items()},
+            "loops": [[round(lp.start, 3), round(lp.end, 3)] for lp in d.loops],
+            "scratches": [[round(pl.start, 3), round(pl.end, 3), pl.kind] for pl in d.platters],
+            "echo": round(d.echo[0], 3) if d.echo else None,
+        })
+    trans = [{"a": tr.a, "b": tr.b, "start": round(tr.t_start, 3), "end": round(tr.t_end, 3),
+              "move": tr.plan.technique, "flavor": tr.plan.flavor, "mood": tr.plan.extra.get("mood"),
+              "switch": tr.plan.extra.get("switch"), "drop": round(tr.plan.extra.get("t_drop", tr.t_end), 3),
+              "why": tr.plan.reasons} for tr in mix.transitions]
+    return {"duration": round(mix.duration, 3), "decks": decks, "transitions": trans}
+
+
+# --------------------------------------------------------------------------- dispatch
+
+def handle(s: Session, cmd: str, a: dict):
+    if cmd == "ping":
+        return {"pong": True, "version": 1}
+    if cmd == "library.scan":
+        from .audio import find_audio_files
+
+        files = []
+        for folder in a.get("folders", []):
+            files += [str(p) for p in find_audio_files(folder)]
+        s.learn_later(files)
+        folders = list(a.get("folders", []))
+        threading.Thread(target=s.prune_cache, args=(folders, files), daemon=True, name="prune").start()
+        return {"files": files}
+    if cmd == "library.analyze":
+        return {"tracks": s.analyze(a["paths"])}
+    if cmd == "set.plan":
+        return s.plan(a["paths"], a.get("mood", "normal"), bool(a.get("keep_order", False)), a.get("genres"))
+    if cmd == "set.append":
+        s.genres.update({str(k): str(v) for k, v in (a.get("genres") or {}).items() if v})
+        return {"queued": s.append_later(a["paths"])}
+    if cmd == "set.request":
+        if a.get("genre"):
+            s.genres[a["path"]] = str(a["genre"])
+        return s.request(a["path"])
+    if cmd == "set.clear":
+        s.clear()
+        return {"cleared": True}
+    if cmd == "engine.reload":
+        return {"reloaded": reload_engine(s, force=True)}
+    if cmd == "set.state":
+        # Lets a reloaded UI pick up the set that is already playing.
+        with s.lock:
+            return {"timeline": timeline(s.mix, s.ctx) if s.mix is not None else None,
+                    "streaming": bool(s.streaming), "mood": s.mood, "ready": sorted(s.deck_files)}
+    if cmd == "set.saved":
+        # Sets saved on disk (saved_sets/*.json) that the app has not turned into playlists yet.
+        # Each file is handed over once, then renamed to .imported.json.
+        d = Path(os.getenv("LOCALAPPDATA", Path.home())) / "MyDJ" / "saved_sets"
+        sets = []
+        for f in sorted(d.glob("set_*.json")) if d.is_dir() else []:
+            if f.name.endswith(".imported.json"):
+                continue
+            try:
+                sets.append(json.loads(f.read_text(encoding="utf-8")))
+                f.rename(f.with_name(f.stem + ".imported.json"))
+            except (OSError, ValueError):
+                continue
+        return {"sets": sets}
+    if cmd == "move.rate":
+        # Thumbs up or down on one transition of the playing set (0 takes the vote back).
+        from .ratings import record
+
+        vote = int(a.get("vote", 0))
+        with s.lock:
+            mix = s.mix
+            i = int(a["index"])
+            if mix is None or not 0 <= i < len(mix.transitions):
+                raise ValueError("That transition is no longer in the set")
+            tr = mix.transitions[i]
+            fa, fb = mix.decks[tr.a].ta.fingerprint, mix.decks[tr.b].ta.fingerprint
+            move, mood = tr.plan.technique, str(tr.plan.extra.get("mood") or s.mood)
+        return record(fa, fb, move, mood, vote)
+    if cmd == "stream.start":
+        s.start_stream(float(a.get("from", 0.0)))
+        return {"started": True, "gen": s.stream_gen}
+    if cmd == "stream.stop":
+        s.stop_stream()
+        return {"stopped": True}
+    if cmd == "player.position":
+        with s.lock:
+            t = float(a["t"])
+            # Just after a jump the player may still report where it was: keep the new spot.
+            if time.time() - s.started_at > 1.5 or abs(t - s.play_t) < 3.0:
+                s.play_t = t
+        return None
+    if cmd == "fetch":
+        from .ytsource import fetch
+
+        from .ytsource import default_library
+
+        folder = Path(a["to"]) if a.get("to") else default_library()
+        files = fetch(a["queries"], folder, on_status=lambda m: s.out.event("progress", task="fetch", message=m))
+        # The folder the songs landed in, so the UI adds it to the library (or rescans it) without
+        # guessing it from a file path.
+        return {"files": [str(f) for f in files], "folder": str(folder.resolve())}
+    raise ValueError(f"unknown command {cmd!r}")
+
+
+QUICK = {"ping", "player.position", "stream.stop", "stream.start", "set.state", "set.clear", "move.rate"}
+
+
+# Modules that hold no state worth keeping: reloaded in place when their source changes, so a
+# fix to the mixing engine applies without restarting the app. Order matters (dependencies first).
+RELOADABLE = ("keys", "planner", "mood", "words", "tricks", "planner_vocal", "smooth", "render", "ratings", "livemix")
+
+
+def reload_engine(s: "Session", force: bool = False) -> list[str]:
+    """Reload changed engine modules (all of RELOADABLE with force). The playing set keeps its
+    plan and rendered audio; new plans, requests and renders use the new code."""
+    import importlib
+
+    pkg = Path(__file__).parent
+    changed = []
+    for name in RELOADABLE:
+        f = pkg / f"{name}.py"
+        try:
+            m = f.stat().st_mtime
+        except OSError:
+            continue
+        if force or s._watch_mtimes.get(name, m) != m:
+            changed.append(name)
+        s._watch_mtimes[name] = m
+    if not changed:
+        return []
+    with s.compute:
+        for name in RELOADABLE if changed else ():
+            mod = sys.modules.get(f"mydj.{name}")
+            if mod is not None:
+                importlib.reload(mod)
+    s.out.event("engine_reloaded", modules=changed)
+    return changed
+
+
+def _watch(s: "Session") -> None:
+    reload_engine(s)                      # records the start state
+    while True:
+        time.sleep(3.0)
+        try:
+            reload_engine(s)
+        except Exception as e:  # noqa: BLE001 - a broken edit must not kill the engine
+            s.out.event("error", where="reload", message=str(e), trace=traceback.format_exc(limit=4))
+
+
+def _private_stdio():
+    """Move the protocol pipes to private handles; children get NUL as stdin and stderr as stdout.
+
+    On Windows a thread that starts a child process (ffmpeg, the YT7th engine) blocks while
+    the main thread sits in a read on an inheritable stdin pipe. Reading from a duplicate and
+    pointing fd 0 at NUL removes that deadlock."""
+    cmd_in = os.fdopen(os.dup(0), "r", encoding="utf-8", newline="\n")
+    msg_out = os.fdopen(os.dup(1), "w", encoding="utf-8", newline="\n")
+    nul = os.open(os.devnull, os.O_RDONLY)
+    os.dup2(nul, 0)
+    os.close(nul)
+    os.dup2(2, 1)                      # library prints go to stderr, never into the protocol
+    sys.stdin = open(os.devnull, encoding="utf-8")
+    sys.stdout = sys.stderr
+    return cmd_in, msg_out
+
+
+def main() -> None:
+    cmd_in, real_out = _private_stdio()
+    out = Out(real_out)
+    s = Session(out)
+    jobs: queue.Queue = queue.Queue()
+
+    def worker():
+        while True:
+            rid, cmd, args = jobs.get()
+            run(rid, cmd, args)
+
+    def run(rid, cmd, args):
+        try:
+            res = handle(s, cmd, args or {})
+            if rid is not None:
+                out.send({"id": rid, "ok": True, "result": res})
+        except Exception as e:  # noqa: BLE001
+            if rid is not None:
+                out.send({"id": rid, "ok": False, "error": str(e)})
+            out.event("error", where=cmd, message=str(e), trace=traceback.format_exc(limit=4))
+
+    threading.Thread(target=worker, daemon=True).start()
+    threading.Thread(target=_watch, args=(s,), daemon=True, name="watch").start()
+    out.event("ready", version=1)
+    for line in cmd_in:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            msg = json.loads(line)
+        except ValueError:
+            out.event("error", where="protocol", message="bad json")
+            continue
+        rid, cmd, args = msg.get("id"), msg.get("cmd", ""), msg.get("args") or {}
+        if cmd == "quit":
+            break
+        if cmd in QUICK:
+            run(rid, cmd, args)
+        else:
+            jobs.put((rid, cmd, args))
+
+
+if __name__ == "__main__":
+    main()

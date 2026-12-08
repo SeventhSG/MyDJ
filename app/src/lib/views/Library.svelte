@@ -1,0 +1,578 @@
+<script lang="ts">
+  // The library works like a file explorer: playlists are folders you open, nest, rename and
+  // delete. Each playlist can carry a genre; its songs are tagged with it, so MyDJ keeps a genre
+  // together in the set and marks a change of genre with a clean move.
+  import { open } from "@tauri-apps/plugin-dialog";
+  import { app, titleFromPath, type Playlist } from "../state.svelte";
+  import { engine, type Track } from "../engine";
+  import { clock } from "../board";
+  import FolderPlusIcon from "phosphor-svelte/lib/FolderPlusIcon";
+  import FolderIcon from "phosphor-svelte/lib/FolderIcon";
+  import FolderOpenIcon from "phosphor-svelte/lib/FolderOpenIcon";
+  import PlaylistIcon from "phosphor-svelte/lib/PlaylistIcon";
+  import MusicNotesIcon from "phosphor-svelte/lib/MusicNotesIcon";
+  import MagnifyingGlassIcon from "phosphor-svelte/lib/MagnifyingGlassIcon";
+  import DownloadSimpleIcon from "phosphor-svelte/lib/DownloadSimpleIcon";
+  import XIcon from "phosphor-svelte/lib/XIcon";
+  import PlusIcon from "phosphor-svelte/lib/PlusIcon";
+  import PencilSimpleIcon from "phosphor-svelte/lib/PencilSimpleIcon";
+  import TrashIcon from "phosphor-svelte/lib/TrashIcon";
+  import CaretRightIcon from "phosphor-svelte/lib/CaretRightIcon";
+  import CaretDownIcon from "phosphor-svelte/lib/CaretDownIcon";
+  import MusicNotesPlusIcon from "phosphor-svelte/lib/MusicNotesPlusIcon";
+  import SparkleIcon from "phosphor-svelte/lib/SparkleIcon";
+  import ArrowUpIcon from "phosphor-svelte/lib/ArrowUpIcon";
+
+  type Where = { kind: "all" } | { kind: "unsorted" } | { kind: "playlist"; id: string } | { kind: "disk"; dir: string };
+  type SortKey = "title" | "genre" | "bpm" | "key" | "time";
+
+  let where = $state<Where>({ kind: "all" });
+  let query = $state("");
+  let genreFilter = $state("");
+  let sortKey = $state<SortKey>("title");
+  let sortDir = $state<1 | -1>(1);
+  let renaming = $state(false);
+  let nameDraft = $state("");
+  let confirmDelete = $state(false);
+  let newName = $state("");
+  let creating = $state<string | null | false>(false); // parent id (null = top level) while the new-playlist field is open
+  let open_ = $state<Record<string, boolean>>({});
+  let yt = $state("");
+  let fetching = $state(false);
+  let bulkGenre = $state("");
+
+  const cur = $derived(where.kind === "playlist" ? app.playlist(where.id) : undefined);
+  // A deleted playlist (or one removed elsewhere) sends the view back to all songs.
+  $effect(() => {
+    if (where.kind === "playlist" && !cur) where = { kind: "all" };
+  });
+
+  const byPath = $derived(new Map(app.tracks.map((t) => [t.path, t])));
+  const inAnyPlaylist = $derived(new Set(app.settings.playlists.flatMap((p) => p.songs)));
+
+  /** Library folders and the sub-folders songs sit in: a read-only view of the disk. */
+  const diskDirs = $derived.by(() => {
+    const dirs = new Map<string, number>();
+    for (const t of app.tracks) {
+      const d = t.path.replace(/[\\/][^\\/]*$/, "");
+      dirs.set(d, (dirs.get(d) ?? 0) + 1);
+    }
+    return [...dirs.entries()].sort((a, b) => a[0].localeCompare(b[0]));
+  });
+
+  const basePaths = $derived.by((): string[] => {
+    if (where.kind === "playlist") return cur ? app.songsIn(cur.id) : [];
+    if (where.kind === "unsorted") return app.tracks.map((t) => t.path).filter((p) => !inAnyPlaylist.has(p));
+    if (where.kind === "disk") {
+      const dir = where.dir;
+      return app.tracks.map((t) => t.path).filter((p) => p.replace(/[\\/][^\\/]*$/, "") === dir);
+    }
+    return app.tracks.map((t) => t.path);
+  });
+
+  type Row = Track & { genre: string; missing: boolean };
+  const rows = $derived.by((): Row[] => {
+    const q = query.trim().toLowerCase();
+    const g = genreFilter.toLowerCase();
+    const out: Row[] = [];
+    for (const p of basePaths) {
+      const t = byPath.get(p);
+      const genre = app.genreOf(p);
+      const row: Row = t ? { ...t, genre, missing: false } : { path: p, title: titleFromPath(p), genre, missing: true };
+      if (q && !row.title.toLowerCase().includes(q) && !genre.toLowerCase().includes(q)) continue;
+      if (g && genre.toLowerCase() !== g) continue;
+      out.push(row);
+    }
+    const val = (r: Row): string | number =>
+      sortKey === "title" ? r.title.toLowerCase() : sortKey === "genre" ? r.genre.toLowerCase() || "~"
+        : sortKey === "bpm" ? r.bpm ?? 1e9 : sortKey === "key" ? r.camelot ?? "~" : r.duration ?? 1e9;
+    // Inside a playlist the order is the playlist's own until a column is clicked.
+    if (where.kind === "playlist" && sortKey === "title" && sortDir === 1 && !q) return out;
+    return out.sort((a, b) => (val(a) < val(b) ? -1 : val(a) > val(b) ? 1 : 0) * sortDir);
+  });
+
+  const picked = $derived(new Set(app.selected));
+  const pickedHere = $derived(rows.filter((r) => picked.has(r.path)).length);
+
+  // Only the rows on screen are drawn, so a library of thousands stays light.
+  const ROW_H = 40;
+  let scrollTop = $state(0);
+  let viewH = $state(600);
+  const first = $derived(Math.max(0, Math.floor(scrollTop / ROW_H) - 8));
+  const last = $derived(Math.min(rows.length, Math.ceil((scrollTop + viewH) / ROW_H) + 8));
+
+  function go(w: Where) {
+    where = w;
+    renaming = false;
+    confirmDelete = false;
+    scrollTop = 0;
+  }
+
+  function crumbs(): Playlist[] {
+    const out: Playlist[] = [];
+    let p = cur;
+    for (let g = 0; p && g < 32; g++) {
+      out.unshift(p);
+      p = app.playlist(p.parent);
+    }
+    return out;
+  }
+
+  function sortBy(k: SortKey) {
+    if (sortKey === k) sortDir = sortDir === 1 ? -1 : 1;
+    else { sortKey = k; sortDir = 1; }
+  }
+
+  function toggle(path: string) {
+    app.selected = picked.has(path) ? app.selected.filter((p) => p !== path) : [...app.selected, path];
+  }
+
+  function toggleAll() {
+    const paths = rows.map((t) => t.path);
+    const all = paths.length > 0 && paths.every((p) => picked.has(p));
+    app.selected = all ? app.selected.filter((p) => !paths.includes(p)) : [...new Set([...app.selected, ...paths])];
+  }
+
+  function startCreate(parent: string | null) {
+    creating = parent;
+    newName = "";
+  }
+
+  function finishCreate() {
+    if (creating === false) return;
+    const name = newName.trim();
+    if (name) {
+      const p = app.createPlaylist(name, creating);
+      if (creating) open_[creating] = true;
+      go({ kind: "playlist", id: p.id });
+    }
+    creating = false;
+  }
+
+  function startRename() {
+    if (!cur) return;
+    nameDraft = cur.name;
+    renaming = true;
+  }
+
+  function finishRename() {
+    if (cur && nameDraft.trim()) app.updatePlaylist(cur.id, { name: nameDraft });
+    renaming = false;
+  }
+
+  function doDelete() {
+    if (!cur) return;
+    const parent = cur.parent;
+    const n = app.subtree(cur.id).length;
+    app.deletePlaylist(cur.id);
+    app.toast(n > 1 ? `Deleted the playlist and ${n - 1} inside it. The songs stay in the library.` : "Playlist deleted. Its songs stay in the library.");
+    go(parent ? { kind: "playlist", id: parent } : { kind: "all" });
+  }
+
+  function addPickedTo(id: string) {
+    const paths = app.selected.filter((p) => byPath.has(p));
+    if (!paths.length) return;
+    app.addToPlaylist(id, paths);
+    app.toast(`Added ${paths.length} song${paths.length === 1 ? "" : "s"} to ${app.playlist(id)?.name}`);
+  }
+
+  function removePickedHere() {
+    if (!cur) return;
+    const paths = rows.filter((r) => picked.has(r.path)).map((r) => r.path);
+    for (const p of app.subtree(cur.id)) app.removeFromPlaylist(p.id, paths);
+    app.selected = app.selected.filter((p) => !paths.includes(p));
+  }
+
+  function setPickedGenre() {
+    const paths = rows.filter((r) => picked.has(r.path)).map((r) => r.path);
+    if (!paths.length) return;
+    app.setSongGenre(paths, bulkGenre);
+    app.toast(bulkGenre.trim() ? `${paths.length} song${paths.length === 1 ? "" : "s"} tagged ${bulkGenre.trim()}` : "Song genres reset to their playlist's");
+    bulkGenre = "";
+  }
+
+  /** A folder on disk becomes a playlist with the same songs (nothing on disk changes). */
+  function importDir(dir: string) {
+    const p = app.createPlaylist(titleFromPath(dir), null);
+    app.addToPlaylist(p.id, basePathsOf(dir));
+    go({ kind: "playlist", id: p.id });
+    app.toast(`${p.name} is a playlist now. Give it a genre so MyDJ knows how to mix it.`);
+  }
+
+  function basePathsOf(dir: string): string[] {
+    return app.tracks.map((t) => t.path).filter((p) => p.replace(/[\\/][^\\/]*$/, "") === dir);
+  }
+
+  /** Open the set setup with the songs you picked, or, with fewer than two picked, this view's songs. */
+  const pickedList = $derived(app.selected.filter((p) => byPath.has(p)));
+  function prepHere() {
+    const paths = pickedList.length >= 2 ? pickedList : rows.map((r) => r.path).filter((p) => byPath.has(p));
+    if (paths.length < 2) {
+      app.toast("A set needs at least two songs", "error");
+      return;
+    }
+    app.selected = paths;
+    app.setupOpen = true;
+  }
+
+  async function addFolder() {
+    const dir = await open({ directory: true, multiple: false, title: "Add a music folder" });
+    if (typeof dir === "string") await app.addFolder(dir);
+  }
+
+  async function download() {
+    const queries = yt.split("\n").map((s) => s.trim()).filter(Boolean);
+    if (!queries.length) return;
+    fetching = true;
+    try {
+      const { files, folder } = await engine.fetch(queries);
+      app.toast(files.length ? `Downloaded ${files.length} of ${queries.length}` : "Nothing was downloaded", files.length ? "info" : "error");
+      yt = "";
+      // Downloads land in their own folder: make sure it is part of the library, or they stay hidden.
+      await app.downloaded(folder, files);
+      if (files.length && cur) app.addToPlaylist(cur.id, files);
+    } catch (e) {
+      app.toast(String(e), "error");
+    } finally {
+      fetching = false;
+    }
+  }
+
+  const title = $derived(
+    where.kind === "playlist" ? cur?.name ?? "" : where.kind === "unsorted" ? "Not in a playlist" : where.kind === "disk" ? titleFromPath(where.dir) : "All songs",
+  );
+</script>
+
+{#snippet tree(parent: string | null, depth: number)}
+  {#each app.children(parent) as p (p.id)}
+    {@const kids = app.children(p.id).length > 0}
+    {@const isOpen = open_[p.id] ?? false}
+    {@const here = where.kind === "playlist" && where.id === p.id}
+    <div class="node" class:on={here} style:padding-left={`${8 + depth * 14}px`}>
+      <button class="caret" aria-label={isOpen ? "Collapse" : "Expand"} disabled={!kids} onclick={() => (open_[p.id] = !isOpen)}>
+        {#if kids}{#if isOpen}<CaretDownIcon size={11} />{:else}<CaretRightIcon size={11} />{/if}{/if}
+      </button>
+      <button class="nlabel" onclick={() => go({ kind: "playlist", id: p.id })} title={p.name}>
+        {#if here}<FolderOpenIcon size={15} weight="fill" />{:else}<FolderIcon size={15} />{/if}
+        <span class="nname">{p.name}</span>
+        {#if p.genre}<span class="chip">{p.genre}</span>{/if}
+        <span class="count mono">{app.songsIn(p.id).length}</span>
+      </button>
+    </div>
+    {#if isOpen && kids}{@render tree(p.id, depth + 1)}{/if}
+  {/each}
+  {#if creating === parent}
+    <div class="node" style:padding-left={`${8 + depth * 14 + 18}px`}>
+      <!-- svelte-ignore a11y_autofocus -->
+      <input class="input newin" placeholder="Playlist name" bind:value={newName} autofocus
+        onkeydown={(e) => { if (e.key === "Enter") finishCreate(); if (e.key === "Escape") creating = false; }}
+        onblur={finishCreate} />
+    </div>
+  {/if}
+{/snippet}
+
+<datalist id="genres">
+  {#each app.genreList as g}<option value={g}></option>{/each}
+</datalist>
+
+<section class="lib">
+  <aside class="side">
+    <div class="group">
+      <button class="node top" class:on={where.kind === "all"} onclick={() => go({ kind: "all" })}>
+        <MusicNotesIcon size={15} /><span class="nname">All songs</span><span class="count mono">{app.tracks.length}</span>
+      </button>
+      <button class="node top" class:on={where.kind === "unsorted"} onclick={() => go({ kind: "unsorted" })}>
+        <PlaylistIcon size={15} /><span class="nname">Not in a playlist</span><span class="count mono">{app.tracks.filter((t) => !inAnyPlaylist.has(t.path)).length}</span>
+      </button>
+    </div>
+
+    <div class="group grow">
+      <div class="ghead">
+        <span class="label">Playlists</span>
+        <button class="iconbtn" title="New playlist" aria-label="New playlist" onclick={() => startCreate(null)}><PlusIcon size={14} /></button>
+      </div>
+      <div class="treebox">
+        {@render tree(null, 0)}
+        {#if !app.settings.playlists.length && creating === false}
+          <p class="muted small pad">Make playlists like folders: Rap, Pop-folk, Rock... Give each a genre and MyDJ will know when the mood switches.</p>
+        {/if}
+      </div>
+    </div>
+
+    <div class="group">
+      <div class="ghead">
+        <span class="label">Folders on disk</span>
+        <button class="iconbtn" title="Add a music folder" aria-label="Add a music folder" onclick={addFolder}><FolderPlusIcon size={14} /></button>
+      </div>
+      <div class="diskbox">
+        {#each diskDirs as [dir, n] (dir)}
+          <div class="node disk" class:on={where.kind === "disk" && where.dir === dir}>
+            <button class="nlabel" onclick={() => go({ kind: "disk", dir })} title={dir}>
+              <FolderIcon size={14} /><span class="nname">{titleFromPath(dir)}</span><span class="count mono">{n}</span>
+            </button>
+          </div>
+        {:else}
+          <p class="muted small pad">No folders yet.</p>
+        {/each}
+      </div>
+    </div>
+
+    <details class="group yt">
+      <summary class="label">Get songs from YouTube</summary>
+      <p class="muted small">One song per line, as "artist - title" or a link. Downloads go through YT7th into your MyDJ folder{cur ? ` and into ${cur.name}` : ""}.</p>
+      <textarea class="input ta" rows="3" placeholder="Artist - Song" bind:value={yt} disabled={!app.settings.nonCommercial || fetching}></textarea>
+      {#if !app.settings.nonCommercial}<p class="small warn">Downloading needs non-commercial use on (Settings).</p>{/if}
+      <button class="btn" onclick={download} disabled={!yt.trim() || fetching || !app.settings.nonCommercial}>
+        <DownloadSimpleIcon size={16} /> {fetching ? "Downloading" : "Download"}
+      </button>
+      {#if fetching && app.progress?.task === "fetch"}<p class="muted small mono">{app.progress.message}</p>{/if}
+      <p class="muted tiny">For personal, non-commercial use. Only download what you have the right to.</p>
+    </details>
+  </aside>
+
+  <div class="main">
+    <header class="top">
+      <div class="titleblock">
+        <nav class="crumbs small" aria-label="Where you are">
+          <button class="crumb" onclick={() => go({ kind: "all" })}>Library</button>
+          {#if where.kind === "playlist"}
+            {#each crumbs() as c (c.id)}<CaretRightIcon size={10} /><button class="crumb" onclick={() => go({ kind: "playlist", id: c.id })}>{c.name}</button>{/each}
+          {:else if where.kind === "disk"}<CaretRightIcon size={10} /><span class="muted" title={where.dir}>{where.dir}</span>{/if}
+        </nav>
+        {#if renaming && cur}
+          <!-- svelte-ignore a11y_autofocus -->
+          <input class="input renin" bind:value={nameDraft} autofocus
+            onkeydown={(e) => { if (e.key === "Enter") finishRename(); if (e.key === "Escape") renaming = false; }} onblur={finishRename} />
+        {:else}
+          <h1 class="h1">{title}</h1>
+        {/if}
+        <p class="muted sub small">
+          {rows.length} song{rows.length === 1 ? "" : "s"}{app.selected.length ? `, ${app.selected.length} picked for the set` : ""}
+          {#if cur}{#if app.playlistGenre(cur.id) && !cur.genre}, genre {app.playlistGenre(cur.id)} from its parent{/if}{/if}
+        </p>
+      </div>
+      <div class="actions">
+        {#if cur}
+          {#if cur.parent}
+            <button class="btn ghost" title="Up one level" onclick={() => go({ kind: "playlist", id: cur.parent! })}><ArrowUpIcon size={15} /></button>
+          {/if}
+          <label class="genre">
+            <span class="label">Genre</span>
+            <input class="input gin" list="genres" placeholder="None" value={cur.genre}
+              onchange={(e) => app.updatePlaylist(cur.id, { genre: (e.currentTarget as HTMLInputElement).value })} />
+          </label>
+          <button class="btn" onclick={() => { open_[cur.id] = true; startCreate(cur.id); }}><PlusIcon size={15} /> Playlist inside</button>
+          <button class="btn" onclick={startRename}><PencilSimpleIcon size={15} /> Rename</button>
+          {#if confirmDelete}
+            <button class="btn danger" onclick={doDelete}><TrashIcon size={15} /> Delete {cur.name}?</button>
+            <button class="btn ghost" onclick={() => (confirmDelete = false)}>Keep</button>
+          {:else}
+            <button class="btn" onclick={() => (confirmDelete = true)} title="Delete this playlist (songs stay in the library)"><TrashIcon size={15} /></button>
+          {/if}
+        {:else if where.kind === "disk"}
+          <button class="btn" onclick={() => where.kind === "disk" && importDir(where.dir)}><PlaylistIcon size={15} /> Make it a playlist</button>
+          {#if app.settings.folders.includes(where.dir)}
+            <button class="btn ghost" onclick={() => { if (where.kind === "disk") { app.removeFolder(where.dir); go({ kind: "all" }); } }}>Remove from library</button>
+          {/if}
+        {:else}
+          <button class="btn" onclick={() => startCreate(null)}><PlusIcon size={15} /> New playlist</button>
+        {/if}
+        {#if app.timeline && app.newPicks.length}
+          <button class="btn primary" onclick={() => app.addToSet()}>Add {app.newPicks.length} to the set</button>
+        {:else if app.timeline && app.adding}
+          <button class="btn" disabled>Adding {app.adding}...</button>
+        {:else}
+          <button class="btn primary" disabled={rows.length < 2 && pickedList.length < 2} onclick={prepHere}><SparkleIcon size={15} weight="bold" /> {pickedList.length >= 2 ? `Prep ${pickedList.length} picked` : `Prep ${where.kind === "all" ? "set" : "this"}`}</button>
+        {/if}
+      </div>
+    </header>
+
+    <div class="tilewrap">
+    {#if cur && app.children(cur.id).length}
+      <div class="tiles">
+        {#each app.children(cur.id) as c (c.id)}
+          <button class="tile" onclick={() => go({ kind: "playlist", id: c.id })}>
+            <FolderIcon size={18} weight="duotone" />
+            <span class="tname">{c.name}</span>
+            <span class="muted small">{app.songsIn(c.id).length} songs{c.genre ? `, ${c.genre}` : ""}</span>
+          </button>
+        {/each}
+      </div>
+    {:else if where.kind === "all" && app.children(null).length}
+      <div class="tiles">
+        {#each app.children(null) as c (c.id)}
+          <button class="tile" onclick={() => go({ kind: "playlist", id: c.id })}>
+            <FolderIcon size={18} weight="duotone" />
+            <span class="tname">{c.name}</span>
+            <span class="muted small">{app.songsIn(c.id).length} songs{c.genre ? `, ${c.genre}` : ""}</span>
+          </button>
+        {/each}
+      </div>
+    {/if}
+    </div>
+
+    <div class="tools">
+      <label class="search">
+        <MagnifyingGlassIcon size={15} />
+        <input class="input" placeholder="Search songs or genres" bind:value={query} />
+      </label>
+      <select class="input sel" bind:value={genreFilter} aria-label="Show one genre">
+        <option value="">Every genre</option>
+        {#each app.genreList as g}<option value={g}>{g}</option>{/each}
+      </select>
+      {#if pickedHere}
+        <div class="bulk">
+          <span class="small">{pickedHere} picked</span>
+          <select class="input sel" aria-label="Add the picked songs to a playlist"
+            onchange={(e) => { const v = (e.currentTarget as HTMLSelectElement).value; if (v) addPickedTo(v); (e.currentTarget as HTMLSelectElement).value = ""; }}>
+            <option value="">Add to playlist...</option>
+            {#each app.settings.playlists as p (p.id)}<option value={p.id}>{p.name}</option>{/each}
+          </select>
+          <input class="input gin" list="genres" placeholder="Genre" bind:value={bulkGenre} onkeydown={(e) => e.key === "Enter" && setPickedGenre()} />
+          <button class="btn" onclick={setPickedGenre}>Tag</button>
+          {#if cur}<button class="btn" onclick={removePickedHere}>Remove from {cur.name}</button>{/if}
+          <button class="btn ghost" onclick={() => (app.selected = [])}>Clear picks</button>
+        </div>
+      {/if}
+    </div>
+
+    {#if app.settings.folders.length === 0}
+      <div class="empty">
+        <h2 class="h2">Point MyDJ at your music</h2>
+        <p class="muted">Add a folder with MP3, FLAC, WAV or M4A files. Nothing is moved or changed; playlists live in MyDJ.</p>
+        <button class="btn primary" onclick={addFolder}><FolderPlusIcon size={16} weight="bold" /> Add a music folder</button>
+      </div>
+    {:else if app.scanning && app.tracks.length === 0}
+      <div class="rows">
+        {#each Array(8) as _}<div class="row skel"><span></span><span></span><span></span></div>{/each}
+      </div>
+    {:else if rows.length === 0}
+      <div class="empty">
+        {#if query || genreFilter}
+          <p class="muted">Nothing matches{query ? ` "${query}"` : ""}{genreFilter ? ` in ${genreFilter}` : ""}.</p>
+        {:else if cur}
+          <h2 class="h2">{cur.name} is empty</h2>
+          <p class="muted">Open All songs, pick songs with the boxes, then use "Add to playlist".</p>
+          <button class="btn" onclick={() => go({ kind: "all" })}>Open all songs</button>
+        {:else}
+          <p class="muted">No audio files here yet.</p>
+        {/if}
+      </div>
+    {:else}
+      <div class="rows" bind:clientHeight={viewH} onscroll={(e) => (scrollTop = (e.currentTarget as HTMLElement).scrollTop)}>
+        <div class="row head mono">
+          <input type="checkbox" aria-label="Pick all" checked={rows.every((t) => picked.has(t.path))} onchange={toggleAll} />
+          {#each [["title", "TITLE"], ["genre", "GENRE"], ["bpm", "BPM"], ["key", "KEY"], ["time", "TIME"]] as [k, label]}
+            <button class="hcell" class:on={sortKey === k} onclick={() => sortBy(k as SortKey)}>{label}{sortKey === k ? (sortDir === 1 ? " +" : " -") : ""}</button>
+          {/each}
+          <span></span>
+        </div>
+        <div style:height={`${rows.length * ROW_H}px`} class="space">
+          {#each rows.slice(first, last) as t, i (t.path)}
+            <div class="row" class:sel={picked.has(t.path)} style:transform={`translateY(${(first + i) * ROW_H}px)`}>
+              <input type="checkbox" aria-label={`Pick ${t.title}`} checked={picked.has(t.path)} onchange={() => toggle(t.path)} />
+              <span class="t" title={t.path}>{t.title}{#if t.missing}<em class="err"> not on disk</em>{:else if t.error}<em class="err"> could not read</em>{/if}</span>
+              <input class="gcell" list="genres" value={app.settings.songGenre[t.path] ?? ""} placeholder={t.genre || "-"}
+                aria-label={`Genre of ${t.title}`} onchange={(e) => app.setSongGenre([t.path], (e.currentTarget as HTMLInputElement).value)} />
+              <span class="mono muted">{t.bpm ? t.bpm.toFixed(0) : "-"}</span>
+              <span class="mono muted">{t.camelot ?? "-"}</span>
+              <span class="mono muted">{t.duration ? clock(t.duration) : "-"}</span>
+              <span class="racts">
+                {#if app.timeline && !t.missing}
+                  <button class="btn ghost req" onclick={() => app.request(t.path)} title="Play after the next song"><MusicNotesPlusIcon size={15} /> Request</button>
+                {/if}
+                {#if cur}
+                  <button class="iconbtn" title={`Remove from ${cur.name}`} aria-label={`Remove ${t.title} from ${cur.name}`}
+                    onclick={() => { for (const p of app.subtree(cur.id)) app.removeFromPlaylist(p.id, [t.path]); }}><XIcon size={13} /></button>
+                {/if}
+              </span>
+            </div>
+          {/each}
+        </div>
+      </div>
+    {/if}
+  </div>
+</section>
+
+<style>
+  .lib { flex: 1; min-height: 0; display: grid; grid-template-columns: 260px 1fr; gap: 16px; padding: 20px 24px 24px; }
+  .side { min-height: 0; display: grid; grid-template-rows: auto 1fr auto auto; gap: 12px; }
+  .group { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 8px; display: grid; gap: 2px; min-height: 0; }
+  .group.grow { grid-template-rows: auto 1fr; }
+  .treebox { overflow: auto; min-height: 60px; }
+  .diskbox { max-height: 150px; overflow: auto; }
+  .ghead { display: flex; justify-content: space-between; align-items: center; padding: 2px 4px 6px 6px; }
+  .label { font: 500 11px/1.2 var(--sans); color: var(--muted); }
+  .node { display: flex; align-items: center; gap: 2px; border-radius: var(--radius-sm); min-width: 0; }
+  .node.top { width: 100%; height: 32px; border: none; background: none; padding: 0 8px; gap: 8px; font-size: 13px; text-align: left; }
+  .node:hover { background: color-mix(in oklab, var(--text) 5%, transparent); }
+  .node.on { background: color-mix(in oklab, var(--accent) 12%, var(--panel)); }
+  .node.on :global(svg) { color: var(--accent); }
+  .caret { width: 16px; height: 28px; border: none; background: none; color: var(--muted); padding: 0; display: grid; place-items: center; flex: none; }
+  .caret:disabled { cursor: default; }
+  .nlabel { flex: 1; min-width: 0; height: 30px; border: none; background: none; display: flex; align-items: center; gap: 8px; padding: 0 6px 0 2px; font-size: 13px; text-align: left; }
+  .node.disk .nlabel { padding-left: 8px; }
+  .nname { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .count { font-size: 11px; color: var(--muted); }
+  .chip { font-size: 10px; padding: 1px 7px; border-radius: var(--pill); background: var(--well); box-shadow: inset 0 0 0 1px var(--line); color: color-mix(in oklab, var(--text) 75%, var(--panel)); white-space: nowrap; max-width: 80px; overflow: hidden; text-overflow: ellipsis; }
+  .iconbtn { border: none; background: none; color: var(--muted); padding: 4px; border-radius: 4px; display: grid; place-items: center; }
+  .iconbtn:hover { color: var(--text); background: color-mix(in oklab, var(--text) 6%, transparent); }
+  .newin { height: 28px; width: 100%; font-size: 13px; }
+  .pad { padding: 4px 8px; margin: 0; }
+  .yt { gap: 8px; padding: 10px 12px; }
+  .yt summary { cursor: pointer; }
+  .yt[open] summary { margin-bottom: 4px; }
+
+  .main { min-width: 0; min-height: 0; display: grid; grid-template-rows: auto auto auto minmax(0, 1fr); gap: 12px; }
+  .tilewrap:empty { display: none; }
+  .top { display: flex; justify-content: space-between; align-items: end; gap: 16px; flex-wrap: wrap; }
+  .titleblock { min-width: 0; display: grid; gap: 2px; }
+  .crumbs { display: flex; align-items: center; gap: 4px; color: var(--muted); min-width: 0; }
+  .crumbs span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 420px; }
+  .crumb { border: none; background: none; padding: 0; color: var(--muted); }
+  .crumb:hover { color: var(--text); }
+  .renin { font-size: 18px; font-weight: 600; height: 36px; width: 320px; }
+  .sub { margin: 2px 0 0; }
+  .actions { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .genre { display: flex; align-items: center; gap: 8px; }
+  .gin { width: 130px; }
+  .btn.danger { border-color: var(--danger); color: var(--danger); }
+
+  .tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 10px; }
+  .tile { display: grid; justify-items: start; gap: 4px; padding: 12px 14px; border-radius: var(--radius); border: 1px solid var(--line); background: var(--panel); text-align: left; transition: border-color 120ms var(--ease-out); }
+  .tile:hover { border-color: color-mix(in oklab, var(--accent) 60%, var(--line)); }
+  .tile :global(svg) { color: var(--accent); }
+  .tname { font-weight: 600; font-size: 13px; max-width: 100%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+  .tools { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .search { position: relative; display: flex; align-items: center; color: var(--muted); }
+  .search :global(svg) { position: absolute; left: 10px; }
+  .search .input { padding-left: 32px; width: 240px; }
+  .sel { padding: 0 8px; }
+  .bulk { display: flex; gap: 8px; align-items: center; margin-left: auto; padding-left: 12px; border-left: 1px solid var(--line); }
+
+  .rows { position: relative; overflow: auto; border: 1px solid var(--line); border-radius: var(--radius); background: var(--panel); min-height: 0; }
+  .space { position: relative; }
+  .row { display: grid; grid-template-columns: 28px minmax(0, 1fr) 120px 52px 52px 56px 128px; gap: 10px; align-items: center; padding: 0 14px; height: 40px; border-bottom: 1px solid var(--line); font-size: 13px; }
+  .space .row { position: absolute; left: 0; right: 0; top: 0; }
+  .row.head { position: sticky; top: 0; background: var(--panel); font-size: 10px; letter-spacing: 0.08em; color: var(--muted); z-index: 1; }
+  .hcell { border: none; background: none; padding: 0; text-align: left; font: inherit; color: var(--muted); letter-spacing: inherit; }
+  .hcell.on, .hcell:hover { color: var(--text); }
+  .row.sel { background: color-mix(in oklab, var(--accent) 7%, var(--panel)); }
+  .row input[type="checkbox"] { accent-color: var(--accent); }
+  .t { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .gcell { height: 26px; width: 100%; border: 1px solid transparent; background: transparent; border-radius: var(--radius-sm); padding: 0 8px; font-size: 12px; outline: none; }
+  .gcell:hover, .gcell:focus { border-color: var(--line); background: var(--well); }
+  .gcell::placeholder { color: var(--muted); }
+  .racts { display: flex; justify-content: end; align-items: center; gap: 2px; }
+  .err { color: var(--danger); font-style: normal; font-size: 12px; }
+  .req { height: 28px; padding: 0 10px; font-size: 12px; }
+  .skel span { height: 10px; border-radius: 3px; background: var(--well); }
+  .skel { grid-template-columns: 1fr 80px 60px; }
+  .empty { display: grid; align-content: center; justify-items: start; gap: 10px; padding: 40px; border: 1px dashed var(--line); border-radius: var(--radius); }
+  .empty p { margin: 0; max-width: 56ch; }
+  .small { font-size: 12px; margin: 0; }
+  .tiny { font-size: 11px; margin: 0; }
+  .warn { color: var(--danger); }
+  .ta { height: auto; padding: 8px 12px; resize: vertical; font: 13px/1.4 var(--sans); }
+</style>

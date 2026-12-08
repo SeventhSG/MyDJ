@@ -1,0 +1,146 @@
+//! The AI sidecar: the Python engine (`mydj.serve`) as a child process speaking JSON lines.
+//!
+//! Requests carry an id and resolve a waiting oneshot. Unsolicited events are routed: audio
+//! chunks go straight to the player, everything else is emitted to the UI as `ai://event`.
+
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Write};
+use std::path::PathBuf;
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+
+use serde_json::{Value, json};
+use tokio::sync::oneshot;
+
+type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>;
+
+pub struct Sidecar {
+    stdin: Mutex<ChildStdin>,
+    child: Mutex<Child>,
+    next_id: AtomicU64,
+    pending: Pending,
+}
+
+impl Sidecar {
+    /// Start the engine in `root` (see `setup::ensure`), which holds `src/` and `.venv/`.
+    pub fn spawn(
+        root: PathBuf,
+        on_event: impl Fn(String, Value) + Send + 'static,
+    ) -> Result<Arc<Self>, String> {
+        let python = root.join(".venv").join("Scripts").join("python.exe");
+        if !python.is_file() {
+            return Err(format!("The AI engine was not found at {}", root.display()));
+        }
+        let mut cmd = Command::new(&python);
+        cmd.args(["-m", "mydj.serve"])
+            .current_dir(&root)
+            .env("PYTHONPATH", root.join("src"))
+            .env("PYTHONIOENCODING", "utf-8")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("Could not start the AI engine: {e}"))?;
+        let stdin = child.stdin.take().ok_or("no stdin")?;
+        let stdout = child.stdout.take().ok_or("no stdout")?;
+        let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
+        let sc = Arc::new(Sidecar {
+            stdin: Mutex::new(stdin),
+            child: Mutex::new(child),
+            next_id: AtomicU64::new(1),
+            pending: pending.clone(),
+        });
+
+        thread::Builder::new()
+            .name("sidecar-reader".into())
+            .spawn(move || {
+                for line in BufReader::new(stdout).lines() {
+                    let Ok(line) = line else { break };
+                    let Ok(msg) = serde_json::from_str::<Value>(&line) else {
+                        continue;
+                    };
+                    if let Some(id) = msg.get("id").and_then(Value::as_u64) {
+                        if let Some(tx) = pending.lock().unwrap().remove(&id) {
+                            let res = if msg.get("ok").and_then(Value::as_bool) == Some(true) {
+                                Ok(msg.get("result").cloned().unwrap_or(Value::Null))
+                            } else {
+                                Err(msg
+                                    .get("error")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("engine error")
+                                    .to_string())
+                            };
+                            let _ = tx.send(res);
+                        }
+                    } else if let Some(name) = msg.get("event").and_then(Value::as_str) {
+                        on_event(
+                            name.to_string(),
+                            msg.get("data").cloned().unwrap_or(Value::Null),
+                        );
+                    }
+                }
+                // The engine exited: fail everything still waiting.
+                for (_, tx) in pending.lock().unwrap().drain() {
+                    let _ = tx.send(Err("The AI engine stopped".into()));
+                }
+                on_event("engine_exit".into(), Value::Null);
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(sc)
+    }
+
+    fn write(&self, msg: &Value) -> Result<(), String> {
+        let mut w = self.stdin.lock().unwrap();
+        writeln!(w, "{msg}")
+            .and_then(|_| w.flush())
+            .map_err(|e| format!("The AI engine is not responding: {e}"))
+    }
+
+    pub async fn call(&self, cmd: &str, args: Value) -> Result<Value, String> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = oneshot::channel();
+        self.pending.lock().unwrap().insert(id, tx);
+        if let Err(e) = self.write(&json!({"id": id, "cmd": cmd, "args": args})) {
+            self.pending.lock().unwrap().remove(&id);
+            return Err(e);
+        }
+        rx.await.map_err(|_| "The AI engine stopped".to_string())?
+    }
+
+    /// Fire and forget (position reports).
+    pub fn notify(&self, cmd: &str, args: Value) {
+        let _ = self.write(&json!({"id": null, "cmd": cmd, "args": args}));
+    }
+
+    pub fn shutdown(&self) {
+        let _ = self.write(&json!({"cmd": "quit"}));
+        let mut child = self.child.lock().unwrap();
+        for _ in 0..20 {
+            if let Ok(Some(_)) = child.try_wait() {
+                return;
+            }
+            thread::sleep(std::time::Duration::from_millis(50));
+        }
+        // The venv's python.exe is a launcher that runs the real interpreter as its child, and
+        // the engine has a GPU helper of its own: kill the whole tree, not only the launcher.
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let _ = Command::new("taskkill")
+                .args(["/T", "/F", "/PID", &child.id().to_string()])
+                .creation_flags(CREATE_NO_WINDOW)
+                .status();
+        }
+        let _ = child.kill();
+    }
+}

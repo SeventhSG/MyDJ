@@ -1,0 +1,11 @@
+{
+  "bundle": {
+    "resources": {
+      "../../src/mydj/": "engine/src/mydj/",
+      "../../pyproject.toml": "engine/pyproject.toml",
+      "../../uv.lock": "engine/uv.lock",
+      "../../.python-version": "engine/.python-version",
+      "bin/uv.exe": "engine/uv.exe"
+    }
+  }
+}

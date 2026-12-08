@@ -1,0 +1,110 @@
+<script lang="ts">
+  // The questions MyDJ asks before it takes over: the room, the order, the songs. Then it preps.
+  import { app, type Mood } from "../state.svelte";
+  import XIcon from "phosphor-svelte/lib/XIcon";
+  import Logo from "../ui/Logo.svelte";
+
+  const MOODS: { id: Mood; name: string; text: string }[] = [
+    { id: "chill", name: "Chill", text: "Long smooth blends, songs play out. Dinner, warm-up, talking." },
+    { id: "normal", name: "Normal", text: "A party that moves. Mashups and loops, songs get their best part." },
+    { id: "hype", name: "Hype", text: "Fast cuts to the hooks, drops on drops. The floor is full." },
+    { id: "auto", name: "Let MyDJ read it", text: "Starts easy, builds, rests, builds again. Picks per transition." },
+  ];
+
+  let step = $state(0);
+  const songs = $derived(app.selected.length >= 2 ? app.selected : app.tracks.map((t) => t.path));
+
+  async function go() {
+    app.selected = songs;
+    step = 3;
+    const ok = await app.prepare();
+    if (!ok) { step = 2; return; }
+    app.aiMode = true;
+    app.setupOpen = false;
+    app.view = "deck";
+    app.t = 0;
+    // MyDJ takes over: the set starts by itself the moment the first song is rendered.
+    if (app.ready.includes(0)) app.play(0);
+    else app.autoStart = true;
+  }
+</script>
+
+<!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
+<div class="scrim" onclick={() => !app.preparing && (app.setupOpen = false)}>
+  <div class="dlg" role="dialog" tabindex="-1" aria-modal="true" aria-label="AI mode setup" onclick={(e) => e.stopPropagation()}>
+    <header>
+      <div class="persona"><span class="av"><Logo size={18} /></span><div><div class="name">MyDJ</div><div class="muted small">your DJ tonight</div></div></div>
+      <div class="steps mono">{#each [0, 1, 2] as i}<span class:on={step >= i}></span>{/each}</div>
+      {#if !app.preparing}<button class="x" aria-label="Close" onclick={() => (app.setupOpen = false)}><XIcon size={16} /></button>{/if}
+    </header>
+
+    {#if step === 0}
+      <h2 class="q">What is the room like right now?</h2>
+      <div class="opts">
+        {#each MOODS as m}
+          <button class="opt" class:on={app.settings.mood === m.id} onclick={() => { app.settings.mood = m.id; app.save(); }}>
+            <span class="on-name">{m.name}</span><span class="muted small">{m.text}</span>
+          </button>
+        {/each}
+      </div>
+      <footer><span></span><button class="btn primary" onclick={() => (step = 1)}>Next</button></footer>
+    {:else if step === 1}
+      <h2 class="q">Who picks the order?</h2>
+      <div class="opts two">
+        <button class="opt" class:on={app.settings.letAiOrder} onclick={() => { app.settings.letAiOrder = true; app.save(); }}>
+          <span class="on-name">MyDJ does</span><span class="muted small">Orders the songs so every handover has a clean way in and the energy follows the mood.</span>
+        </button>
+        <button class="opt" class:on={!app.settings.letAiOrder} onclick={() => { app.settings.letAiOrder = false; app.save(); }}>
+          <span class="on-name">Keep my order</span><span class="muted small">Plays them as picked and finds the best transition for each pair.</span>
+        </button>
+      </div>
+      <footer><button class="btn ghost" onclick={() => (step = 0)}>Back</button><button class="btn primary" onclick={() => (step = 2)}>Next</button></footer>
+    {:else if step === 2}
+      <h2 class="q">Ready to prep {songs.length} songs?</h2>
+      {#if songs.length < 2}
+        <p class="muted">There are not enough songs yet. Add a music folder in the library first.</p>
+        <footer><button class="btn ghost" onclick={() => (step = 1)}>Back</button><button class="btn primary" onclick={() => { app.setupOpen = false; app.view = "library"; }}>Open library</button></footer>
+      {:else}
+        <p class="muted">MyDJ listens to every song first: beats, keys, where the vocals sit, where each verse ends. New songs take about half a minute each, songs it has heard before are instant. Requests during the set slot in after the next song.</p>
+        <footer><button class="btn ghost" onclick={() => (step = 1)}>Back</button><button class="btn primary" onclick={go}>Prep the set</button></footer>
+      {/if}
+    {:else}
+      <h2 class="q">Listening to the songs</h2>
+      {#if app.progress?.task === "analyze" && app.progress.n}
+        <div class="pbar"><div style:transform={`scaleX(${(app.progress.i ?? 0) / app.progress.n})`}></div></div>
+        <p class="muted mono small">{app.progress.i} of {app.progress.n}</p>
+      {:else}
+        <div class="pbar busy"><div></div></div>
+        <p class="muted small">Planning the order and every transition</p>
+      {/if}
+    {/if}
+  </div>
+</div>
+
+<style>
+  .scrim { position: fixed; inset: 0; z-index: 20; display: grid; place-items: center; background: color-mix(in oklab, var(--bg) 70%, transparent); backdrop-filter: blur(6px); animation: fade 160ms var(--ease-out); }
+  .dlg { width: min(640px, calc(100vw - 48px)); background: var(--panel); border: 1px solid var(--line); border-radius: 14px; padding: 22px; display: grid; gap: 18px; animation: rise 220ms var(--ease-out); }
+  header { display: flex; align-items: center; gap: 16px; }
+  .persona { display: flex; gap: 10px; align-items: center; flex: 1; }
+  .av { width: 34px; height: 34px; border-radius: 50%; display: grid; place-items: center; background: var(--well); color: var(--accent); border: 1px solid var(--line); }
+  .name { font-weight: 600; }
+  .steps { display: flex; gap: 4px; }
+  .steps span { width: 18px; height: 3px; border-radius: 2px; background: var(--line); }
+  .steps span.on { background: var(--accent); }
+  .x { border: none; background: none; color: var(--muted); padding: 6px; border-radius: 6px; }
+  .q { margin: 0; font-size: 20px; font-weight: 600; letter-spacing: -0.02em; }
+  .opts { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  .opt { display: grid; gap: 4px; text-align: left; padding: 14px; border-radius: var(--radius); border: 1px solid var(--line); background: var(--well); transition: border-color 120ms var(--ease-out); }
+  .opt:hover { border-color: color-mix(in oklab, var(--text) 25%, var(--line)); }
+  .opt.on { border-color: var(--accent); background: color-mix(in oklab, var(--accent) 8%, var(--well)); }
+  .on-name { font-weight: 600; }
+  .small { font-size: 12px; }
+  p { margin: 0; }
+  footer { display: flex; justify-content: space-between; }
+  .pbar { height: 4px; border-radius: 2px; background: var(--well); overflow: hidden; }
+  .pbar div { height: 100%; background: var(--accent); transform-origin: left; transition: transform 300ms var(--ease-out); }
+  .pbar.busy div { width: 30%; animation: slide 1.2s ease-in-out infinite; }
+  @keyframes slide { from { transform: translateX(-100%); } to { transform: translateX(340%); } }
+  @keyframes fade { from { opacity: 0; } }
+  @keyframes rise { from { opacity: 0; transform: translateY(8px) scale(0.99); } }
+</style>

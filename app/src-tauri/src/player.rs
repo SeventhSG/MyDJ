@@ -1,0 +1,493 @@
+//! Live audio output.
+//!
+//! The AI sidecar renders the master in chunks (raw f32 stereo at 44.1 kHz) and writes them to
+//! files. The feeder thread reads each chunk, resamples it to the device rate and pushes it into a
+//! lock-free ring buffer. The audio callback only pops from that buffer, applies the master volume
+//! and counts frames, so the play position comes straight from what the device has consumed.
+
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread;
+use std::time::Duration;
+
+use audioadapter_buffers::direct::InterleavedSlice;
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use rubato::{Fft, FixedSync, Resampler};
+use serde::Serialize;
+
+use crate::fx::{Fx, FxControls};
+
+pub const SOURCE_RATE: u32 = 44_100;
+const SCRATCH_S: f32 = 0.42;
+
+/// A short baby scratch on the first moments of `src` (interleaved stereo at the source rate):
+/// two strokes forward and back over the first 0.16 s, louder while the record moves, ending
+/// exactly at the start so normal playback continues seamlessly.
+fn scratch_intro(src: &[f32]) -> Vec<f32> {
+    let n = (SCRATCH_S * SOURCE_RATE as f32) as usize;
+    let frames = src.len() / 2;
+    let reach = 0.16 * SOURCE_RATE as f32;
+    let mut out = Vec::with_capacity(n * 2);
+    let tau = std::f32::consts::TAU;
+    for i in 0..n {
+        let u = i as f32 / n as f32;
+        let pos = reach * (1.0 - (tau * 2.0 * u).cos()) * 0.5;
+        let speed = (tau * 2.0 * u).sin().abs();
+        let gain = (0.3 + 0.7 * speed) * (i as f32 / 132.0).min(1.0);
+        let j = pos.floor() as usize;
+        let f = pos - j as f32;
+        for c in 0..2 {
+            let a = src.get((j.min(frames.saturating_sub(1))) * 2 + c).copied().unwrap_or(0.0);
+            let b = src.get(((j + 1).min(frames.saturating_sub(1))) * 2 + c).copied().unwrap_or(0.0);
+            out.push((a + (b - a) * f) * gain);
+        }
+    }
+    out
+}
+const RING_SECONDS: f32 = 4.0;
+
+#[derive(Serialize, Clone)]
+pub struct OutputDevice {
+    pub id: String,
+    pub name: String,
+    pub default: bool,
+}
+
+/// State shared between the audio callback, the feeder and the app.
+pub struct Shared {
+    pub played: AtomicU64,  // device frames consumed since the current start
+    pub start_t: AtomicU64, // f64 bits: set position (seconds) at the current start
+    pub out_rate: AtomicU32,
+    pub volume: AtomicU32, // f32 bits
+    pub paused: AtomicBool,
+    pub underruns: AtomicU64,
+    pub generation: AtomicU64, // stream generation the player accepts chunks from
+    pub drain: AtomicBool,
+    pub scratch: AtomicBool,   // set by start(): open the new position with a short scratch
+    pub fx: FxControls,        // live deck effects over the rendered set
+}
+
+impl Shared {
+    pub fn position(&self) -> f64 {
+        let rate = self.out_rate.load(Ordering::Relaxed).max(1) as f64;
+        f64::from_bits(self.start_t.load(Ordering::Relaxed))
+            + self.played.load(Ordering::Relaxed) as f64 / rate
+    }
+}
+
+pub struct Chunk {
+    pub path: PathBuf,
+    pub generation: u64,
+}
+
+enum Cmd {
+    Open(Option<String>),
+    Pause(bool),
+}
+
+pub struct Player {
+    pub shared: Arc<Shared>,
+    cmd: Sender<Cmd>,
+    chunks: Sender<Chunk>,
+    flush: Arc<AtomicBool>,
+    device: std::sync::Mutex<Option<Option<String>>>, // None until the first open
+}
+
+pub fn list_devices() -> Vec<OutputDevice> {
+    let host = cpal::default_host();
+    let default_id = host
+        .default_output_device()
+        .and_then(|d| d.id().ok())
+        .map(|i| i.to_string());
+    let mut out = Vec::new();
+    if let Ok(devs) = host.output_devices() {
+        for d in devs {
+            let (Ok(id), Ok(desc)) = (d.id(), d.description()) else {
+                continue;
+            };
+            let id = id.to_string();
+            out.push(OutputDevice {
+                default: Some(&id) == default_id.as_ref(),
+                id,
+                name: desc.name().to_string(),
+            });
+        }
+    }
+    out
+}
+
+impl Player {
+    pub fn new(on_error: impl Fn(String) + Send + Sync + 'static) -> Self {
+        let shared = Arc::new(Shared {
+            played: AtomicU64::new(0),
+            start_t: AtomicU64::new(0f64.to_bits()),
+            out_rate: AtomicU32::new(48_000),
+            volume: AtomicU32::new(0.8f32.to_bits()),
+            paused: AtomicBool::new(true),
+            underruns: AtomicU64::new(0),
+            generation: AtomicU64::new(0),
+            drain: AtomicBool::new(false),
+            scratch: AtomicBool::new(false),
+            fx: FxControls::new(),
+        });
+        let (cmd_tx, cmd_rx) = mpsc::channel::<Cmd>();
+        let (chunk_tx, chunk_rx) = mpsc::channel::<Chunk>();
+        let flush = Arc::new(AtomicBool::new(false));
+        let (prod_tx, prod_rx) = mpsc::channel::<rtrb::Producer<f32>>();
+        let on_error = Arc::new(on_error);
+
+        // The audio thread owns the device stream (cpal streams are not Send on every host).
+        {
+            let shared = shared.clone();
+            let on_error = on_error.clone();
+            thread::Builder::new()
+                .name("audio".into())
+                .spawn(move || audio_thread(cmd_rx, prod_tx, shared, on_error))
+                .expect("audio thread");
+        }
+        {
+            let shared = shared.clone();
+            let flush = flush.clone();
+            let on_error = on_error.clone();
+            thread::Builder::new()
+                .name("feeder".into())
+                .spawn(move || feeder_thread(chunk_rx, prod_rx, shared, flush, on_error))
+                .expect("feeder thread");
+        }
+        let p = Player {
+            shared,
+            cmd: cmd_tx,
+            chunks: chunk_tx,
+            flush,
+            device: std::sync::Mutex::new(None),
+        };
+        p.open(None);
+        p
+    }
+
+    /// Switch the output device. Asking for the device already in use does nothing, so a
+    /// reloaded UI restoring its settings never interrupts the music.
+    pub fn open(&self, device_id: Option<String>) {
+        let mut cur = self.device.lock().unwrap();
+        if cur.as_ref() == Some(&device_id) {
+            return;
+        }
+        *cur = Some(device_id.clone());
+        let _ = self.cmd.send(Cmd::Open(device_id));
+    }
+
+    /// Start a new stream generation at set position `t`: drops everything buffered. With
+    /// `scratch`, the new spot comes in with a short baby scratch, like a DJ dropping the needle
+    /// there; the clock starts that long before `t` so the position stays exact.
+    pub fn start(&self, generation: u64, t: f64, scratch: bool) {
+        self.shared.generation.store(generation, Ordering::SeqCst);
+        let t0 = if scratch { t - SCRATCH_S as f64 } else { t };
+        self.shared.start_t.store(t0.to_bits(), Ordering::SeqCst);
+        self.shared.scratch.store(scratch, Ordering::SeqCst);
+        self.shared.drain.store(true, Ordering::SeqCst);
+        self.shared.fx.reset.store(true, Ordering::SeqCst);
+        self.flush.store(true, Ordering::SeqCst);
+        self.set_paused(false);
+    }
+
+    pub fn push(&self, chunk: Chunk) {
+        let _ = self.chunks.send(chunk);
+    }
+
+    pub fn set_paused(&self, paused: bool) {
+        self.shared.paused.store(paused, Ordering::SeqCst);
+        let _ = self.cmd.send(Cmd::Pause(paused));
+    }
+
+    pub fn set_volume(&self, v: f32) {
+        self.shared
+            .volume
+            .store(v.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+    }
+}
+
+fn audio_thread(
+    rx: Receiver<Cmd>,
+    prod_tx: Sender<rtrb::Producer<f32>>,
+    shared: Arc<Shared>,
+    on_error: Arc<dyn Fn(String) + Send + Sync>,
+) {
+    let mut stream: Option<cpal::Stream> = None;
+    while let Ok(cmd) = rx.recv() {
+        match cmd {
+            Cmd::Open(id) => {
+                stream = None; // closes the old device first
+                match open_stream(id, &shared, on_error.clone()) {
+                    Ok((s, producer)) => {
+                        if !shared.paused.load(Ordering::SeqCst) {
+                            let _ = s.play();
+                        }
+                        stream = Some(s);
+                        let _ = prod_tx.send(producer);
+                    }
+                    Err(e) => on_error(format!("Could not open the audio output: {e}")),
+                }
+            }
+            Cmd::Pause(p) => {
+                if let Some(s) = &stream {
+                    let r = if p { s.pause() } else { s.play() };
+                    if let Err(e) = r {
+                        on_error(format!("Audio output: {e}"));
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn open_stream(
+    id: Option<String>,
+    shared: &Arc<Shared>,
+    on_error: Arc<dyn Fn(String) + Send + Sync>,
+) -> Result<(cpal::Stream, rtrb::Producer<f32>), String> {
+    let host = cpal::default_host();
+    let device = match id {
+        Some(id) => {
+            let parsed = id.parse().map_err(|_| "unknown device id".to_string())?;
+            host.device_by_id(&parsed)
+                .ok_or("that output device is not connected")?
+        }
+        None => host
+            .default_output_device()
+            .ok_or("no audio output device")?,
+    };
+    let supported = device.default_output_config().map_err(|e| e.to_string())?;
+    if supported.sample_format() != cpal::SampleFormat::F32 {
+        return Err(format!(
+            "the device wants {:?} samples; only 32-bit float is supported",
+            supported.sample_format()
+        ));
+    }
+    let config = supported.config();
+    let channels = config.channels as usize;
+    let rate = config.sample_rate;
+    shared.out_rate.store(rate, Ordering::SeqCst);
+    let (producer, mut consumer) =
+        rtrb::RingBuffer::<f32>::new((rate as f32 * RING_SECONDS) as usize * 2);
+    let sh = shared.clone();
+    // Effects and their scratch buffer are made here, before the stream runs: the callback
+    // itself never allocates.
+    let mut fx = Fx::new(rate);
+    const BLOCK: usize = 2048;
+    let mut tmp = vec![0f32; BLOCK * 2];
+    // Varispeed, like a turntable: the ring is read at `spd` frames per output frame with a cubic
+    // (Hermite) interpolation over the last four frames, so pitch and tempo move together. The
+    // set clock counts frames read from the ring, so it stays in set time at any speed.
+    const GLIDE_PER_S: f64 = 0.05; // how fast the speed moves toward the target (5% per second)
+    let mut spd = 1.0f64;
+    let mut frac = 0.0f64;
+    let mut hist = [[0f32; 2]; 4];
+    let glide = GLIDE_PER_S / rate.max(1) as f64;
+    let stream = device
+        .build_output_stream::<f32, _, _>(
+            config,
+            move |out: &mut [f32], _info| {
+                if sh.drain.load(Ordering::Acquire) {
+                    out.fill(0.0);
+                    while consumer.pop().is_ok() {}
+                    hist = [[0f32; 2]; 4];
+                    frac = 0.0;
+                    sh.played.store(0, Ordering::Relaxed);
+                    sh.drain.store(false, Ordering::Release);
+                    return;
+                }
+                if sh.paused.load(Ordering::Relaxed) {
+                    out.fill(0.0); // the driver's buffer is not guaranteed to be silent
+                    return;
+                }
+                let vol = f32::from_bits(sh.volume.load(Ordering::Relaxed));
+                let target = (f32::from_bits(sh.fx.speed.load(Ordering::Relaxed)) as f64).clamp(0.5, 1.5);
+                let frames = out.len() / channels;
+                out.fill(0.0); // whatever is not written below (underrun, extra channels) stays silent
+                let mut read: u64 = 0;
+                let mut starved = false;
+                let mut done = 0;
+                while done < frames {
+                    let m = (frames - done).min(BLOCK);
+                    for k in 0..m {
+                        // step forward through the ring until the read point is between hist[1] and hist[2]
+                        while frac >= 1.0 {
+                            if consumer.slots() < 2 {
+                                starved = true;
+                                break;
+                            }
+                            let l = consumer.pop().unwrap_or(0.0);
+                            let r = consumer.pop().unwrap_or(0.0);
+                            hist = [hist[1], hist[2], hist[3], [l, r]];
+                            read += 1;
+                            frac -= 1.0;
+                        }
+                        if frac >= 1.0 {
+                            tmp[2 * k] = 0.0; // underrun: silence, and wait for audio
+                            tmp[2 * k + 1] = 0.0;
+                            continue;
+                        }
+                        let t = frac as f32;
+                        for ch in 0..2 {
+                            let (y0, y1, y2, y3) = (hist[0][ch], hist[1][ch], hist[2][ch], hist[3][ch]);
+                            let c1 = 0.5 * (y2 - y0);
+                            let c2 = y0 - 2.5 * y1 + 2.0 * y2 - 0.5 * y3;
+                            let c3 = 0.5 * (y3 - y0) + 1.5 * (y1 - y2);
+                            tmp[2 * k + ch] = ((c3 * t + c2) * t + c1) * t + y1;
+                        }
+                        frac += spd;
+                        spd += (target - spd).clamp(-glide, glide);
+                    }
+                    fx.process(&mut tmp[..2 * m], &sh.fx, spd as f32);
+                    for k in 0..m {
+                        let o = &mut out[(done + k) * channels..(done + k + 1) * channels];
+                        o[0] = tmp[2 * k] * vol;
+                        if channels > 1 {
+                            o[1] = tmp[2 * k + 1] * vol;
+                        }
+                    }
+                    done += m;
+                }
+                if starved {
+                    sh.underruns.fetch_add(1, Ordering::Relaxed);
+                }
+                sh.played.fetch_add(read, Ordering::Relaxed);
+            },
+            move |e| on_error(format!("Audio output error: {e}")),
+            None,
+        )
+        .map_err(|e| e.to_string())?;
+    Ok((stream, producer))
+}
+
+fn feeder_thread(
+    rx: Receiver<Chunk>,
+    prod_rx: Receiver<rtrb::Producer<f32>>,
+    shared: Arc<Shared>,
+    flush: Arc<AtomicBool>,
+    on_error: Arc<dyn Fn(String) + Send + Sync>,
+) {
+    let mut producer: Option<rtrb::Producer<f32>> = None;
+    let mut resampler: Option<(u32, Fft<f32>)> = None;
+    let mut pending: VecDeque<f32> = VecDeque::new(); // resampled, waiting for ring space
+    let mut input: Vec<f32> = Vec::new(); // source samples waiting for a full resampler block
+    let mut pending_chunks: VecDeque<Chunk> = VecDeque::new();
+    let mut scratch_due = false;
+    loop {
+        if let Ok(p) = prod_rx.try_recv() {
+            producer = Some(p); // new device: its ring starts empty
+            resampler = None;
+        }
+        if flush.swap(false, Ordering::SeqCst) {
+            scratch_due = shared.scratch.swap(false, Ordering::SeqCst);
+            pending.clear();
+            input.clear();
+            resampler = None;
+            // Old chunks still queued in the channel belong to the old generation: drop them.
+            while let Ok(c) = rx.try_recv() {
+                if c.generation == shared.generation.load(Ordering::SeqCst) {
+                    pending_chunks.push_back(c);
+                } else {
+                    let _ = std::fs::remove_file(&c.path);
+                }
+            }
+            // Wait for the callback to empty the ring (bounded, in case the device is gone).
+            for _ in 0..50 {
+                if !shared.drain.load(Ordering::Acquire) {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+        let rate = shared.out_rate.load(Ordering::SeqCst);
+
+        // Move pending samples into the ring.
+        if let Some(p) = producer.as_mut() {
+            let n = p.slots().min(pending.len());
+            for _ in 0..n {
+                let _ = p.push(pending.pop_front().unwrap());
+            }
+        }
+        if pending.len() > (rate as usize) * 2 {
+            thread::sleep(Duration::from_millis(20));
+            continue;
+        }
+
+        let next = match pending_chunks.pop_front() {
+            Some(c) => Ok(c),
+            None => rx.recv_timeout(Duration::from_millis(20)),
+        };
+        match next {
+            Ok(chunk) => {
+                if chunk.generation != shared.generation.load(Ordering::SeqCst) {
+                    let _ = std::fs::remove_file(&chunk.path);
+                    continue;
+                }
+                let data = match std::fs::read(&chunk.path) {
+                    Ok(d) => d,
+                    Err(e) => {
+                        on_error(format!("Lost a chunk of audio: {e}"));
+                        continue;
+                    }
+                };
+                let _ = std::fs::remove_file(&chunk.path);
+                let samples: Vec<f32> = data
+                    .chunks_exact(4)
+                    .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                    .collect();
+                if scratch_due {
+                    scratch_due = false;
+                    input.extend(scratch_intro(&samples));
+                }
+                input.extend(samples);
+                if rate == SOURCE_RATE {
+                    pending.extend(input.drain(..));
+                    continue;
+                }
+                if resampler.as_ref().map(|(r, _)| *r) != Some(rate) {
+                    match Fft::<f32>::new(
+                        SOURCE_RATE as usize,
+                        rate as usize,
+                        1024,
+                        2,
+                        FixedSync::Input,
+                    ) {
+                        Ok(r) => resampler = Some((rate, r)),
+                        Err(e) => {
+                            on_error(format!("Resampler: {e}"));
+                            continue;
+                        }
+                    }
+                }
+                let (_, rs) = resampler.as_mut().unwrap();
+                let mut out = vec![0f32; rs.output_frames_max() * 2];
+                loop {
+                    let need = rs.input_frames_next();
+                    if input.len() < need * 2 {
+                        break;
+                    }
+                    let block: Vec<f32> = input.drain(..need * 2).collect();
+                    let cap = out.len() / 2;
+                    let (Ok(inp), Ok(mut outp)) = (
+                        InterleavedSlice::new(&block, 2, need),
+                        InterleavedSlice::new_mut(&mut out, 2, cap),
+                    ) else {
+                        break;
+                    };
+                    match rs.process_into_buffer(&inp, &mut outp, None) {
+                        Ok((_, written)) => pending.extend(out[..written * 2].iter().copied()),
+                        Err(e) => {
+                            on_error(format!("Resampler: {e}"));
+                            break;
+                        }
+                    }
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => return,
+        }
+    }
+}
