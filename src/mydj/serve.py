@@ -826,6 +826,11 @@ def handle(s: Session, cmd: str, a: dict):
             if time.time() - s.started_at > 1.5 or abs(t - s.play_t) < 3.0:
                 s.play_t = t
         return None
+    if cmd == "voice.say":
+        # An announcement over the deck, from an addon (or later the DJ itself).
+        from .voice import say
+
+        return say(a, cache_root())
     if cmd == "fetch":
         from .ytsource import fetch
 
@@ -838,6 +843,9 @@ def handle(s: Session, cmd: str, a: dict):
         return {"files": [str(f) for f in files], "folder": str(folder.resolve())}
     raise ValueError(f"unknown command {cmd!r}")
 
+
+# Slow, but must not wait behind song analysis: an announcement is due now.
+OWN_THREAD = {"voice.say"}
 
 QUICK = {"ping", "player.position", "stream.stop", "stream.start", "set.state", "set.clear", "move.rate"}
 
@@ -939,6 +947,8 @@ def main() -> None:
             break
         if cmd in QUICK:
             run(rid, cmd, args)
+        elif cmd in OWN_THREAD:
+            threading.Thread(target=run, args=(rid, cmd, args), daemon=True, name=cmd).start()
         else:
             jobs.put((rid, cmd, args))
 

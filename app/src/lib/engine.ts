@@ -55,6 +55,34 @@ export type Device = { id: string; name: string; default: boolean };
 /** The first-launch engine setup on a new PC: copy, sync (downloading), done or failed. */
 export type EngineSetup = { stage: "copy" | "sync" | "done" | "failed"; line: string };
 
+/** An addon installed in the addons folder, as the Rust core reports it. */
+export type AddonInfo = {
+  id: string; name: string; version: string; description: string;
+  permissions: string[]; enabled: boolean; hasKey: boolean;
+};
+export type AddonsState = {
+  folder: string; port: number; addons: AddonInfo[]; listen: string; allow: string[];
+  bound: string[]; errors: string[]; activity: { t: number; addon: string; action: string; ok: boolean }[];
+};
+/** A call from an addon, for the UI to carry out and answer. */
+export type AddonCall = { id: number; addon: string; name: string; action: string; args: Record<string, unknown> };
+
+export const addons = {
+  state: () => invoke<AddonsState>("addons_state"),
+  enable: (id: string, on: boolean) => invoke<void>("addon_enable", { id, on }),
+  key: (id: string, fresh = false) => invoke<string>("addon_key", { id, fresh }),
+  network: (listen: string, allow: string[]) => invoke<void>("addons_network", { listen, allow }),
+  reply: (id: number, ok: boolean, data: unknown) => invoke<void>("addon_reply", { id, ok, data }),
+};
+
+export function onAddonCall(cb: (c: AddonCall) => void): Promise<UnlistenFn> {
+  return listen<AddonCall>("addon://call", (e) => cb(e.payload));
+}
+
+export function onAddonsChanged(cb: () => void): Promise<UnlistenFn> {
+  return listen("addons://changed", () => cb());
+}
+
 export const ai = <T = unknown>(cmd: string, args: Record<string, unknown> = {}) => invoke<T>("ai_call", { cmd, args });
 
 export const engine = {
@@ -85,6 +113,8 @@ export const engine = {
   volume: (volume: number) => invoke<void>("set_volume", { volume }),
   devices: () => invoke<Device[]>("audio_devices"),
   device: (id: string | null) => invoke<void>("audio_device", { id }),
+  say: (text: string, provider: string, voice: string, endpoint: string, lang: string, voiceEn: string, voiceBg: string) =>
+    invoke<{ seconds: number; voice: string | null; note: string | null }>("voice_say", { text, provider, voice, endpoint, lang, voiceEn, voiceBg }),
 };
 
 export type AiEvent = { name: string; data: any };

@@ -22,6 +22,11 @@ use crate::fx::{Fx, FxControls};
 
 pub const SOURCE_RATE: u32 = 44_100;
 const SCRATCH_S: f32 = 0.42;
+const VOICE_LEAD_S: f64 = 0.35;   // silence before an announcement while the music ducks
+const VOICE_MAX_S: f32 = 40.0;    // longest announcement the voice ring holds
+const DUCK: f32 = 0.28;           // music level under a voice
+const DUCK_ATTACK_S: f32 = 0.18;
+const DUCK_RELEASE_S: f32 = 0.7;
 
 /// A short baby scratch on the first moments of `src` (interleaved stereo at the source rate):
 /// two strokes forward and back over the first 0.16 s, louder while the record moves, ending
@@ -68,6 +73,9 @@ pub struct Shared {
     pub drain: AtomicBool,
     pub scratch: AtomicBool,   // set by start(): open the new position with a short scratch
     pub fx: FxControls,        // live deck effects over the rendered set
+    /// Spoken announcements (interleaved stereo at the device rate), mixed over the music with
+    /// the music ducked under them. The callback owns the other end.
+    pub voice: std::sync::Mutex<Option<rtrb::Producer<f32>>>,
 }
 
 impl Shared {
@@ -132,6 +140,7 @@ impl Player {
             drain: AtomicBool::new(false),
             scratch: AtomicBool::new(false),
             fx: FxControls::new(),
+            voice: std::sync::Mutex::new(None),
         });
         let (cmd_tx, cmd_rx) = mpsc::channel::<Cmd>();
         let (chunk_tx, chunk_rx) = mpsc::channel::<Chunk>();
@@ -202,11 +211,52 @@ impl Player {
         let _ = self.cmd.send(Cmd::Pause(paused));
     }
 
+    /// Speak over the deck: `src` is interleaved stereo at `rate`. The music ducks a moment
+    /// before the voice starts and comes back after it. Returns how long it will speak.
+    pub fn say(&self, src: &[f32], rate: u32) -> Result<f64, String> {
+        let out_rate = self.shared.out_rate.load(Ordering::SeqCst).max(1) as f64;
+        if src.len() < 2 {
+            return Err("nothing to say".into());
+        }
+        let buf = voice_frames(src, rate, out_rate);
+        let frames_out = buf.len() / 2 - (out_rate * VOICE_LEAD_S) as usize;
+        let mut slot = self.shared.voice.lock().unwrap();
+        let prod = slot.as_mut().ok_or("no audio output is open")?;
+        if prod.slots() < buf.len() {
+            return Err("still speaking: try again when this announcement ends".into());
+        }
+        for v in buf {
+            let _ = prod.push(v);
+        }
+        Ok(frames_out as f64 / out_rate)
+    }
+
     pub fn set_volume(&self, v: f32) {
         self.shared
             .volume
             .store(v.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
     }
+}
+
+/// A voice clip (interleaved stereo at `rate`) resampled to the device rate, after a short
+/// silence so the music has ducked before the first word. Linear resampling is plenty for a voice.
+fn voice_frames(src: &[f32], rate: u32, out_rate: f64) -> Vec<f32> {
+    let frames_in = src.len() / 2;
+    let step = rate as f64 / out_rate;
+    let frames_out = ((frames_in as f64) / step) as usize;
+    let lead = (out_rate * VOICE_LEAD_S) as usize;
+    let mut buf = Vec::with_capacity((lead + frames_out) * 2);
+    buf.resize(lead * 2, 0.0);
+    for i in 0..frames_out {
+        let x = i as f64 * step;
+        let j = x as usize;
+        let f = (x - j as f64) as f32;
+        let k = (j + 1).min(frames_in - 1);
+        for ch in 0..2 {
+            buf.push(src[j * 2 + ch] * (1.0 - f) + src[k * 2 + ch] * f);
+        }
+    }
+    buf
 }
 
 fn audio_thread(
@@ -272,6 +322,11 @@ fn open_stream(
     shared.out_rate.store(rate, Ordering::SeqCst);
     let (producer, mut consumer) =
         rtrb::RingBuffer::<f32>::new((rate as f32 * RING_SECONDS) as usize * 2);
+    let (voice_prod, mut voice) = rtrb::RingBuffer::<f32>::new((rate as f32 * VOICE_MAX_S) as usize * 2);
+    *shared.voice.lock().unwrap() = Some(voice_prod); // a new device starts with no voice queued
+    let mut duck = 1.0f32;
+    let attack = 1.0 - (-1.0 / (DUCK_ATTACK_S * rate as f32)).exp();
+    let release = 1.0 - (-1.0 / (DUCK_RELEASE_S * rate as f32)).exp();
     let sh = shared.clone();
     // Effects and their scratch buffer are made here, before the stream runs: the callback
     // itself never allocates.
@@ -299,11 +354,23 @@ fn open_stream(
                     sh.drain.store(false, Ordering::Release);
                     return;
                 }
+                let vol = f32::from_bits(sh.volume.load(Ordering::Relaxed));
                 if sh.paused.load(Ordering::Relaxed) {
                     out.fill(0.0); // the driver's buffer is not guaranteed to be silent
+                    // An announcement still plays with the deck stopped.
+                    for o in out.chunks_mut(channels) {
+                        if voice.slots() < 2 {
+                            break;
+                        }
+                        let l = voice.pop().unwrap_or(0.0);
+                        let r = voice.pop().unwrap_or(0.0);
+                        o[0] = l * vol;
+                        if channels > 1 {
+                            o[1] = r * vol;
+                        }
+                    }
                     return;
                 }
-                let vol = f32::from_bits(sh.volume.load(Ordering::Relaxed));
                 let target = (f32::from_bits(sh.fx.speed.load(Ordering::Relaxed)) as f64).clamp(0.5, 1.5);
                 let frames = out.len() / channels;
                 out.fill(0.0); // whatever is not written below (underrun, extra channels) stays silent
@@ -344,9 +411,15 @@ fn open_stream(
                     fx.process(&mut tmp[..2 * m], &sh.fx, spd as f32);
                     for k in 0..m {
                         let o = &mut out[(done + k) * channels..(done + k + 1) * channels];
-                        o[0] = tmp[2 * k] * vol;
+                        let (vl, vr, speaking) = if voice.slots() >= 2 {
+                            (voice.pop().unwrap_or(0.0), voice.pop().unwrap_or(0.0), true)
+                        } else {
+                            (0.0, 0.0, false)
+                        };
+                        duck += if speaking { (DUCK - duck) * attack } else { (1.0 - duck) * release };
+                        o[0] = (tmp[2 * k] * duck + vl) * vol;
                         if channels > 1 {
-                            o[1] = tmp[2 * k + 1] * vol;
+                            o[1] = (tmp[2 * k + 1] * duck + vr) * vol;
                         }
                     }
                     done += m;
@@ -489,5 +562,38 @@ fn feeder_thread(
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => return,
         }
+    }
+}
+
+#[cfg(test)]
+mod voice_tests {
+    use super::*;
+
+    #[test]
+    fn voice_is_resampled_after_a_lead_in() {
+        // one second of a 441 Hz tone at 44.1 kHz, left only
+        let src: Vec<f32> = (0..44_100)
+            .flat_map(|i| [(i as f32 * 441.0 * std::f32::consts::TAU / 44_100.0).sin(), 0.0])
+            .collect();
+        let out = voice_frames(&src, 44_100, 48_000.0);
+        let lead = (48_000.0 * VOICE_LEAD_S) as usize;
+        assert_eq!(out.len() / 2, lead + 48_000, "length follows the device rate");
+        assert!(out[..lead * 2].iter().all(|&v| v == 0.0), "silent lead-in");
+        let body = &out[lead * 2..];
+        assert!(body.iter().skip(1).step_by(2).all(|&v| v == 0.0), "channels stay apart");
+        let peak = body.iter().step_by(2).fold(0f32, |m, v| m.max(v.abs()));
+        assert!(peak > 0.98 && peak <= 1.0, "level kept: {peak}");
+        // the tone still crosses zero 882 times a second: pitch unchanged
+        let left: Vec<f32> = body.iter().step_by(2).copied().collect();
+        let crossings = left.windows(2).filter(|w| (w[0] < 0.0) != (w[1] < 0.0)).count();
+        assert!((878..=886).contains(&crossings), "{crossings}");
+    }
+
+    #[test]
+    fn same_rate_is_untouched() {
+        let src = vec![0.1, -0.1, 0.2, -0.2, 0.3, -0.3];
+        let out = voice_frames(&src, 48_000, 48_000.0);
+        let lead = (48_000.0 * VOICE_LEAD_S) as usize;
+        assert_eq!(&out[lead * 2..], &src[..]);
     }
 }

@@ -25,11 +25,16 @@ every handover so that no singer gets cut off mid-word.
   account from then on.
 - **Live controls.** Requests slot in after the next song. An FX pad has filter, echo, roll,
   scratch and a speed control that slows the whole mix down with reverb.
-- **Your files stay yours.** It plays local files from your own folders. Nothing is uploaded.
+- **Addons.** A helper such as a voice assistant can run the deck: build a set, take requests,
+  skip, pause and speak announcements over the mix in English or Bulgarian. Off until you turn
+  one on, each with its own key and only the permissions it asked for. See
+  [docs/ADDONS.md](docs/ADDONS.md).
+- **Your files stay yours.** It plays local files from your own folders and never uploads them.
+  Announcements with the online voice send their text to Microsoft's speech service.
 
 ## Install
 
-1. Download `MyDJ_0.1.0_x64-setup.exe` from the [latest release](https://github.com/SeventhSG/MyDJ/releases/latest).
+1. Download `MyDJ_0.2.0_x64-setup.exe` from the [latest release](https://github.com/SeventhSG/MyDJ/releases/latest).
 2. Run it. Windows SmartScreen may warn about an unknown publisher, because the installer is not
    code-signed yet: choose **More info**, then **Run anyway**.
 3. **First launch sets up the AI engine once.** MyDJ downloads its own private copy of Python

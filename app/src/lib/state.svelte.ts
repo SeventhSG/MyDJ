@@ -1,7 +1,8 @@
 // App state. Settings persist in localStorage; everything else is live.
 
-import { engine, onAi, onPlayerError, onPosition, type Device, type EngineSetup, type Timeline, type Track } from "./engine";
+import { engine, onAddonCall, addons, type AddonCall, onAi, onPlayerError, onPosition, type Device, type EngineSetup, type Timeline, type Track } from "./engine";
 import { checkUpdate, type Update } from "./update";
+import { matchSongs, songId } from "./match";
 import { applyTheme } from "./themes";
 
 export type View = "deck" | "library" | "settings" | "addons";
@@ -19,7 +20,9 @@ type Settings = {
   announce: boolean;
   ttsProvider: TtsProvider;
   ttsEndpoint: string;   // custom provider only: an OpenAI-compatible /v1/audio/speech URL
-  ttsVoice: string;      // provider voice name; empty = MyDJ's default for the language
+  ttsVoice: string;      // provider voice name for OpenAI-compatible voices; empty = the provider's default
+  ttsVoiceEn: string;    // Edge voice for English announcements
+  ttsVoiceBg: string;    // Edge voice for Bulgarian announcements (picked when the text is Cyrillic)
   playlists: Playlist[];
   songGenre: Record<string, string>;   // a song's own genre, over the playlist's
 };
@@ -45,6 +48,8 @@ const DEFAULTS: Settings = {
   ttsProvider: "edge",
   ttsEndpoint: "",
   ttsVoice: "",
+  ttsVoiceEn: "en-US-AndrewNeural",
+  ttsVoiceBg: "bg-BG-BorislavNeural",
   playlists: [],
   songGenre: {},
 };
@@ -103,6 +108,7 @@ class App {
       this.t = t;
     });
     await onPlayerError((m) => this.toast(m, "error"));
+    await onAddonCall((c) => this.onAddon(c));
     if (!import.meta.env.DEV) checkUpdate().then((u) => (this.update = u)).catch(() => {});
     const st = await engine.setupStatus().catch(() => null);
     if (st && st.stage !== "done") this.engineSetup = st;
@@ -500,21 +506,211 @@ class App {
   }
 
   async request(path: string) {
-    if (!this.timeline) {
-      this.toast("Start a set first, then requests go in after the next song");
-      return;
-    }
     try {
-      const tl = await engine.request(path, this.genreOf(path));
-      this.timeline = tl;
-      this.learn();
-      const n = tl.request?.after ?? 1;
-      const when = n <= 0 ? "is playing now" : n === 1 ? "plays after this song"
-        : n === 2 ? "plays after the next song" : `plays in ${n - 1} songs, so it is ready in time`;
-      this.toast(`${titleFromPath(path)} ${when}`);
+      const r = await this.requestSong(path);
+      this.toast(`${r.title} ${r.when}`);
     } catch (e) {
-      this.toast(String(e), "error");
+      this.toast(e instanceof Error ? e.message : String(e), "error");
     }
+  }
+
+  /** Put a song in the set right after the next one. Throws with a sentence a person can read. */
+  private async requestSong(path: string): Promise<{ title: string; when: string; after: number }> {
+    if (!this.timeline) throw new Error("Start a set first, then requests go in after the next song");
+    const tl = await engine.request(path, this.genreOf(path));
+    this.timeline = tl;
+    this.learn();
+    const n = tl.request?.after ?? 1;
+    const when = n <= 0 ? "is playing now" : n === 1 ? "plays after this song"
+      : n === 2 ? "plays after the next song" : `plays in ${n - 1} songs, so it is ready in time`;
+    return { title: titleFromPath(path), when, after: n };
+  }
+
+  /** The song leading the mix at the playhead. */
+  get nowDeck() {
+    const tl = this.timeline;
+    if (!tl || !tl.decks.length) return null;
+    let cur = tl.decks[0];
+    for (const d of tl.decks) if (d.start <= this.t) cur = d;
+    return cur;
+  }
+
+  /** Next: drop in just before the next transition. Back: start of this song, or the one before. */
+  skip(dir: 1 | -1): boolean {
+    const tl = this.timeline;
+    const d = this.nowDeck;
+    if (!tl || !d) return false;
+    if (dir > 0) {
+      const x = tl.transitions.find((x) => x.start > this.t + 1);
+      if (!x) return false;
+      this.seek(Math.max(0, x.start - 2));
+      return true;
+    }
+    if (this.t - d.start > 6 || d.index === 0) this.seek(d.start);
+    else this.seek(tl.decks[d.index - 1].start);
+    return true;
+  }
+
+  // ---- addons. The Rust core has checked the addon's key and permission already.
+
+  /** Songs in the library that match a spoken name, best first. */
+  findSongs(query: string, limit = 5): { path: string; title: string }[] {
+    return matchSongs(this.tracks.map((t) => ({ path: t.path, title: t.title, file: titleFromPath(t.path) })), query, limit);
+  }
+
+  /** An addon's set, built the way the AI setup builds one: mood, order, prep, then it starts by itself. */
+  private async prepareFor(who: string, paths: string[], mood: Mood, aiOrder: boolean, play: boolean) {
+    if (this.timeline) await this.resetDecks();
+    this.setupOpen = false;
+    this.settings.mood = mood;
+    this.settings.letAiOrder = aiOrder;
+    this.save();
+    this.selected = paths;
+    this.toast(`${who} is preparing a ${mood} set of ${paths.length} songs`);
+    const ok = await this.prepare();
+    if (!ok) return;
+    this.aiMode = true;
+    this.view = "deck";
+    this.t = 0;
+    if (!play) return;
+    if (this.ready.includes(0)) this.play(0);
+    else this.autoStart = true;
+  }
+
+  private async onAddon(c: AddonCall) {
+    try {
+      const data = await this.addonAction(c);
+      await addons.reply(c.id, true, data);
+    } catch (e) {
+      // Engine errors can carry file paths (and with them the Windows user name). Addons get
+      // a plain sentence instead; the details stay in the engine log on this PC.
+      let msg = (e instanceof Error ? e.message : String(e)).slice(0, 300);
+      if (/[A-Za-z]:[\\/]|\\\\|\/Users\/|\/home\/|Traceback|File "/.test(msg)) msg = "MyDJ could not do that. The details are in its engine log.";
+      await addons.reply(c.id, false, msg).catch(() => {});
+    }
+  }
+
+  private async addonAction(c: AddonCall): Promise<unknown> {
+    const a = c.args ?? {};
+    const str = (v: unknown, max = 300) => (typeof v === "string" ? v.trim().slice(0, max) : "");
+    const tl = this.timeline;
+    const now = this.nowDeck;
+    switch (c.action) {
+      case "status": {
+        const songs = tl?.decks ?? [];
+        return {
+          set: !!tl,
+          playing: this.playing,
+          mood: this.settings.mood,
+          volume: Math.round(this.settings.volume * 100) / 100,
+          now: now ? {
+            title: now.title, bpm: Math.round(now.bpm), key: now.key ?? null,
+            elapsed: Math.max(0, Math.round(this.t - now.start)),
+            left: Math.max(0, Math.round(now.end - this.t)),
+          } : null,
+          upNext: now ? songs.slice(now.index + 1, now.index + 6).map((d) => d.title) : [],
+          songsInSet: songs.length,
+          librarySize: this.tracks.length,
+          preparing: this.preparing,
+          progress: this.progress ? { task: this.progress.task, done: this.progress.i ?? null, of: this.progress.n ?? null, song: this.progress.title ?? null } : null,
+          readyToPlay: this.ready.length,
+          startsWhenReady: this.autoStart,
+          stillAdding: this.adding,
+        };
+      }
+      case "library": {
+        const q = str(a.query, 120);
+        const list = q
+          ? matchSongs(this.tracks.map((t) => ({ path: t.path, title: t.title, file: titleFromPath(t.path) })), q, 200)
+              .map((m) => this.tracks.find((t) => t.path === m.path)!)
+          : this.tracks;
+        const offset = Math.max(0, Math.floor(Number(a.offset) || 0));
+        const limit = Math.min(200, Math.max(1, Math.floor(Number(a.limit) || 200)));
+        return {
+          total: list.length,
+          offset,
+          songs: list.slice(offset, offset + limit).map((t) => ({
+            id: songId(t.path), title: t.title,
+            bpm: t.bpm ? Math.round(t.bpm) : null, key: t.camelot ?? t.key ?? null,
+            genre: this.genreOf(t.path) || null,
+            minutes: t.duration ? Math.round(t.duration / 6) / 10 : null,
+          })),
+        };
+      }
+      case "prepare": {
+        const MOODS: Mood[] = ["chill", "normal", "hype", "auto"];
+        const mood = (str(a.mood, 10) || this.settings.mood) as Mood;
+        if (!MOODS.includes(mood)) throw new Error("Mood is chill, normal, hype or auto");
+        const wanted = Array.isArray(a.songs) ? a.songs.filter((x): x is string => typeof x === "string").slice(0, 200) : [];
+        if (wanted.length < 2) throw new Error("Name at least two songs (ids from library, or titles)");
+        if (this.preparing) throw new Error("A set is already being prepared: wait for it, then try again");
+        if (this.timeline && a.replace !== true) {
+          throw new Error(`A set is already on the decks${this.playing ? " and playing" : ""}. Send replace to swap it: the music stops`);
+        }
+        const byId = new Map(this.tracks.map((t) => [songId(t.path), t.path]));
+        const paths: string[] = [];
+        const unresolved: string[] = [];
+        for (const w of wanted) {
+          const p = byId.get(w.trim()) ?? this.findSongs(w, 1)[0]?.path;
+          if (!p) unresolved.push(w);
+          else if (!paths.includes(p)) paths.push(p);
+        }
+        if (paths.length < 2) throw new Error(`Fewer than two of those songs are in the library (not found: ${unresolved.slice(0, 5).join(", ")})`);
+        const aiOrder = a.aiOrder !== false;
+        const play = a.play === true;
+        void this.prepareFor(c.name, paths, mood, aiOrder, play);
+        return {
+          accepted: true, songs: paths.length, unresolved, mood, aiOrder, play,
+          note: "Preparing. Songs MyDJ has not heard before take about half a minute each. Check status for progress.",
+        };
+      }
+      case "search": {
+        const q = str(a.query, 120);
+        if (!q) throw new Error("Say what to look for");
+        // Ids, not paths: a file path would tell the addon the Windows user name and folders.
+        return { results: this.findSongs(q, Math.min(Number(a.limit) || 5, 10)).map((f) => ({ id: songId(f.path), title: f.title })) };
+      }
+      case "request": {
+        const q = str(a.query, 120);
+        if (!q) throw new Error("Say which song");
+        const found = this.findSongs(q, 3);
+        if (!found.length) throw new Error(`No song matching "${q}" in the library`);
+        const r = await this.requestSong(found[0].path);
+        this.toast(`${c.name}: ${r.title} ${r.when}`);
+        return { title: r.title, when: r.when, after: r.after, others: found.slice(1).map((f) => f.title) };
+      }
+      case "skip":
+      case "back": {
+        if (!tl) throw new Error("No set is loaded");
+        const from = now?.title;
+        if (!this.skip(c.action === "skip" ? 1 : -1)) throw new Error("This is the last song: there is nothing to skip to");
+        this.toast(c.action === "skip" ? `${c.name} skipped ${from ?? "the song"}` : `${c.name} went back`);
+        return { from, to: this.nowDeck?.title ?? null, playing: this.playing };
+      }
+      case "pause":
+      case "resume": {
+        if (!tl) throw new Error("No set is loaded");
+        if ((c.action === "pause") === this.playing) await this.togglePause();
+        this.toast(`${c.name} ${c.action === "pause" ? "paused" : "resumed"} the set`);
+        return { playing: this.playing };
+      }
+      case "volume": {
+        const v = Number(a.volume);
+        if (!Number.isFinite(v)) throw new Error("Volume is a number from 0 to 1");
+        await this.setVolume(Math.min(1, Math.max(0, v)));
+        return { volume: this.settings.volume };
+      }
+      case "announce": {
+        const text = str(a.text, 400);
+        if (!text) throw new Error("Nothing to say");
+        const s = this.settings;
+        const said = await engine.say(text, s.ttsProvider, s.ttsVoice, s.ttsEndpoint, s.voiceLang, s.ttsVoiceEn, s.ttsVoiceBg);
+        this.toast(`${c.name}: "${text.length > 90 ? text.slice(0, 90) + "..." : text}"`);
+        if (said.note) this.toast(said.note);
+        return { seconds: Math.round(said.seconds * 10) / 10, voice: said.voice, note: said.note || null };
+      }
+    }
+    throw new Error("Unknown action");
   }
 
   /** Fold what the plan learned about each song (BPM, length) back into the library list. */

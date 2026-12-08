@@ -1,3 +1,4 @@
+mod addons;
 mod fx;
 mod player;
 mod setup;
@@ -163,6 +164,74 @@ fn tts_key_clear(provider: String) -> Result<(), String> {
     }
 }
 
+// Addons: see addons.rs. The UI lists them, turns them on, shows their keys and
+// answers the calls they make.
+type AddonsState = Arc<addons::Addons>;
+
+#[tauri::command]
+fn addons_state(addons: State<'_, AddonsState>) -> Value {
+    addons.rescan();
+    addons.state()
+}
+
+#[tauri::command]
+fn addon_enable(addons: State<'_, AddonsState>, id: String, on: bool) -> Result<(), String> {
+    addons.inner().set_enabled(&id, on)
+}
+
+#[tauri::command]
+fn addon_key(addons: State<'_, AddonsState>, id: String, fresh: Option<bool>) -> Result<String, String> {
+    if fresh.unwrap_or(false) { addons.new_key(&id) } else { addons.key(&id) }
+}
+
+#[tauri::command]
+fn addons_network(addons: State<'_, AddonsState>, listen: String, allow: Vec<String>) -> Result<(), String> {
+    addons.inner().set_network(listen, allow)
+}
+
+#[tauri::command]
+fn addon_reply(addons: State<'_, AddonsState>, id: u64, ok: bool, data: Value) {
+    addons.reply(id, ok, data);
+}
+
+/// Speak `text` over the deck with the voice chosen in Settings. Returns the seconds it speaks.
+#[tauri::command]
+async fn voice_say(
+    state: State<'_, AppState>,
+    text: String,
+    provider: String,
+    voice: String,
+    endpoint: String,
+    lang: String,
+    voice_en: Option<String>,
+    voice_bg: Option<String>,
+) -> Result<Value, String> {
+    let text: String = text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(400).collect();
+    if text.is_empty() {
+        return Err("Nothing to say".into());
+    }
+    // The key stays in Rust and the engine: the UI never sees it.
+    let key = match provider.as_str() {
+        "openai" | "custom" => tts_entry(&provider)?.get_password().unwrap_or_default(),
+        _ => String::new(),
+    };
+    let ai = state.ai()?;
+    let res = ai
+        .call("voice.say", json!({ "text": text, "provider": provider, "voice": voice,
+                                   "endpoint": endpoint, "lang": lang, "key": key,
+                                   "voice_en": voice_en.unwrap_or_default(), "voice_bg": voice_bg.unwrap_or_default() }))
+        .await?;
+    let path = res.get("path").and_then(Value::as_str).ok_or("the engine made no audio")?;
+    let bytes = std::fs::read(path).map_err(|e| e.to_string());
+    let _ = std::fs::remove_file(path);
+    let samples: Vec<f32> = bytes?
+        .chunks_exact(4)
+        .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        .collect();
+    let seconds = state.player.say(&samples, player::SOURCE_RATE)?;
+    Ok(json!({ "seconds": seconds, "voice": res.get("voice"), "note": res.get("note") }))
+}
+
 #[tauri::command]
 fn audio_devices() -> Vec<OutputDevice> {
     player::list_devices()
@@ -257,6 +326,12 @@ pub fn run() {
             let player = Arc::new(Player::new(move |msg| {
                 let _ = err_handle.emit("player://error", msg);
             }));
+            let emit_handle = handle.clone();
+            app.manage::<AddonsState>(addons::Addons::new(
+                Box::new(move |name, data| emit_handle.emit(name, data).is_ok()),
+                addons::root(),
+                addons::PORT,
+            ));
             app.manage(AppState {
                 ai: Mutex::new(None),
                 player: player.clone(),
@@ -321,7 +396,13 @@ pub fn run() {
             player_state,
             tts_key_set,
             tts_key_has,
-            tts_key_clear
+            tts_key_clear,
+            addons_state,
+            addon_enable,
+            addon_key,
+            addons_network,
+            addon_reply,
+            voice_say
         ])
         .run(tauri::generate_context!())
         .expect("error while running MyDJ");

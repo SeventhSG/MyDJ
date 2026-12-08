@@ -124,16 +124,7 @@
 
   /** Next: drop into the next transition. Back: to the start of this song, or the one before. */
   function skip(dir: 1 | -1) {
-    if (!tl) return;
-    if (dir > 0) {
-      const x = tl.transitions.find((x) => x.start > T + 1);
-      if (x) seek(x.start - 2);
-      return;
-    }
-    const d = nowDeck;
-    if (!d) return;
-    if (T - d.start > 6 || d.index === 0) seek(d.start);
-    else seek(tl.decks[d.index - 1].start);
+    app.skip(dir);
   }
 
   function onKey(e: KeyboardEvent) {

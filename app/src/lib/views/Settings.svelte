@@ -31,13 +31,21 @@
   }
 
   const PROVIDERS: { id: TtsProvider; name: string; note: string; key: boolean }[] = [
-    { id: "edge", name: "Microsoft online voices (free)", note: "Natural voices in English and Bulgarian. Needs internet; falls back to the Windows voice offline.", key: false },
-    { id: "windows", name: "Windows voice (offline)", note: "Always works, no internet. Uses the voices installed in Windows.", key: false },
+    { id: "edge", name: "Microsoft online voices (free)", note: "Natural voices in English and Bulgarian. Bulgarian text gets the Bulgarian voice on its own. Needs internet; offline, English falls back to the Windows voice.", key: false },
+    { id: "windows", name: "Windows voice (offline)", note: "Always works, no internet. English only on most PCs: it cannot read Bulgarian.", key: false },
     { id: "openai", name: "OpenAI speech API", note: "Your own OpenAI API key. Billed by OpenAI.", key: true },
-    { id: "elevenlabs", name: "ElevenLabs", note: "Your own ElevenLabs API key. Billed by ElevenLabs.", key: true },
-    { id: "azure", name: "Azure Speech", note: "Your own Azure Speech key.", key: true },
+    { id: "elevenlabs", name: "ElevenLabs", note: "Not wired yet: the Microsoft online voices speak for now.", key: true },
+    { id: "azure", name: "Azure Speech", note: "Not wired yet: the Microsoft online voices speak for now.", key: true },
     { id: "custom", name: "Custom (OpenAI-compatible)", note: "Any server that speaks the OpenAI /v1/audio/speech format, local or remote.", key: true },
   ];
+  // Edge voices that exist (checked against the service's voice list).
+  const EN_VOICES = ["en-US-AndrewNeural", "en-US-BrianNeural", "en-US-ChristopherNeural", "en-US-GuyNeural", "en-US-AvaNeural", "en-US-EmmaNeural", "en-US-JennyNeural", "en-US-AriaNeural", "en-GB-RyanNeural", "en-GB-ThomasNeural", "en-GB-SoniaNeural", "en-GB-LibbyNeural"];
+  const BG_VOICES = ["bg-BG-BorislavNeural", "bg-BG-KalinaNeural"];
+  const voiceLabel = (v: string) => {
+    const [, region, name] = v.split("-");
+    return `${name.replace("Neural", "")} (${region === "BG" ? "Bulgarian" : region === "GB" ? "British" : "American"})`;
+  };
+  const edgeVoices = $derived(["edge", "elevenlabs", "azure"].includes(app.settings.ttsProvider));
   const needsKey = $derived(PROVIDERS.find((x) => x.id === app.settings.ttsProvider)?.key ?? false);
   let keyInput = $state("");
   let hasKey = $state(false);
@@ -138,12 +146,27 @@
           <p class="muted small">{hasKey ? "A key is saved for this provider." : "No key saved yet."} MyDJ can use the key but never shows it again.</p>
         </div>
       {/if}
-      <div class="field">
-        <span class="label">VOICE NAME</span>
-        <input class="input sel" placeholder={app.settings.voiceLang === "bg" ? "Default: bg-BG-BorislavNeural" : "Default: en-US-AndrewNeural"} value={app.settings.ttsVoice}
-          onchange={(e) => { app.settings.ttsVoice = (e.currentTarget as HTMLInputElement).value.trim(); app.save(); }} />
-      </div>
-      <p class="muted small">Speaking is being wired in next: these choices are saved and will be used as soon as it lands.</p>
+      {#if edgeVoices}
+        <div class="field">
+          <span class="label">ENGLISH VOICE</span>
+          <select class="input sel" value={app.settings.ttsVoiceEn} onchange={(e) => { app.settings.ttsVoiceEn = (e.currentTarget as HTMLSelectElement).value; app.save(); }}>
+            {#each EN_VOICES as v}<option value={v}>{voiceLabel(v)}{v === "en-US-AndrewNeural" ? ", default" : ""}</option>{/each}
+          </select>
+        </div>
+        <div class="field">
+          <span class="label">BULGARIAN VOICE</span>
+          <select class="input sel" value={app.settings.ttsVoiceBg} onchange={(e) => { app.settings.ttsVoiceBg = (e.currentTarget as HTMLSelectElement).value; app.save(); }}>
+            {#each BG_VOICES as v}<option value={v}>{voiceLabel(v)}{v === "bg-BG-BorislavNeural" ? ", default" : ""}</option>{/each}
+          </select>
+        </div>
+      {:else if app.settings.ttsProvider !== "windows"}
+        <div class="field">
+          <span class="label">VOICE NAME</span>
+          <input class="input sel" placeholder="Default: onyx" value={app.settings.ttsVoice}
+            onchange={(e) => { app.settings.ttsVoice = (e.currentTarget as HTMLInputElement).value.trim(); app.save(); }} />
+        </div>
+      {/if}
+      <p class="muted small">Addons speak with this voice. MyDJ cleans the text first: links, emoji and symbols are never read out. Between-song announcements from MyDJ itself are not built yet.</p>
     </div>
   </div>
 
