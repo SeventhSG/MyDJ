@@ -8,6 +8,7 @@
   import AiSetup from "$lib/views/AiSetup.svelte";
   import EngineSetup from "$lib/views/EngineSetup.svelte";
   import Logo from "$lib/ui/Logo.svelte";
+  import { openUrl } from "@tauri-apps/plugin-opener";
   import VinylRecordIcon from "phosphor-svelte/lib/VinylRecordIcon";
   import BooksIcon from "phosphor-svelte/lib/BooksIcon";
   import PuzzlePieceIcon from "phosphor-svelte/lib/PuzzlePieceIcon";
@@ -73,6 +74,7 @@
         </span>
       </div>
       <div class="right">
+        {#if app.update}<button class="upd small" onclick={() => openUrl(app.update!.url)}>MyDJ {app.update.version} is out</button>{/if}
         <span class="out small muted"><SpeakerHighIcon size={14} /> {deviceName}</span>
         <span class="eng small" class:up={app.engineUp} title={app.engineError || "AI engine running"}>
           <span class="led"></span>{app.engineUp ? "Engine ready" : "Engine starting"}
@@ -116,6 +118,7 @@
   .small { font-size: 12px; }
   .right { display: flex; align-items: center; gap: 18px; }
   .out { display: inline-flex; align-items: center; gap: 6px; max-width: 280px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .upd { border: 1px solid var(--accent); color: var(--accent); background: none; border-radius: 999px; padding: 3px 10px; }
   .eng { display: inline-flex; align-items: center; gap: 7px; color: var(--muted); }
   .led { width: 7px; height: 7px; border-radius: 50%; background: var(--muted); }
   .eng.up .led { background: var(--accent); }

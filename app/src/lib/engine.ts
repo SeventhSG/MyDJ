@@ -59,6 +59,7 @@ export const ai = <T = unknown>(cmd: string, args: Record<string, unknown> = {})
 
 export const engine = {
   ping: () => ai<{ pong: boolean }>("ping"),
+  openLogs: () => invoke<void>("open_logs"),
   setupStatus: () => invoke<EngineSetup | null>("engine_setup"),
   scan: (folders: string[]) => ai<{ files: string[] }>("library.scan", { folders }),
   analyze: (paths: string[]) => ai<{ tracks: Track[] }>("library.analyze", { paths }),

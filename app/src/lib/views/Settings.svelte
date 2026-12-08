@@ -4,6 +4,31 @@
   import { THEMES } from "../themes";
   import ArrowsClockwiseIcon from "phosphor-svelte/lib/ArrowsClockwiseIcon";
   import type { TtsProvider } from "../state.svelte";
+  import { checkUpdate, currentVersion } from "../update";
+  import { openUrl } from "@tauri-apps/plugin-opener";
+
+  const ISSUES = "https://github.com/SeventhSG/MyDJ/issues/new";
+  let version = $state("");
+  let updMsg = $state("");
+  let checking = $state(false);
+  currentVersion().then((v) => (version = v));
+
+  async function checkNow() {
+    checking = true;
+    updMsg = "";
+    try {
+      app.update = await checkUpdate();
+      updMsg = app.update ? "" : "You have the latest version.";
+    } catch {
+      updMsg = "Could not reach GitHub. Check the connection and try again.";
+    }
+    checking = false;
+  }
+
+  async function report() {
+    await engine.openLogs().catch((e) => app.toast(String(e), "error"));
+    await openUrl(ISSUES).catch(() => {});
+  }
 
   const PROVIDERS: { id: TtsProvider; name: string; note: string; key: boolean }[] = [
     { id: "edge", name: "Microsoft online voices (free)", note: "Natural voices in English and Bulgarian. Needs internet; falls back to the Windows voice offline.", key: false },
@@ -140,10 +165,27 @@
     </div>
   </div>
 
+  <div class="group">
+    <div class="gh"><h2 class="h2">About and help</h2><p class="muted">MyDJ {version}. Something went wrong? Report it with the log files attached.</p></div>
+    <div class="ctl">
+      <div class="row">
+        {#if app.update}
+          <button class="btn primary" onclick={() => openUrl(app.update!.url)}>Get MyDJ {app.update.version}</button>
+        {:else}
+          <button class="btn" disabled={checking} onclick={checkNow}>{checking ? "Checking" : "Check for updates"}</button>
+        {/if}
+        <button class="btn ghost" onclick={report}>Report a problem</button>
+      </div>
+      {#if updMsg}<p class="small muted">{updMsg}</p>{/if}
+      <p class="small muted">Report a problem opens the logs folder and a new GitHub issue. Drag engine.log into the issue and say what you were doing.</p>
+    </div>
+  </div>
+
   <p class="muted tiny">MyDJ by SeventhSG</p>
 </section>
 
 <style>
+  .row { display: flex; gap: 8px; flex-wrap: wrap; }
   .settings { flex: 1; overflow: auto; padding: 24px 32px 40px; display: grid; align-content: start; gap: 8px; max-width: 980px; }
   .group { display: grid; grid-template-columns: 300px 1fr; gap: 32px; padding: 22px 0; border-top: 1px solid var(--line); }
   .group:first-of-type { border-top: none; }

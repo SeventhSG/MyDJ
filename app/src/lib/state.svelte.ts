@@ -1,6 +1,7 @@
 // App state. Settings persist in localStorage; everything else is live.
 
 import { engine, onAi, onPlayerError, onPosition, type Device, type EngineSetup, type Timeline, type Track } from "./engine";
+import { checkUpdate, type Update } from "./update";
 import { applyTheme } from "./themes";
 
 export type View = "deck" | "library" | "settings" | "addons";
@@ -68,6 +69,8 @@ class App {
   engineError = $state("");
   /** Set while the engine is being set up on a new PC, cleared when it is done. */
   engineSetup = $state<EngineSetup | null>(null);
+  /** A newer MyDJ on GitHub, found at start. */
+  update = $state<Update | null>(null);
   tracks = $state<Track[]>([]);
   scanning = $state(false);
   private lastScan = 0;
@@ -100,6 +103,7 @@ class App {
       this.t = t;
     });
     await onPlayerError((m) => this.toast(m, "error"));
+    if (!import.meta.env.DEV) checkUpdate().then((u) => (this.update = u)).catch(() => {});
     const st = await engine.setupStatus().catch(() => null);
     if (st && st.stage !== "done") this.engineSetup = st;
     try {

@@ -168,6 +168,18 @@ fn audio_devices() -> Vec<OutputDevice> {
     player::list_devices()
 }
 
+/// Show the engine's log files in Explorer, for a problem report.
+#[tauri::command]
+fn open_logs() -> Result<(), String> {
+    let dir = sidecar::log_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    std::process::Command::new("explorer.exe")
+        .arg(&dir)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("Could not open the logs folder: {e}"))
+}
+
 /// Where the first-launch engine setup is, if it is running or has run in this session.
 #[tauri::command]
 fn engine_setup() -> Option<Value> {
@@ -298,6 +310,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             ai_call,
             engine_setup,
+            open_logs,
             play_from,
             stop,
             pause,

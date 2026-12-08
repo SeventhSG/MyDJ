@@ -23,6 +23,21 @@ pub struct Sidecar {
     pending: Pending,
 }
 
+/// %LOCALAPPDATA%\MyDJ\logs: the engine's error output, this run and the one before.
+pub fn log_dir() -> PathBuf {
+    let base = std::env::var("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(|_| std::env::temp_dir());
+    base.join("MyDJ").join("logs")
+}
+
+/// Where this run's engine errors go. The previous run's log is kept as engine.prev.log.
+fn engine_log() -> Stdio {
+    let dir = log_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let cur = dir.join("engine.log");
+    let _ = std::fs::rename(&cur, dir.join("engine.prev.log"));
+    std::fs::File::create(&cur).map(Stdio::from).unwrap_or_else(|_| Stdio::null())
+}
+
 impl Sidecar {
     /// Start the engine in `root` (see `setup::ensure`), which holds `src/` and `.venv/`.
     pub fn spawn(
@@ -40,7 +55,7 @@ impl Sidecar {
             .env("PYTHONIOENCODING", "utf-8")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null());
+            .stderr(engine_log());
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
