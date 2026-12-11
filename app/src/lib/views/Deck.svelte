@@ -379,7 +379,7 @@
         {:else}
           <p class="muted">No more transitions in this set.</p>
         {/if}
-        <div class="specwrap"><Spectrum height={40} /></div>
+        {#if !app.lite}<div class="specwrap"><Spectrum height={40} /></div>{/if}
       </div>
       <div class="card"><FxPad {beat} /></div>
       <div class="card"><Launchpad {beat} barS={nowDeck?.bar_s ?? 2} phase0={nowDeck?.phase0 ?? 0} t={T} ai={aiPad} /></div>
@@ -407,7 +407,7 @@
       </div>
     </div>
   </section>
-  {#if app.aiMode}<Hands {board} {host} {reduce} t={T} />{/if}
+  {#if app.aiMode && !app.lite}<Hands {board} {host} {reduce} t={T} />{/if}
   </div>
   </div>
 {/if}

@@ -25,6 +25,7 @@ type Settings = {
   ttsVoiceBg: string;    // Edge voice for Bulgarian announcements (picked when the text is Cyrillic)
   playlists: Playlist[];
   songGenre: Record<string, string>;   // a song's own genre, over the playlist's
+  visuals: "auto" | "full" | "light";  // light: half-rate deck, no animated hands or spectrum
 };
 
 /** A playlist is a folder in the library: it holds songs and other playlists. Its genre is
@@ -52,6 +53,7 @@ const DEFAULTS: Settings = {
   ttsVoiceBg: "bg-BG-BorislavNeural",
   playlists: [],
   songGenre: {},
+  visuals: "auto",
 };
 
 function load(): Settings {
@@ -103,6 +105,43 @@ class App {
   autoStart = $state(false);              // AI mode: start playing as soon as the first song is ready
   toasts = $state<Toast[]>([]);
   private toastId = 0;
+  /** Auto visuals found this PC too busy to draw the deck smoothly (for this run). */
+  slowPc = $state(false);
+  /** Light visuals: the deck moves at half rate and the purely decorative parts are off. The
+   *  music never depends on this: it plays from the audio core, not from the screen. */
+  get lite(): boolean {
+    return this.settings.visuals === "light" || (this.settings.visuals !== "full" && this.slowPc);
+  }
+  private lastT = 0;
+
+  /** Auto visuals: watch the frame rate while a set plays on the deck. When over a few seconds a
+   *  quarter of the frames come late (under 20 per second), switch to light visuals for this run.
+   *  Frames from a hidden or minimised window are skipped: those are slowed down on purpose. */
+  private watchFrames() {
+    let last = 0, n = 0, late = 0, since = 0;
+    const step = (now: number) => {
+      if (this.slowPc || this.settings.visuals !== "auto") { last = 0; requestAnimationFrame(step); return; }
+      const on = this.playing && this.view === "deck" && document.visibilityState === "visible";
+      if (on && last) {
+        const dt = now - last;
+        if (dt < 500) {                     // longer: the window was hidden or the PC slept
+          n++;
+          if (dt > 50) late++;
+          if (!since) since = now;
+          if (now - since > 4000 && n > 20) {
+            if (late / n >= 0.25) {
+              this.slowPc = true;
+              this.toast("This PC is busy, so MyDJ switched to light visuals. The music is not affected. Change it in Settings.");
+            }
+            n = 0; late = 0; since = 0;
+          }
+        }
+      }
+      last = on ? now : 0;
+      requestAnimationFrame(step);
+    };
+    requestAnimationFrame(step);
+  }
 
   async init() {
     this.settings = load();
@@ -113,9 +152,14 @@ class App {
       // Right after a jump the audio core may still report the old spot for a moment: ignore it,
       // or the playhead snaps back to where you jumped from.
       if (performance.now() < this.seekUntil && Math.abs(t - this.seekTo) > 2) return;
+      // Light visuals: 15 updates a second instead of 30 (each one redraws the whole deck).
+      const now = performance.now();
+      if (this.lite && now - this.lastT < 62 && Math.abs(t - this.t) < 1) return;
+      this.lastT = now;
       this.t = t;
     });
     await onPlayerError((m) => this.toast(m, "error"));
+    this.watchFrames();
     await onAddonCall((c) => this.onAddon(c));
     if (!import.meta.env.DEV) checkUpdate().then((u) => { this.update = u; this.autoUpdate(); }).catch(() => {});
     const st = await engine.setupStatus().catch(() => null);

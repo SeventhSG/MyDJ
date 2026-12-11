@@ -109,6 +109,22 @@
   </div>
 
   <div class="group">
+    <div class="gh"><h2 class="h2">Visuals</h2><p class="muted">How much the deck moves. The music plays the same either way.</p></div>
+    <div class="ctl">
+      <div class="seg">
+        <button class:on={app.settings.visuals === "auto"} onclick={() => { app.settings.visuals = "auto"; app.save(); }}>Auto</button>
+        <button class:on={app.settings.visuals === "full"} onclick={() => { app.settings.visuals = "full"; app.save(); }}>Full</button>
+        <button class:on={app.settings.visuals === "light"} onclick={() => { app.settings.visuals = "light"; app.save(); }}>Light</button>
+      </div>
+      <p class="small muted">
+        {#if app.settings.visuals === "auto"}{app.slowPc ? "Light right now: this PC could not keep the deck smooth." : "Full, and light by itself if this PC cannot keep the deck smooth."}
+        {:else if app.settings.visuals === "light"}Half-rate deck, no animated hands or live spectrum. For older or busy PCs.
+        {:else}Everything moves, whatever the PC.{/if}
+      </p>
+    </div>
+  </div>
+
+  <div class="group">
     <div class="gh">
       <h2 class="h2">Announcements</h2>
       <p class="muted">MyDJ says what is coming up between songs. Pick a voice source; paid voice APIs need your own key, which stays in Windows Credential Manager on this PC.</p>
