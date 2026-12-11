@@ -536,3 +536,22 @@ song after full song ain't right, DJs jump when the parts match".
   releases only and checks the hash; the app runs it (`/P /UPDATE /R`) once nothing plays and no
   set is on the decks, then MyDJ opens again. Not signed with an updater key yet: the trust is
   the same as downloading the installer from the release page by hand.
+
+## 21. Lighter (0.3.1, 2026-12-11)
+
+"It should work on more or less powerful PCs without any lag."
+
+- **Engine memory 799 MB to 156 MB idle.** numpy and scipy each load their own OpenBLAS, which
+  reserves a buffer per CPU thread on import (about 780 MB on 12 cores). Capped at 2 threads in
+  mydj/__init__.py: the 8-transition benchmark scored the same (88.1) and ran in 38 s instead of 42.
+- **PyTorch never loads in the engine.** Stem separation and beat tracking both run in the AI
+  helper (gpu.py), on the graphics card when there is one, else the CPU; it quits after 90 s idle.
+  `gpu_ok()` used to import torch in the engine just to ask about CUDA. The helper's beats match the
+  in-process ones exactly.
+- **Deck UI 111% to about 43% of a core while playing.** The overview waveforms redrew the whole
+  song 30 times a second (now drawn once and copied), the bar lookup started from the top of the
+  set every frame (binary search), the timeline was a deep reactive proxy (now raw state), and the
+  hands measured control positions every frame, forcing a layout (now cached).
+- **Visuals setting (Auto, Full, Light).** Light runs the deck at half rate without the animated
+  hands and spectrum. Auto switches to it when a quarter of the frames come late. With the CPU
+  throttled 12 times: Full 21 fps with 55% of frames late, Light 53 fps.

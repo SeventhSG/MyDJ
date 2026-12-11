@@ -1,6 +1,6 @@
 [project]
 name = "mydj"
-version = "0.3.0"
+version = "0.3.1"
 description = "AI DJ mixing engine: analyses local tracks and renders beatmatched, phrase-aware transitions."
 requires-python = ">=3.12,<3.13"
 license = "MIT"

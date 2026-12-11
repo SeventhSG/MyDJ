@@ -48,6 +48,9 @@ a singer mid-word.
   waiting for it to listen again.
 - **Updates itself.** A new version downloads in the background and installs when nothing is
   playing.
+- **Light on older PCs.** The engine idles at about 150 MB and only loads its AI models while it
+  learns a song. If a PC cannot keep the deck smooth, the visuals switch to a lighter mode by
+  themselves; the music plays from its own audio thread either way.
 - **Addons.** A helper such as a voice assistant can run the deck: build a set, take requests,
   skip, pause and speak announcements over the mix. Off until you turn one on, each with its own
   key and only the permissions it asked for. See [docs/ADDONS.md](docs/ADDONS.md).
@@ -89,7 +92,7 @@ right after."*
 
 ## Install
 
-1. Download `MyDJ_0.3.0_x64-setup.exe` from the [latest release](https://github.com/SeventhSG/MyDJ/releases/latest).
+1. Download `MyDJ_0.3.1_x64-setup.exe` from the [latest release](https://github.com/SeventhSG/MyDJ/releases/latest).
 2. Run it. Windows SmartScreen may warn about an unknown publisher, because the installer is not
    code-signed yet: choose **More info**, then **Run anyway**.
 3. **First launch sets up the AI engine once.** MyDJ downloads its own private copy of Python
@@ -97,7 +100,7 @@ right after."*
    few GB of disk space). Keep the app open until it says the engine is ready. Later launches
    start straight away.
 
-From 0.3.0 on, MyDJ updates itself. Coming from 0.1.0 or 0.2.0, install 0.3.0 by hand once.
+From 0.3.0 on, MyDJ updates itself. Coming from 0.1.0 or 0.2.0, install the latest by hand once.
 An update is only installed when it matches the checksum published with its GitHub release.
 
 Needs Windows 10 or 11 (64-bit) and an internet connection for the first launch. Mixing runs on
