@@ -87,7 +87,9 @@ class App {
   setupOpen = $state(false);
   selected = $state<string[]>([]);
   adding = $state(0);                      // songs still being added to the playing set        // paths chosen for the set
-  timeline = $state<Timeline | null>(null);
+  // Raw: replaced whole by every plan, never edited in place. A deep proxy made every waveform
+  // and platter read of the per-bar data go through Svelte's tracking, 30 times a second.
+  timeline = $state.raw<Timeline | null>(null);
   preparing = $state(false);
   playing = $state(false);
   t = $state(0);

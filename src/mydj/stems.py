@@ -35,8 +35,9 @@ def _get_model():
         from demucs.pretrained import get_model
 
         _model = get_model("htdemucs")
-        # Only the GPU helper process touches CUDA: a GPU fault poisons the process it happens in.
-        on_gpu = os.environ.get("MYDJ_GPU_WORKER") == "1" and torch.cuda.is_available()
+        # Only the AI helper process touches CUDA: a GPU fault poisons the process it happens in.
+        on_gpu = (os.environ.get("MYDJ_GPU_WORKER") == "1" and os.environ.get("MYDJ_GPU", "1") != "0"
+                  and torch.cuda.is_available())
         if on_gpu:
             audio.gpu_safe_attention()
         _model.to("cuda" if on_gpu else "cpu")
@@ -109,10 +110,10 @@ def _stems(track_path, x, use_cache: bool, need_drums: bool):
         if v is not None and (dr is not None or not need_drums):
             return v, dr
 
-    y = None
-    if audio.gpu_ok():
-        from . import gpu
-        y = gpu.separate(x)      # None when the GPU could not do it: then the CPU does
+    # The AI helper splits the song (on the graphics card if there is one), so this process never
+    # loads PyTorch; only if the helper keeps failing does the split happen here.
+    from . import gpu
+    y = gpu.separate(x)
     if y is None:
         y = _separate(x)
     v, dr = y[:2], y[2:4]

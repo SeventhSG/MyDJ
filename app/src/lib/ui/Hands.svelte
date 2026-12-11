@@ -39,12 +39,34 @@
     return raw;
   }
 
-  function center(sel: string): { x: number; y: number } | null {
+  // Where each control sits, measured once and kept until the deck changes size: measuring it
+  // 30 times a second forced the browser to lay the page out again on every frame.
+  let spots = new Map<string, { x: number; y: number; w: number } | null>();
+  $effect(() => {
+    const h = host;
+    if (!h) return;
+    const ro = new ResizeObserver(() => (spots = new Map()));
+    ro.observe(h);
+    const drop = () => (spots = new Map());
+    window.addEventListener("resize", drop);
+    const every = setInterval(drop, 2000);   // a title that wraps can move a control without a resize
+    return () => { ro.disconnect(); window.removeEventListener("resize", drop); clearInterval(every); };
+  });
+  const songs = $derived(`${board.left.deck?.index ?? -1}|${board.right.deck?.index ?? -1}`);   // changes only on a new song
+  $effect(() => {
+    void songs;
+    spots = new Map();
+  });
+
+  function center(sel: string): { x: number; y: number; w: number } | null {
     if (!host) return null;
+    if (spots.has(sel)) return spots.get(sel)!;
     const el = host.querySelector<HTMLElement>(`[data-ctl="${sel}"]`);
-    if (!el) return null;
+    if (!el) return null;                // not drawn yet: measure again next time
     const a = el.getBoundingClientRect(), b = host.getBoundingClientRect();
-    return { x: a.left - b.left + a.width / 2, y: a.top - b.top + a.height / 2 };
+    const c = { x: a.left - b.left + a.width / 2, y: a.top - b.top + a.height / 2, w: a.width };
+    spots.set(sel, c);
+    return c;
   }
 
   function target(side: "left" | "right", c: Control | null): [P, string] | null {
@@ -89,7 +111,7 @@
       return p && [{ x: p.x, y: p.y - 6, r: (-135 + 135 * s.values[c]) * 0.3 }, `${side}-${c}`];
     }
     const p = center(`${side}-platter`);
-    const R = (host?.querySelector<HTMLElement>(`[data-ctl="${side}-platter"]`)?.offsetWidth ?? 300) / 2;
+    const R = (p?.w ?? 300) / 2;
     const ra = side === "left" ? 0.55 : Math.PI - 0.55;
     return p && [{ x: p.x + Math.cos(ra) * R * 0.86, y: p.y + Math.sin(ra) * R * 0.86, r: -24 * sg }, "rest"];
   }

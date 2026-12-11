@@ -121,7 +121,7 @@ def _beat_tracker():
         from beat_this.inference import Audio2Beats
         import torch
 
-        device = "cpu"           # small model; CUDA stays in the GPU helper process (see gpu.py)
+        device = "cpu"           # small model; runs in the AI helper process (see gpu.py)
         _beat_model = Audio2Beats(checkpoint_path="final0", device=device, dbn=False)
     return _beat_model
 
@@ -395,7 +395,10 @@ def analyze_file(path: str | Path, use_cache: bool = True) -> TrackAnalysis:
     sr = audio.SR
     mono = audio.to_mono(x)
 
-    raw_beats, raw_downbeats = _beat_tracker()(mono, sr)
+    # Beat tracking runs in the AI helper, which keeps PyTorch out of this process (see gpu.py).
+    from . import gpu
+    got = gpu.beats(mono) if sr == audio.SR else None
+    raw_beats, raw_downbeats = got if got is not None else _beat_tracker()(mono, sr)
     beats, downbeats, bpm, stability, _ = _refine_grid(
         np.asarray(raw_beats), np.asarray(raw_downbeats), mono, sr, x.shape[1] / sr
     )
