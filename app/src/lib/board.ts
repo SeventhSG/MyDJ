@@ -4,7 +4,7 @@
 
 import type { DeckPlan, Timeline, TransitionPlan } from "./engine";
 
-export type Control = "gain" | "low" | "mid" | "high" | "fx" | "xfade" | "play" | "pitch" | "jog";
+export type Control = "gain" | "low" | "mid" | "high" | "fx" | "xfade" | "play" | "pitch" | "jog" | "pad";
 export const CONTROLS = ["high", "mid", "low", "gain"] as const;
 
 export type Side = {
@@ -102,6 +102,11 @@ function busyControl(deck: DeckPlan | null, t: number, incoming: boolean, look =
   }
   if (best === "gain" && incoming) return "xfade";
   if (best) return best;
+  // A remix moment on the stems (the beat drops out, a drum break): played on the pads.
+  for (const c of ["inst", "rest"]) {
+    const pts = deck.env[c];
+    if (pts && pts.length && (envAt(pts, t) < 0.95 || envAt(pts, t + look) < 0.95)) return "pad";
+  }
   if (Math.abs(rateAt(deck, t + look) - rateAt(deck, t)) > 0.002) return "pitch";
   if (t > deck.start + 0.3 && t < deck.start + Math.max(2, deck.bar_s * 1.5)) return "jog";
   return null;
@@ -153,8 +158,12 @@ export const MOVE_NAMES: Record<string, string> = {
   bend: "Tempo bend",
   roll_drop: "Roll into drop",
   drums_in: "Drums in",
+  drum_bridge: "Drum bridge",
+  acapella_drop: "A cappella drop",
   trade: "Back and forth",
-  rewind: "Rewind",
+  ease: "Ease over",
+  filter_out: "Filter out",
+  bass_swap: "Bass swap",
 };
 
 export function clock(s: number): string {

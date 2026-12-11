@@ -2,6 +2,7 @@ mod addons;
 mod fx;
 mod player;
 mod setup;
+mod spectrum;
 mod sidecar;
 
 use std::sync::atomic::Ordering;
@@ -23,8 +24,11 @@ const AI_COMMANDS: &[&str] = &[
     "set.plan", "set.state",
     "set.request",
     "set.append",
+    "set.focus",
     "move.rate",
     "set.saved",
+    "deck.export", "deck.import",
+    "update.fetch",
     "set.clear",
     "engine.reload",
     "fetch",
@@ -113,6 +117,12 @@ fn fx_set(
     if let Some(v) = scratch_beat {
         fx.scratch_beat.store(v.clamp(0.0, 1.2).to_bits(), Ordering::Relaxed);
     }
+}
+
+/// Live band levels of the output (dB, 24 bands from 40 Hz to 16 kHz), for the spectrum display.
+#[tauri::command]
+fn player_bands(state: State<'_, AppState>) -> Vec<f32> {
+    state.player.shared.spectrum.read()
 }
 
 #[tauri::command]
@@ -315,6 +325,42 @@ fn start_engine(handle: tauri::AppHandle, player: Arc<Player>, attempt: u32) {
     }
 }
 
+/// The automatic update: run the installer the engine fetched and checked (update.fetch), then
+/// quit so it can replace the app. Only an installer in MyDJ's own update folder, named like a
+/// MyDJ release, is ever run. `/P /UPDATE /R`: a small progress window, keep the user's data,
+/// and open MyDJ again afterwards.
+#[tauri::command]
+fn update_install(app: tauri::AppHandle, state: State<'_, AppState>, path: String) -> Result<(), String> {
+    let dir = std::env::var_os("LOCALAPPDATA")
+        .map(std::path::PathBuf::from)
+        .ok_or("LOCALAPPDATA is not set")?
+        .join("MyDJ")
+        .join("update");
+    let file = std::fs::canonicalize(&path).map_err(|e| format!("update not found: {e}"))?;
+    let dir = std::fs::canonicalize(&dir).map_err(|e| format!("update folder missing: {e}"))?;
+    let name = file.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let version = name
+        .strip_prefix("MyDJ_")
+        .and_then(|n| n.strip_suffix("_x64-setup.exe"))
+        .unwrap_or("");
+    let looks_right = !version.is_empty()
+        && version.split('.').count() == 3
+        && version.split('.').all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()));
+    if file.parent() != Some(dir.as_path()) || !looks_right {
+        return Err("That is not a MyDJ update".into());
+    }
+    std::process::Command::new(&file)
+        .args(["/P", "/UPDATE", "/R"])
+        .spawn()
+        .map_err(|e| format!("could not start the update: {e}"))?;
+    state.closing.store(true, Ordering::SeqCst);
+    if let Ok(ai) = state.ai() {
+        ai.shutdown();
+    }
+    app.exit(0);
+    Ok(())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -394,6 +440,7 @@ pub fn run() {
             audio_devices,
             audio_device,
             player_state,
+            player_bands,
             tts_key_set,
             tts_key_has,
             tts_key_clear,
@@ -402,7 +449,8 @@ pub fn run() {
             addon_key,
             addons_network,
             addon_reply,
-            voice_say
+            voice_say,
+            update_install
         ])
         .run(tauri::generate_context!())
         .expect("error while running MyDJ");

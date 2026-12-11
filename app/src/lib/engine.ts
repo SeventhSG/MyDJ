@@ -33,6 +33,8 @@ export type DeckPlan = {
   sections: [number, string, string][];
   bar_s: number;
   phase0: number;
+  genre?: string;        // the user's tag, or the one MyDJ hears
+  vibe?: string;         // sad, chill, groove or hype
 };
 
 export type TransitionPlan = {
@@ -96,6 +98,14 @@ export const engine = {
   append: (paths: string[], genres: Record<string, string> = {}) => ai<{ queued: number }>("set.append", { paths, genres }),
   request: (path: string, genre = "") => ai<Timeline & { request?: { after: number } }>("set.request", { path, genre }),
   clear: () => ai<{ cleared: boolean }>("set.clear"),
+  focus: (kind: "vibe" | "genre" | "off", value = "") =>
+    ai<Timeline & { focus?: { kind: string; value: string; next: number; later: number } }>("set.focus", { kind, value }),
+  updateFetch: (version: string) => ai<{ path: string; version: string; cached: boolean }>("update.fetch", { version }),
+  updateInstall: (path: string) => invoke<void>("update_install", { path }),
+  deckExport: (file: string, name: string, songs: { path: string; title?: string; genre?: string }[], mood: string, focus: string) =>
+    ai<{ file: string; songs: number; learned: number; missing: string[]; bytes: number }>("deck.export", { file, name, songs, mood, focus }),
+  deckImport: (file: string) =>
+    ai<{ name: string; folder: string; mood: string; focus: string; songs: { path: string; title: string; genre: string }[]; relearn: number }>("deck.import", { file }),
   savedSets: () => ai<{ sets: { saved: string; mood: string; songs: { path: string; title: string }[] }[] }>("set.saved"),
   rate: (index: number, vote: 1 | 0 | -1) =>
     ai<{ move: string; standing: number; votes: { up: number; down: number } }>("move.rate", { index, vote }),
@@ -111,6 +121,7 @@ export const engine = {
   stop: () => invoke<void>("stop"),
   pause: (paused: boolean) => invoke<void>("pause", { paused }),
   volume: (volume: number) => invoke<void>("set_volume", { volume }),
+  bands: () => invoke<number[]>("player_bands"),
   devices: () => invoke<Device[]>("audio_devices"),
   device: (id: string | null) => invoke<void>("audio_device", { id }),
   say: (text: string, provider: string, voice: string, endpoint: string, lang: string, voiceEn: string, voiceBg: string) =>

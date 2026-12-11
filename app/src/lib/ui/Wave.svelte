@@ -147,13 +147,14 @@
 <div class="wave" class:seekable={!!onseek && !!deck} bind:clientWidth={width} style:height={`${height}px`}
   onpointerdown={down} onpointermove={move} onpointerup={up} onpointercancel={() => { drag = null; onscrub?.(null); }}
   role="slider" aria-label="Song position" aria-valuenow={Math.round(t)} tabindex="-1">
-  <canvas bind:this={canvas} style:width={`${width}px`} style:height={`${height}px`}></canvas>
+  <canvas bind:this={canvas}></canvas>
   {#if mode === "zoom"}<span class="vox mono">VOX</span>{/if}
 </div>
 
 <style>
   .wave { position: relative; width: 100%; touch-action: none; }
   .wave.seekable { cursor: ew-resize; }
-  canvas { display: block; }
+  /* Out of flow, so the canvas never holds the column open when the window gets narrower. */
+  canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
   .vox { position: absolute; left: 4px; bottom: -1px; font-size: 8px; letter-spacing: 0.1em; color: var(--muted); background: var(--well); padding: 0 3px; }
 </style>

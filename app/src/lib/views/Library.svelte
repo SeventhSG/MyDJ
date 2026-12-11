@@ -22,6 +22,8 @@
   import MusicNotesPlusIcon from "phosphor-svelte/lib/MusicNotesPlusIcon";
   import SparkleIcon from "phosphor-svelte/lib/SparkleIcon";
   import ArrowUpIcon from "phosphor-svelte/lib/ArrowUpIcon";
+  import ExportIcon from "phosphor-svelte/lib/ExportIcon";
+  import ArchiveIcon from "phosphor-svelte/lib/ArchiveIcon";
 
   type Where = { kind: "all" } | { kind: "unsorted" } | { kind: "playlist"; id: string } | { kind: "disk"; dir: string };
   type SortKey = "title" | "genre" | "bpm" | "key" | "time";
@@ -289,6 +291,8 @@
     <div class="group grow">
       <div class="ghead">
         <span class="label">Playlists</span>
+        <button class="iconbtn" title="Import a deck file made on another PC" aria-label="Import deck" disabled={!!app.deckJob}
+          onclick={async () => { const p = await app.importDeck(); if (p) go({ kind: "playlist", id: p.id }); }}><ArchiveIcon size={14} /></button>
         <button class="iconbtn" title="New playlist" aria-label="New playlist" onclick={() => startCreate(null)}><PlusIcon size={14} /></button>
       </div>
       <div class="treebox">
@@ -363,6 +367,9 @@
           </label>
           <button class="btn" onclick={() => { open_[cur.id] = true; startCreate(cur.id); }}><PlusIcon size={15} /> Playlist inside</button>
           <button class="btn" onclick={startRename}><PencilSimpleIcon size={15} /> Rename</button>
+          <button class="btn" disabled={!!app.deckJob || !app.songsIn(cur.id).length} onclick={() => app.exportDeck(cur.name, app.songsIn(cur.id))}
+            title="Write this playlist, with everything MyDJ learned about its songs, to one file you can import on another PC">
+            <ExportIcon size={15} /> {app.deckJob?.stage === "export" ? `Exporting ${Math.min(app.deckJob.i + 1, app.deckJob.n)} of ${app.deckJob.n}...` : "Export"}</button>
           {#if confirmDelete}
             <button class="btn danger" onclick={doDelete}><TrashIcon size={15} /> Delete {cur.name}?</button>
             <button class="btn ghost" onclick={() => (confirmDelete = false)}>Keep</button>
@@ -376,6 +383,9 @@
           {/if}
         {:else}
           <button class="btn" onclick={() => startCreate(null)}><PlusIcon size={15} /> New playlist</button>
+          <button class="btn" disabled={!!app.deckJob} onclick={async () => { const p = await app.importDeck(); if (p) go({ kind: "playlist", id: p.id }); }}
+            title="Open a .mydjdeck file made on another PC: its songs and everything MyDJ learned about them">
+            <ArchiveIcon size={15} /> {app.deckJob?.stage === "import" ? (app.deckJob.n ? `Importing ${Math.min(app.deckJob.i + 1, app.deckJob.n)} of ${app.deckJob.n}...` : "Importing...") : "Import deck"}</button>
         {/if}
         {#if app.timeline && app.newPicks.length}
           <button class="btn primary" onclick={() => app.addToSet()}>Add {app.newPicks.length} to the set</button>

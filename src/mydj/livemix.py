@@ -53,12 +53,26 @@ OFF_SCORE = -10.0        # a move whose base score is at or below this is switch
 # Score change per move where the set switches genre.
 GENRE_SWITCH = {"filter_swap": 1.0, "blend": -0.5, "mashup": -5.0,
                 "lyric_loop": -1.5, "vocal_over_loop": -1.5, "loop_roll": 0.5, "roll_drop": 1.0,
-                "drums_in": 0.5, "trade": -1.0, "rewind": 1.5}
-LAST_RESORT = ("cut", "echo_cut")     # only when no other move can be planned for the pair
+                "drums_in": 0.5, "trade": -1.0, "drum_bridge": 1.0, "acapella_drop": 1.0,
+                "ease": 0.5, "bass_swap": -1.0, "filter_out": 0.5}
+SOFT_EXITS = ("ease", "filter_out", "fade")
+SHOWPIECES = ("lyric_loop", "roll_drop", "bend", "vocal_over_loop", "loop_roll", "mashup", "trade", "bass_swap",
+              "drums_in", "acapella_drop", "filter_swap")
+EXIT_STOP_DB = -26.0     # A's exit bar has a stop in it (quietest half beat, no voice): no soft exit
+DIP_DB = 4.0            # A's exit bar this much below the bar before it: no soft exit there
+MATCH_JUMP = 1.5         # A's chorus straight into B's chorus or drop, on a pair that fits
+SHOW_DUE = 1.5           # a showpiece after two soft handovers in a row
+LAST_RESORT = ("cut", "echo_cut")
+# Moves that loop A's last bar (or the beats before it): that bar must be a steady groove.
+LOOP_SRC = ("loop_roll", "roll_drop", "lyric_loop", "bend", "vocal_over_loop")
+BASS_SWAP_MAX_S = 48.0   # longest a phrase-long bass swap may run
+LAND_FLOOR_DB = -32.0    # B never lands on a bar whose quietest half beat (no voice) is below this
+DEBUG_CANDS: list | None = None   # set to a list to collect every pair's ranked candidates
+EASE_CREEP = True        # ease: B's last two lead-in beats creep in quietly under A     # only when no other move can be planned for the pair
 GENRE_OF: dict[str, str] = {}         # song path -> its genre tag, set for each plan
 VOX_WAIT_MAX = 6.0                    # longest B's voice may stay held back after B comes in (s)
 # Club tricks a soft song (a ballad, a chill track) should not get when anything smoother works.
-HARD_MOVES = ("roll_drop", "rewind", "trade", "lyric_loop", "loop_roll", "echo_cut", "cut")
+HARD_MOVES = ("roll_drop", "trade", "lyric_loop", "loop_roll", "echo_cut", "cut", "acapella_drop")
 GENRE_STEP = 12.0        # running-order cost of one genre change (keeps genres together in blocks)
 BANG_DB = 4.0            # a bar this much louder than the two before it is a "bang": the song's first big hit
 
@@ -75,8 +89,18 @@ def bang(t, d: int) -> float:
     pb = float(np.mean(b[max(0, d - 2):d]))
     return max(0.0, e[d] - pe, 0.7 * (b[d] - pb))
 SYNCED = ("blend", "mashup", "filter_swap", "loop_roll", "vocal_over_loop", "lyric_loop", "scratch_in",
-          "drums_in", "trade")  # on a shared beat
-BLENDS = ("blend", "mashup", "filter_swap", "drums_in", "trade")   # B starts under A, drop on A's exit bar
+          "drums_in", "trade", "drum_bridge", "bass_swap")  # on a shared beat
+BLENDS = ("blend", "mashup", "filter_swap", "drums_in", "trade", "drum_bridge", "bass_swap")   # B starts under A, drop on A's exit bar
+# Smooth in, smooth out (listening, 2026-12-08: "pretty direct, rough; heavy, but with some smoothness").
+# B still lands at full level on the one; what changes is the way in and the way out:
+#   swell  beats of B's own lead-in that rise under the trick (only where the trick already runs
+#          at B's tempo, so the two never flam), bass held back to the one
+#   riser  a noise sweep building into the drop, for tricks that run at A's tempo (no beat clash)
+#   tail   A's last loop rings on as a short high-passed reverb under B's first beats
+SMOOTH = {"chill": {"swell": 4, "tail": 0.5, "riser": 0.0},
+          "normal": {"swell": 2, "tail": 0.35, "riser": 0.07},
+          "hype": {"swell": 1, "tail": 0.25, "riser": 0.09}}
+RISER_EVERY = 2          # at most one riser in this many transitions: a build, not a habit
 
 
 # --------------------------------------------------------------------------- tempo junctions
@@ -176,6 +200,15 @@ def plan_move(a: TrackContext, b: TrackContext, history: list[TransitionPlan], J
     r, ra, rb, locked = J["r"], J["ra"], J["rb"], J["locked"]
     hold = max(abs(ra - 1), abs(rb - 1))
     kd = camelot_distance(ta.camelot, tb.camelot)
+    from . import structure as _st
+    from .compat import adjust as fit_adjust, match as fit_match
+    st_a, st_b = _st.analyse(a), _st.analyse(b)
+    fit = fit_match(ta, tb, GENRE_OF.get(ta.path, ""), GENRE_OF.get(tb.path, ""))
+    if not locked and fit.grade != "poor":
+        # On paper the pair fits (often half or double time), but the engine will not hold the two
+        # tempos together here, so each beat runs on its own: nothing may loop or layer over that
+        # (v14: a lyric loop from 68 into 128 BPM flammed by 310 ms).
+        fit.grade = "poor"
     a_bounds = structure_bars(a)
     hooks_b = {e for e, lab in b.entries if lab == "hook"}
     hook_starts_a = {h0 for h in a.hooks for h0 in (h.start_bar, *h.repeats)}
@@ -188,6 +221,17 @@ def plan_move(a: TrackContext, b: TrackContext, history: list[TransitionPlan], J
     sa, sb = style(ta, vmA), style(tb, vmB)
     loose = "loose" in (sa, sb)
     blend_bars, blend_max_s = blend_shape(mood, sa, sb)
+    # Length by genre, the way DJs of each scene mix: club music rides long phrase blends; rap,
+    # pop folk and pop change quickly and keep the energy up.
+    from .genre import FAMILY, _canon
+    fam_a = FAMILY.get(_canon(GENRE_OF.get(ta.path, "")))
+    fam_b = FAMILY.get(_canon(GENRE_OF.get(tb.path, "")))
+    if fam_a == fam_b == "club":
+        blend_bars, blend_max_s = max(blend_bars, 2 * mood.blend_bars), max(blend_max_s, 2 * mood.blend_max_s)
+    elif fam_a in ("rap", "folk", "pop") and fam_b in ("rap", "folk", "pop"):
+        blend_max_s *= 0.9
+    elif "chill" in (fam_a, fam_b):
+        blend_max_s *= 1.3
     used = [p.technique for p in history]
     prev = history[-1] if history else None
 
@@ -199,6 +243,8 @@ def plan_move(a: TrackContext, b: TrackContext, history: list[TransitionPlan], J
                 pen -= mood.loop_ration * sum(u in fam for u in recent)
         if prev is not None and prev.technique == tech:
             pen -= mood.repeat_pen
+        if tech in SOFT_EXITS:
+            pen -= 1.5 * sum(u in SOFT_EXITS for u in recent)   # smooth exits share one ration
         return pen
 
     def drop_bonus(d: int, label: str) -> tuple[float, str]:
@@ -211,7 +257,20 @@ def plan_move(a: TrackContext, b: TrackContext, history: list[TransitionPlan], J
             return 2.0 + (0.5 if loud else 0.0) + extra, f"B's full section lands as A leaves (B bar {d}){why_hit}"
         return (1.0 if loud else -2.0) + extra, f"B lands at bar {d}{why_hit}"
 
+    _drop0 = drop_bonus
+
+    def drop_bonus(d: int, label: str) -> tuple[float, str]:
+        sc0, why0 = _drop0(d, label)
+        q, qwhy = _st.entry_quality(st_b, d, mood.name)
+        return sc0 + q, why0 + (f"; {qwhy}" if qwhy else "")
+
     drops: dict[int, str] = {}
+    # Where B's body starts (after its intro) and the starts of its first choruses or drops.
+    if 0 < st_b.body_start <= nB * 0.35 and st_b.body_start + 1 < len(tb.downbeats):
+        drops[st_b.body_start] = "hook" if st_b.label(st_b.body_start) in ("chorus", "drop") else "verse"
+    for e in range(1, int(nB * 0.35)):
+        if st_b.starts_section(e) and st_b.label(e) in ("chorus", "drop") and e + 1 < len(tb.downbeats):
+            drops.setdefault(e, "hook")
     for e, lab in b.entries:
         if e <= nB * 0.3 and e + 1 < len(tb.downbeats):   # skip the intro, not half the song
             drops.setdefault(e, lab)
@@ -221,6 +280,7 @@ def plan_move(a: TrackContext, b: TrackContext, history: list[TransitionPlan], J
             break
     # Never land B on a near-silent bar (a song that opens with a breath or a crackle): whatever
     # the move, the room would hear nothing at the handover.
+    drops = {e: lab for e, lab in drops.items() if not (st_b.label(e) == "outro" or st_b.fading[min(e, nB - 1)])} or drops
     loud_drops = {e: lab for e, lab in drops.items()
                   if e < len(tb.bar_energy_db) and tb.bar_energy_db[e] >= -12.0}
     if loud_drops:
@@ -231,6 +291,13 @@ def plan_move(a: TrackContext, b: TrackContext, history: list[TransitionPlan], J
                   if not (quiet(lb, [e], -10.0) and e < len(vmB.bar_activity) and vmB.bar_activity[e] > 0.6)}
     if beat_drops:
         drops = beat_drops
+    # Nor on a bar with a hole in it: one hit, then half a beat of silence before the song gets
+    # going (Tip Toe into a cold-open intro, v14: 48 dB of dead air right after the one).
+    fb = inst_floor(tb)
+    if fb is not None:
+        solid = {e: lab for e, lab in drops.items() if not (e < len(fb) and fb[e] < LAND_FLOOR_DB)}
+        if solid:
+            drops = solid
 
     cands: list[TransitionPlan] = []
     n_fade = fit_bars(mood.fade_s, 240.0 / max(60.0, ta.bpm), most=max(1, mood.fade_bars))
@@ -240,9 +307,37 @@ def plan_move(a: TrackContext, b: TrackContext, history: list[TransitionPlan], J
     a_land = float(ta.downbeats[min(a_from, len(ta.downbeats) - 1)])
     # Play the whole body of the song: aim the exit at the bar where the outro starts.
     body = body_end(ta, vmA)
+    # Never aim into A's fade-out: the target is at most the bar where its fade begins.
+    fade_at = None                              # start of the fade-out run that ends the song
+    k = min(len(st_a.fading), st_a.music_end + 1) - 1
+    while k >= int(0.6 * nA) and st_a.fading[k]:
+        fade_at, k = k, k - 1
+    if fade_at is not None and fade_at > a_from + 8:
+        body = min(body, fade_at)
     target = a_from + mood.exit_target * (body - a_from)
     first = max(8, a_from + int((body - a_from) * mood.play_from))
-    while first < nA - 1 and float(ta.downbeats[first]) - a_land < mood.min_play_s:
+    # Shorter plays (v14): a DJ rides a song's best part and moves on. A may leave once its
+    # biggest hook has played (never before), and aims for the end of the mood's number of
+    # choruses from there; chill still plays the song out.
+    if mood.hooks_before_exit < 99:
+        ch_ends = [c for c in range(a_from + 4, nA)
+                   if st_a.ends_section(c) and st_a.label(c - 1) in ("chorus", "drop")]
+        best_hook = max(a.hooks or [], key=lambda h: h.score, default=None)
+        hook_done = None
+        if best_hook is not None:
+            occ = sorted(o for o in (best_hook.start_bar, *best_hook.repeats) if o >= a_from - 2)
+            if occ:
+                hook_done = occ[0] + (best_hook.end_bar - best_hook.start_bar)
+        if hook_done is None and ch_ends:
+            hook_done = ch_ends[0]
+        if hook_done is not None and a_from + 8 <= hook_done < body:
+            after = [c for c in ch_ends if c >= hook_done - 1]
+            aim = after[min(mood.hooks_before_exit, len(after)) - 1] if after else hook_done
+            target = min(target, max(hook_done, aim))
+            first = max(8, min(first, hook_done))
+    # A short song (under two minutes) cannot give the mood's full minimum: play 70% of its body.
+    min_play = min(mood.min_play_s, 0.7 * max(0.0, float(ta.downbeats[min(body, nA - 1)]) - a_land))
+    while first < nA - 1 and float(ta.downbeats[first]) - a_land < min_play:
         first += 1
     # Up to the song's own last bar line: a song whose voice runs to the end can still hand over
     # there, with B landing on the one as A finishes.
@@ -255,107 +350,145 @@ def plan_move(a: TrackContext, b: TrackContext, history: list[TransitionPlan], J
                    - mood.exit_slope * (1.5 * max(0.0, target - s) + max(0.0, s - target)))
         exit_why = (f"A leaves on {'its section line' if s in a_bounds else 'a 4-bar line' if s % 4 == 0 else 'the end of a line'}"
                     f" at bar {s}")
+        xq, xwhy = _st.exit_quality(st_a, s)
+        exit_sc += xq
+        if xwhy:
+            exit_why += f" ({xwhy})"
 
         # ---- blend and mashup: A from bar s - L to s, B lands on drop d at bar s.
         # Length by mood and style (long for club tracks, short for vocal-led songs), halved
         # on slow songs so a blend stays inside the mood's time budget.
-        L = max(2, fit_bars(blend_max_s, _bar_len(ta, s - 1) / ra, most=blend_bars))
-        if locked and not loose and s - L >= nA * min(0.4, mood.play_from - 0.05):
-            a0 = s - L
-            nb = int(round(L / r))
-            for d, lab in list(drops.items()) + [(nb, "intro")]:
-                b0 = d - nb
-                if b0 < 0 or d + 1 >= len(tb.downbeats):
-                    continue
-                if not (_regular(ta, a0, s) and _regular(tb, b0, d)):
-                    continue
-                dsc, dwhy = drop_bonus(d, lab)
-                tA0 = float(ta.downbeats[a0])
-
-                def a_to_b(t_a: float) -> float:
-                    pos = np.interp(t_a, ta.downbeats, np.arange(len(ta.downbeats)))
-                    return _bar_time(tb, b0 + (pos - a0) / r)
-
-                ae = np.asarray(ta.bar_energy_db[a0:s])
-                bi = np.clip(b0 + (np.arange(L) / r).astype(int), 0, len(tb.bar_energy_db) - 1)
-                be = np.asarray(tb.bar_energy_db)[bi]
-                dead = 0.6 * float(np.sum(np.maximum(0.0, -8.0 - 10 * np.log10(10 ** (ae / 10) + 10 ** (be / 10)))))
-                act_a = float(np.mean(vmA.bar_activity[a0:s]))
-                # B's voice is held back until A's is done: if B's lead-in is mostly voice, what
-                # is left of B under A is thin and the handover sags.
-                act_b = float(np.mean(vmB.bar_activity[max(0, b0):d])) if d > b0 else 0.0
-                for tech in ("blend", "mashup", "filter_swap", "drums_in", "trade"):
-                    if BASE.get(tech, OFF_SCORE) <= OFF_SCORE:
+        L0 = max(2, fit_bars(blend_max_s, _bar_len(ta, s - 1) / ra, most=blend_bars))
+        # A phrase-long bass swap (16 bars, or 8 on slow songs) for pairs that really fit, the way
+        # house, afro and long pop blends run; every other blend keeps the mood's length.
+        lengths = [(L0, ("blend", "mashup", "filter_swap", "drums_in", "trade", "drum_bridge")
+                    + (("bass_swap",) if L0 >= 8 else ()))]
+        if fit.grade == "perfect" and BASE.get("bass_swap", OFF_SCORE) > OFF_SCORE:
+            for Lx in (16, 8):
+                if Lx > L0 and Lx * _bar_len(ta, s - 1) / ra <= BASS_SWAP_MAX_S:
+                    lengths.append((Lx, ("bass_swap",)))
+                    break
+        for L, techs in lengths:
+            if locked and not loose and s - L >= nA * min(0.4, mood.play_from - 0.05):
+                a0 = s - L
+                nb = int(round(L / r))
+                for d, lab in list(drops.items()) + [(nb, "intro")]:
+                    b0 = d - nb
+                    if b0 < 0 or d + 1 >= len(tb.downbeats):
                         continue
-                    if tech in ("drums_in", "trade"):
-                        if not _new_move_ok(tech, ta, tb, vmA, vmB, a0, s, b0, d, L, kd, lb):
+                    if not (_regular(ta, a0, s) and _regular(tb, b0, d)):
+                        continue
+                    dsc, dwhy = drop_bonus(d, lab)
+                    tA0 = float(ta.downbeats[a0])
+
+                    def a_to_b(t_a: float) -> float:
+                        pos = np.interp(t_a, ta.downbeats, np.arange(len(ta.downbeats)))
+                        return _bar_time(tb, b0 + (pos - a0) / r)
+
+                    ae = np.asarray(ta.bar_energy_db[a0:s])
+                    bi = np.clip(b0 + (np.arange(L) / r).astype(int), 0, len(tb.bar_energy_db) - 1)
+                    be = np.asarray(tb.bar_energy_db)[bi]
+                    dead = 0.6 * float(np.sum(np.maximum(0.0, -8.0 - 10 * np.log10(10 ** (ae / 10) + 10 ** (be / 10)))))
+                    act_a = float(np.mean(vmA.bar_activity[a0:s]))
+                    # B's voice is held back until A's is done: if B's lead-in is mostly voice, what
+                    # is left of B under A is thin and the handover sags.
+                    act_b = float(np.mean(vmB.bar_activity[max(0, b0):d])) if d > b0 else 0.0
+                    for tech in techs:
+                        if BASE.get(tech, OFF_SCORE) <= OFF_SCORE:
                             continue
-                    lo, hi = {"mashup": (0.45, 0.92), "drums_in": (0.3, 0.7), "trade": (0.0, 1.0)}.get(tech, (0.0, 0.6))
-                    w0, w1 = _bar_time(ta, a0 + lo * L), _bar_time(ta, a0 + hi * L)
-                    ok, pe = _a_rest(vmA, endsA, w0, w1)
-                    if tech == "trade":
-                        ok, pe = True, None            # the voices take turns on purpose
-                    if not ok or (tech == "mashup" and (pe is None or pe < w0 or act_a < 0.5)):
-                        continue
-                    # A mashup takes A's beat out a third of the way in: B must already be playing
-                    # loud from there, or A's rapper is left over a soft intro (v8d: -19 dB).
-                    if tech == "mashup" and float(np.min(be[int(0.3 * L):])) < -8.0:
-                        continue
-                    # B's voice waits for A's rapper, so a voice-led B lead-in is silent under it.
-                    if tech == "mashup" and act_b > 0.4:
-                        continue
-                    if tech == "mashup" and quiet(lb, range(b0 + int(0.3 * (d - b0)), d), -10.0):
-                        continue
-                    t_free = a_to_b(pe) + 0.1 if pe is not None else float(tb.downbeats[b0])
-                    von = _b_verse_on(vmB, startsB, max(t_free, float(tb.downbeats[b0]) - 1.5 * beatB),
-                                      float(tb.downbeats[d]) + 1.5 * beatB, tb.duration)
-                    wait = (von - float(tb.downbeats[d])) if von is not None else 99.0
-                    sc = BASE[tech] + exit_sc + dsc - dead - 10 * hold + variety(tech)
-                    why = [exit_why]
-                    if tech == "filter_swap":
-                        why.append(f"{L}-bar filter swap: A thins out to its top end while B comes in "
-                                   "muffled, bass swapped on the middle bar line, B opens on the one")
-                        if kd >= 3:
+                        if tech == "trade" and not (fit.grade == "perfect" and st_a.on_phrase(a0, 4)
+                                                    and st_b.on_phrase(b0, 4)):
+                            continue        # back and forth only when beat, tempo, key and phrases all line up
+                        if tech in ("drums_in", "trade", "drum_bridge"):
+                            if not _new_move_ok(tech, ta, tb, vmA, vmB, a0, s, b0, d, L, kd, lb):
+                                continue
+                        lo, hi = {"mashup": (0.45, 0.92), "drums_in": (0.3, 0.7), "trade": (0.0, 1.0),
+                                  "drum_bridge": (0.0, 0.45)}.get(tech, (0.0, 0.6))
+                        w0, w1 = _bar_time(ta, a0 + lo * L), _bar_time(ta, a0 + hi * L)
+                        ok, pe = _a_rest(vmA, endsA, w0, w1)
+                        if tech == "trade":
+                            ok, pe = True, None            # the voices take turns on purpose
+                        if not ok or (tech == "mashup" and (pe is None or pe < w0 or act_a < 0.5)):
+                            continue
+                        # A mashup takes A's beat out a third of the way in: B must already be playing
+                        # loud from there, or A's rapper is left over a soft intro (v8d: -19 dB).
+                        if tech == "mashup" and float(np.min(be[int(0.3 * L):])) < -8.0:
+                            continue
+                        # B's voice waits for A's rapper, so a voice-led B lead-in is silent under it.
+                        if tech == "mashup" and act_b > 0.4:
+                            continue
+                        if tech == "mashup" and quiet(lb, range(b0 + int(0.3 * (d - b0)), d), -10.0):
+                            continue
+                        t_free = a_to_b(pe) + 0.1 if pe is not None else float(tb.downbeats[b0])
+                        von = _b_verse_on(vmB, startsB, max(t_free, float(tb.downbeats[b0]) - 1.5 * beatB),
+                                          float(tb.downbeats[d]) + 1.5 * beatB, tb.duration)
+                        wait = (von - float(tb.downbeats[d])) if von is not None else 99.0
+                        sc = BASE[tech] + exit_sc + dsc - dead - 10 * hold + variety(tech)
+                        why = [exit_why]
+                        if tech == "filter_swap":
+                            why.append(f"{L}-bar filter swap: A thins out to its top end while B comes in "
+                                       "muffled, bass swapped on the middle bar line, B opens on the one")
+                            if kd >= 3:
+                                sc += 1.0
+                                why.append("the filters keep the two keys from clashing")
+                            if act_a >= 0.5:
+                                sc -= 1.0   # A's voice thins out with its beat: better with an instrumental end
+                        elif tech == "drums_in":
+                            why.append(f"B's drums alone come in under A for {L} bars; halfway, A finishes its "
+                                       "phrase and B's voice takes over, then the rest of B drops on the one as A leaves")
+                            if act_b > 0.6:
+                                sc += 2.5          # B's voice-led lead-in does not matter: only its drums play
+                        elif tech == "drum_bridge":
+                            why.append(f"drum bridge: A strips down to its drums, B's drums take over on the middle "
+                                       f"bar line, and B's whole song opens on the one ({L} bars)")
+                            if act_b > 0.6:
+                                sc += 1.5          # only B's drums play before its drop: a voice-led lead-in is fine
+                            if kd >= 3:
+                                sc += 1.0
+                                why.append("drums have no key: the two keys never meet")
+                        elif tech == "trade":
+                            n_sw = min(L, 4)
+                            why.append(f"back and forth: both beats ride together while the voices take turns "
+                                       f"{'bar by bar' if L >= 4 else 'every half bar'} over the last {n_sw} bars, "
+                                       "then B keeps the mic")
+                            if kd >= 3:
+                                sc -= 2.0
+                        elif tech == "bass_swap":
+                            why.append(f"{L}-bar bass swap: B rides in under A without its bass, the basslines "
+                                       "swap on the middle phrase line, then A bows out")
+                            if act_a < 0.3:
+                                sc += 1.5
+                                why.append("A is mostly instrumental here, so the two grooves can ride together")
+                            if act_a >= 0.5:
+                                sc -= 2.0
+                            if kd >= 2:
+                                sc -= 2.0
+                            if act_b > 0.6:
+                                sc -= 2.0
+                        elif tech == "blend":
+                            why.append(f"{L}-bar blend, bass swapped on the middle bar line")
+                            if act_a < 0.3:
+                                sc += 1.0
+                                why.append("A is mostly instrumental here, so the two beats can ride together")
+                            if kd >= 3:
+                                sc -= 2.0
+                        else:
                             sc += 1.0
-                            why.append("the filters keep the two keys from clashing")
-                        if act_a >= 0.5:
-                            sc -= 1.0   # A's voice thins out with its beat: better with an instrumental end
-                    elif tech == "drums_in":
-                        why.append(f"B's drums alone come in under A for {L} bars; halfway, A finishes its "
-                                   "phrase and B's voice takes over, then the rest of B drops on the one as A leaves")
-                        if act_b > 0.6:
-                            sc += 2.5          # B's voice-led lead-in does not matter: only its drums play
-                    elif tech == "trade":
-                        n_sw = min(L, 4)
-                        why.append(f"back and forth: both beats ride together while the voices take turns "
-                                   f"{'bar by bar' if L >= 4 else 'every half bar'} over the last {n_sw} bars, "
-                                   "then B keeps the mic")
-                        if kd >= 3:
-                            sc -= 2.0
-                    elif tech == "blend":
-                        why.append(f"{L}-bar blend, bass swapped on the middle bar line")
-                        if act_a < 0.3:
-                            sc += 1.0
-                            why.append("A is mostly instrumental here, so the two beats can ride together")
-                        if kd >= 3:
-                            sc -= 2.0
-                    else:
-                        sc += 1.0
-                        why.append("mashup: A's beat drops out and A's rapper finishes over B's beat")
-                        if kd >= 4:
-                            sc -= 1.0
-                    if wait > 2 * 4 * beatB:
-                        sc -= 2.0     # B's beat would play long without its voice
-                    if tech == "drums_in" and wait > 4 * beatB:
-                        sc -= 0.75 * (wait / (4 * beatB) - 1)    # every bar B's voice is late
-                    if tech in ("blend", "filter_swap") and act_b > 0.6:
-                        sc -= 2.5
-                        why.append("B's lead-in is mostly voice, so it comes in thin")
-                    why.append(dwhy)
-                    cands.append(TransitionPlan(
-                        tech, a0, b0, L, r, round(hold * 100, 1), kd, round(sc, 2), why + [tempo_why],
-                        entry_label=lab, acapella=(tech == "mashup"), a_vox_end=pe, b_vox_on=von,
-                        extra={"drop": d, "bang": bang(tb, d) >= BANG_DB}))
+                            why.append("mashup: A's beat drops out and A's rapper finishes over B's beat")
+                            if kd >= 4:
+                                sc -= 1.0
+                        if wait > 2 * 4 * beatB:
+                            sc -= 2.0     # B's beat would play long without its voice
+                        if tech == "drums_in" and wait > 4 * beatB:
+                            sc -= 0.75 * (wait / (4 * beatB) - 1)    # every bar B's voice is late
+                        if tech in ("blend", "filter_swap") and act_b > 0.6:
+                            sc -= 2.5
+                            why.append("B's lead-in is mostly voice, so it comes in thin")
+                        why.append(dwhy)
+                        cands.append(TransitionPlan(
+                            tech, a0, b0, L, r, round(hold * 100, 1), kd, round(sc, 2), why + [tempo_why],
+                            entry_label=lab, acapella=(tech == "mashup"), a_vox_end=pe, b_vox_on=von,
+                            extra={"drop": d, "bang": bang(tb, d) >= BANG_DB}))
 
         # ---- loops and echo: A stops at bar s.
         t_L = float(ta.downbeats[s])
@@ -436,6 +569,38 @@ def plan_move(a: TrackContext, b: TrackContext, history: list[TransitionPlan], J
                              dwhy, tempo_why],
                             entry_label=lab, a_vox_end=a_end, b_vox_on=b_on, a_vox_fade=a_fade, flavor="cut",
                             extra={"bang": hit}))
+                # ease: the soft handover. A's line ends, A eases down a few dB as a low-pass closes in
+                # over its last bar or two, a short wash of its last beat rings on, and B comes in on
+                # the one a little under full and eases up over a beat. No beats overlap, so it works
+                # for any pair, and it is the move for pairs whose tempo or key do not fit.
+                b_lands = (d < len(tb.bar_energy_db) and tb.bar_energy_db[d] >= -8.0 and not quiet(lb, [d], -12.0)
+                           and not (d < len(vmB.bar_activity) and vmB.bar_activity[d] > 0.6
+                                    and quiet(lb, [d], -9.0)))
+                if b_lands and BASE.get("ease", OFF_SCORE) > OFF_SCORE:
+                    # Never rushed (v14: "a bit fast"): two bars, four for chill and club songs,
+                    # unless the bars are long (a slow song's two bars already last 5 s or more).
+                    ne = 4 if ((mood.name == "chill" or fam_a == fam_b == "club" or "chill" in (fam_a, fam_b))
+                               and bar_a <= 2.6) else 2
+                    sc = (BASE["ease"] + exit_sc + dsc + b_sc + variety("ease")
+                          + (0.5 if s in a_bounds else 0.0))       # tempo and key fit: compat.adjust
+                    cands.append(TransitionPlan(
+                        "ease", s, d, ne, r, 0.0, kd, round(sc, 2),
+                        [exit_why, f"A eases down over its last {_bars_word(ne)} as its line ends, "
+                         "a low-pass closing in, and B eases up from the one", dwhy, tempo_why],
+                        entry_label=lab, a_vox_end=a_end, b_vox_on=b_on, a_vox_fade=a_fade, flavor="ease"))
+                # filter_out: the other soft handover. A's low end drains away under a rising
+                # high-pass while its highs stay bright, a wash of its last beat rings on, and B
+                # drops in on the one. Needs a low end in A to sweep out.
+                if (b_lands and BASE.get("filter_out", OFF_SCORE) > OFF_SCORE
+                        and not quiet(la, [s - 1], -10.0) and ta.bar_bass_db[s - 1] >= -12.0):
+                    nf = 4 if mood.name == "chill" and bar_a <= 2.6 else 2
+                    sc = (BASE["filter_out"] + exit_sc + dsc + b_sc + variety("filter_out")
+                          + (0.5 if s in a_bounds else 0.0))
+                    cands.append(TransitionPlan(
+                        "filter_out", s, d, nf, r, 0.0, kd, round(sc, 2),
+                        [exit_why, f"A's low end drains away under a rising high-pass over its last "
+                         f"{_bars_word(nf)}, and B drops in on the one", dwhy, tempo_why],
+                        entry_label=lab, a_vox_end=a_end, b_vox_on=b_on, a_vox_fade=a_fade, flavor="filter_out"))
                 # roll_drop: A's last bar rolls into B's drop. No beatmatch needed.
                 # The roll's tail runs in B's rhythm, so B's beat must relate to A's: the same tempo
                 # or half or double time within 15%. 161 into 102 BPM rolled at A's speed and then
@@ -454,30 +619,33 @@ def plan_move(a: TrackContext, b: TrackContext, history: list[TransitionPlan], J
                          dwhy, tempo_why],
                         entry_label=lab, a_vox_end=a_end, b_vox_on=b_on, a_vox_fade=a_fade, flavor="roll",
                         extra={"bang": hit}))
-                # rewind: A is spun back and its last two bars (best: the start of its hook) play
-                # again, rolling at the end into B's drop. A pull-up, no beatmatch needed.
-                if (b_loud and a_beat and a_tight and s >= 3 and BASE.get("rewind", OFF_SCORE) > OFF_SCORE
-                        and not any(ln.start < float(ta.downbeats[s - 2]) - 0.03 < ln.end - 0.05 for ln in vmA.lines)):
-                    on_hook = (s - 2) in hook_starts_a
+                # acapella_drop: A's beat drops out under its last sung bar (the voice alone, a riser
+                # building under it), and B's drop lands on the one as the line ends. No beatmatch.
+                a_sings = (s - 1 < len(vmA.bar_activity) and vmA.bar_activity[s - 1] >= 0.55
+                           and a_end is not None and t_L - 1.5 * beatA <= a_end <= t_L + 0.15)
+                if b_loud and a_beat and a_sings and BASE.get("acapella_drop", OFF_SCORE) > OFF_SCORE:
                     hit = bang(tb, d) >= BANG_DB
-                    sc = (BASE["rewind"] + exit_sc + dsc + b_sc + variety("rewind") + (2.0 if on_hook else -1.5)
-                          + (0.5 if hit else 0.0) + (0.5 if not locked else 0.0))
+                    sc = (BASE["acapella_drop"] + exit_sc + dsc + b_sc + variety("acapella_drop")
+                          + (1.0 if hit else 0.0) + (0.5 if not locked else 0.0))
                     cands.append(TransitionPlan(
-                        "rewind", s, d, 2, r, 0.0, kd, round(sc, 2),
-                        [exit_why, "A gets pulled up: spun back and its last two bars"
-                         + (" (the start of its hook)" if on_hook else "") + " play again, "
-                         + ("rolling into B's drop" if roll_rel <= math.log(1.15)
-                            else "then B drops clean (the tempos are too far apart to roll into it)"),
+                        "acapella_drop", s, d, 1, r, 0.0, kd, round(sc, 2),
+                        [exit_why, "A's beat drops out under its last line, the voice alone over a rising sweep, "
+                         "then B's " + ("first hit" if hit else "drop") + " lands on the one as the line ends",
                          dwhy, tempo_why],
-                        entry_label=lab, a_vox_end=a_end, b_vox_on=b_on, a_vox_fade=a_fade, flavor="rewind",
-                        extra={"bang": hit, "hook": on_hook}))
+                        entry_label=lab, a_vox_end=a_end, b_vox_on=b_on, a_vox_fade=a_fade, flavor="acapella",
+                        extra={"bang": hit}))
                 # fade: no beatmatch. A fades out over its last bars as B fades in on its own grid,
                 # for loose grids, or where one side has no beat to clash with.
                 if a_beat and not locked and not loose and b_steady and BASE["bend"] > OFF_SCORE:
                     cands.extend(_bend_cands(ta, tb, s, d, lab, mood, BASE, exit_sc + dsc + b_sc, exit_why, dwhy,
                                              variety, kd, a_end, b_on, a_fade, vmA, a.words, b.words))
                 if loose or (not locked and fade_quiet(d)):
-                    sc = BASE["fade"] + exit_sc + dsc + b_sc + variety("fade") + (2.0 if loose else 0.0)
+                    # B must arrive with something: a fade onto a quiet intro bar leaves the room
+                    # 10-15 dB down for seconds (night run: most fade F grades).
+                    b_after = tb.bar_energy_db[d:d + 2]
+                    b_soft = not b_after or float(np.mean(b_after)) < -9.0
+                    sc = (BASE["fade"] + exit_sc + dsc + b_sc + variety("fade") + (2.0 if loose else 0.0)
+                          - (2.5 if b_soft else 0.0))
                     cands.append(TransitionPlan(
                         "fade", s, d, n_fade, r, 0.0, kd, round(sc, 2),
                         [exit_why, f"A fades out over its last {n_fade} bar{'s' if n_fade > 1 else ''} as B fades in, "
@@ -539,20 +707,67 @@ def plan_move(a: TrackContext, b: TrackContext, history: list[TransitionPlan], J
         cands = [p for p in cands if p.technique not in LAST_RESORT]
     if switch is not None:
         # A change of genre is a change of mood in the room: a DJ marks it with a clear break
-        # (a rewind, a roll into the drop, a filter swap), not a mashup of two styles' voices.
+        # (an ease, a roll into the drop, a filter swap), not a mashup of two styles' voices.
         for p in cands:
             p.score += GENRE_SWITCH.get(p.technique, 0.0)
             p.reasons.append(f"the set switches from {switch[0]} to {switch[1]} here")
     from .mood import SOFT_ADJ, soft
     why_a, why_b = soft(ta, vmA, GENRE_OF.get(ta.path, "")), soft(tb, vmB, GENRE_OF.get(tb.path, ""))
     if why_a or why_b:
-        # A ballad or a chill track gets a blend, a bend or a fade, not a roll, a rewind or a scratch.
+        # A ballad or a chill track gets a blend, a bend or an ease, not a roll or a scratch.
         who = (f"{ta.title} ({why_a})" if why_a else "") + (" and " if why_a and why_b else "")             + (f"{tb.title} ({why_b})" if why_b else "")
         for p in cands:
             p.score += SOFT_ADJ.get(p.technique, 0.0)
             p.reasons.append(f"smooth moves only: {who}")
+    # Like a DJ: only loop a steady groove (never a fade-out, an outro tail or one boom), and pick the
+    # move by how well the two songs fit (tempo, key, genre).
+    for p in cands:
+        if p.technique in LOOP_SRC:
+            lb_ = p.a_start_bar - 1
+            if not st_a.can_loop(lb_):
+                p.score -= 8.0
+                p.reasons.append(f"(A's bar {lb_} is {'a fade' if st_a.fading[min(lb_, nA - 1)] else st_a.label(lb_)}"
+                                 ", not a steady groove to loop)")
+    # DJ moments (v14, "most transitions are meh"): A's chorus handing straight into B's chorus or
+    # drop is the banger switch; verse into verse on a phrase keeps the story going. After two soft
+    # handovers in a row, the set is due a showpiece.
+    soft_run = len(used) >= 2 and all(u in SOFT_EXITS + LAST_RESORT for u in used[-2:])
+    for p in cands:
+        # No soft exit out of a dip: when A's own level already falls into the exit bar (a breath
+        # at a chorus end), easing it down on top leaves a hole (v14: 25 dB, Not You Too).
+        if p.technique in ("ease", "filter_out"):
+            xs = int(p.a_start_bar)
+            stop = fa is not None and 1 <= xs <= len(fa) and fa[xs - 1] < EXIT_STOP_DB
+            if stop or (2 <= xs <= len(ta.bar_energy_db)
+                        and ta.bar_energy_db[xs - 1] < ta.bar_energy_db[xs - 2] - DIP_DB):
+                p.score -= 4.0
+                p.reasons.append("(A already dips into this bar: easing it down would leave a hole)")
+    for p in cands:
+        xs, xd = exit_landing_bar(p)
+        lab_x, lab_l = st_a.label(xs - 1), st_b.label(xd)
+        if (fit.grade != "poor" and lab_x in ("chorus", "drop") and lab_l in ("chorus", "drop")
+                and st_a.ends_section(xs)):
+            p.score += MATCH_JUMP
+            p.reasons.append(f"A's {lab_x} hands straight into B's {lab_l}")
+        elif fit.grade != "poor" and lab_x == lab_l == "verse" and st_a.on_phrase(xs, 4):
+            p.score += 0.6
+            p.reasons.append("verse into verse on a phrase line")
+        if soft_run and p.technique in SHOWPIECES:
+            p.score += SHOW_DUE
+            p.reasons.append("two soft handovers in a row: time for a moment")
+    fit_adjust(cands, fit, mood.name)
     from .ratings import adjust
     adjust(cands, ta.fingerprint, tb.fingerprint, mood.name)    # the listener's thumbs up and down
+    try:
+        from .judge import adjust as judged
+        judged(cands, ta.fingerprint, tb.fingerprint)            # what the judge heard in training
+    except Exception:  # noqa: BLE001 - the judge's memory is advice, never a reason to fail a plan
+        pass
+    try:
+        from .movemodel import adjust as predicted
+        predicted(cands, ta, tb, vmA, vmB, mood.name, a, b)       # the learned move model
+    except Exception:  # noqa: BLE001 - same: advice only
+        pass
     for p in cands:
         ae = p.a_vox_end
         if p.technique == "lyric_loop":
@@ -565,10 +780,30 @@ def plan_move(a: TrackContext, b: TrackContext, history: list[TransitionPlan], J
             p.score -= 3.0
             p.reasons.append("(B's rapper would come in partway through a verse)")
     best = max(cands, key=lambda p: p.score)
+    if DEBUG_CANDS is not None:                  # tools: see what the planner weighed
+        DEBUG_CANDS.append(sorted(cands, key=lambda p: -p.score))
     best.reasons.append(f"keys {ta.camelot_str} -> {tb.camelot_str}, Camelot distance {kd}")
     best.reasons.append(f"mood: {mood.name}")
+    best.reasons.append(f"{fit.text()}; A leaves its {st_a.label(exit_landing_bar(best)[0] - 1)}, "
+                        f"B lands on its {st_b.label(exit_landing_bar(best)[1])}")
     best.extra["mood"] = mood.name
+    best.extra["fit"] = fit.grade
+    best.extra["key_rel"] = fit.key_rel
+    best.extra["tempo_gap"] = fit.tempo_gap
     return best
+
+
+def _bars_word(n: int) -> str:
+    return {1: "bar", 2: "two bars", 4: "four bars"}.get(int(n), f"{int(n)} bars")
+
+
+def exit_landing_bar(p: TransitionPlan) -> tuple[int, int]:
+    """A's bar where it hands over and B's bar where it lands, for any move."""
+    s, d = int(p.a_start_bar), int(p.b_start_bar)
+    if p.technique in BLENDS:
+        s += int(p.length_bars)
+        d = int(p.extra.get("drop", d))
+    return s, d
 
 
 def _bend_cands(ta, tb, s, d, lab, mood, BASE, base_sc, exit_why, dwhy, variety, kd, a_end, b_on, a_fade,
@@ -677,12 +912,61 @@ def _new_move_ok(tech, ta, tb, vmA, vmB, a0, s, b0, d, L, kd, lb) -> bool:
     if tech == "drums_in":
         # B's lead-in must have a beat to bring in, and its drums must be split out.
         return has_drums(tb.path) and b0 >= 0 and not quiet(lb, range(b0, d), -14.0)
+    if tech == "drum_bridge":
+        # Both songs' drums split out, room for a strip-down, and drums that really play on the
+        # bars they carry: B's intro drums can be sparse or silent (v13: a 36 dB hole).
+        from .levels import inst_bars
+        if not (L >= 4 and has_drums(ta.path) and has_drums(tb.path) and b0 >= 0
+                and not quiet(inst_bars(ta), range(a0, s), -10.0) and not quiet(lb, range(b0, d), -14.0)):
+            return False
+        da, db_ = _drum_bars(ta), _drum_bars(tb)
+        if da is None or db_ is None:
+            return False
+        ka = da[a0:a0 + L // 2 + 1]
+        kb = db_[b0 + L // 4:d]
+        return len(ka) > 0 and len(kb) > 0 and float(ka.min()) >= -8.0 and float(kb.min()) >= -8.0
     # trade: both sides loud on every bar they take, and keys that do not fight.
     n = min(L, 4)
     ea = ta.bar_energy_db[s - n:s]
     eb = tb.bar_energy_db[max(0, d - n):d]
     return (kd <= 3 and len(ea) == n and len(eb) == n and min(ea) >= -8.0 and min(eb) >= -8.0
             and d - n >= 0 and not quiet(lb, range(d - n, d), -12.0))
+
+
+_DRUM_BARS: dict[str, np.ndarray | None] = {}
+
+
+def _drum_bars(ta) -> np.ndarray | None:
+    """Per-bar level of a song's drum stem, in dB against its own loud bars (90th percentile), so
+    0 is a full drum bar and -20 is drums barely there. Cached next to the stems."""
+    fp = ta.fingerprint
+    if fp in _DRUM_BARS:
+        return _DRUM_BARS[fp]
+    from .stems import drums_path, stems_dir
+
+    f = stems_dir() / f"{fp}_drumbars.npy"
+    n = max(0, len(ta.downbeats) - 1)
+    v = None
+    try:
+        if f.exists():
+            v = np.load(f)
+            if v.shape != (n,):
+                v = None
+        if v is None:
+            import soundfile as sf
+
+            x, sr = sf.read(str(drums_path(ta.path)), dtype="float32", always_2d=True)
+            x = x.mean(1)
+            db = np.asarray(ta.downbeats, float)
+            rms = np.array([np.sqrt(np.mean(x[int(db[k] * sr):max(int(db[k] * sr) + 1, int(db[k + 1] * sr))] ** 2) + 1e-12)
+                            for k in range(n)])
+            lv = 20 * np.log10(rms + 1e-9)
+            v = (lv - np.percentile(lv, 90)).astype(np.float32) if n else lv
+            np.save(f, v)
+    except Exception:  # noqa: BLE001 - no stem or unreadable: the move is not planned
+        v = None
+    _DRUM_BARS[fp] = v
+    return v
 
 
 def _lyric_loop_cands(ta, tb, vmA, vmB, s, drops, startsB, stop_ok, a_end, a_fade, bar_a, ra, rb, r, kd,
@@ -854,6 +1138,8 @@ def plan_order(tracks, ctx, mood_name: str = "normal", log=print, genres: list[s
     """Prep before the set: try every pair of songs with the real move planner, then pick the
     running order with the best transitions that also follows the mood's energy shape.
     Exact (dynamic programming over subsets) up to 13 songs, greedy plus 2-opt above that."""
+    from .genre import fill as fill_genres
+    genres = fill_genres(tracks, ctx, genres)
     GENRE_OF.clear()
     if genres:
         GENRE_OF.update({tr.path: g for tr, g in zip(tracks, genres) if g})
@@ -879,8 +1165,19 @@ def plan_order(tracks, ctx, mood_name: str = "normal", log=print, genres: list[s
     def pos_cost(k: int, j: int) -> float:
         return w_arc * (energy[j] - arc_target(k / (n - 1), arc)) ** 2
 
+    from .compat import match as fit_match
+    from .genre import genre_gap
+    FIT_COST = {"perfect": -1.0, "good": 0.0, "poor": 2.5}
+    GAP_SHARE = {0: 0.35, 1: 0.7, 2: 1.0, -1: 1.0}
+    fitc = np.zeros((n, n))
+    for i in range(n):
+        for j in range(n):
+            if i != j:
+                fitc[i, j] = FIT_COST[fit_match(tracks[i], tracks[j], genres[i], genres[j]).grade]
+
     def step(i: int, j: int) -> float:
-        c = cost[i, j] + (GENRE_STEP if _switch(genres, i, j) else 0.0)
+        sw = _switch(genres, i, j)
+        c = cost[i, j] + fitc[i, j] + (GENRE_STEP * GAP_SHARE[genre_gap(*sw)] if sw else 0.0)
         if arc == "steady":
             c += 1.5 * abs(energy[i] - energy[j])
         return c
@@ -933,10 +1230,12 @@ def plan_order(tracks, ctx, mood_name: str = "normal", log=print, genres: list[s
 
 
 def build_live_mix(tracks, ctx, mood_name: str = "normal", reuse: dict | None = None,
-                   genres: list[str] | None = None):
+                   genres: list[str] | None = None, moods: list[str | None] | None = None):
     """Plan every transition onto one timeline. reuse: a dict kept between replans of the same
     set; a pair of songs that meets again with the same landing bar and mood keeps its move, so a
     request or an added song changes only its neighbours (and only they are rendered again)."""
+    from .genre import fill as fill_genres
+    genres = fill_genres(tracks, ctx, genres)
     GENRE_OF.clear()
     if genres:
         GENRE_OF.update({tr.path: g for tr, g in zip(tracks, genres) if g})
@@ -952,7 +1251,9 @@ def build_live_mix(tracks, ctx, mood_name: str = "normal", reuse: dict | None = 
     plans: list[TransitionPlan | None] = []
     history: list[TransitionPlan] = []
     for i in range(n - 1):
-        if mood_name == "auto":
+        if moods and i < len(moods) and moods[i]:
+            mood = get(moods[i])              # the deck's focus picked this mood from here on
+        elif mood_name == "auto":
             mood = auto_mood((i + 0.5) / max(1, n - 1), energy[i], energy[i + 1])
         else:
             mood = get(mood_name)
@@ -1045,6 +1346,7 @@ def build_live_mix(tracks, ctx, mood_name: str = "normal", reuse: dict | None = 
                       anchors=tempo_map(t0, rate_in[0], rate_out[0], r0, r1, 0.0, 0.0)))
     transitions = []
     last_tease = -TEASE_EVERY
+    last_riser = -RISER_EVERY
     for i in range(n - 1):
         A, b, p = decks[-1], tracks[i + 1], plans[i]
         bd, ts, te = attach(A, b, p, ctx[i + 1].vm, ctx[i].vm, rate_in[i + 1], rate_out[i + 1], ramp(i + 1), J[i])
@@ -1055,8 +1357,15 @@ def build_live_mix(tracks, ctx, mood_name: str = "normal", reuse: dict | None = 
         p.extra["t_drop"] = float(bd.to_global(b.downbeats[min(p.extra.get("drop", p.b_start_bar), len(b.downbeats) - 1)]))
         if i - last_tease >= TEASE_EVERY and _tease(A, bd, ctx[i], ctx[i + 1], p, ts):
             last_tease = i
+        if _smooth_edges(A, bd, b, p, ts, te, rate_in[i + 1], allow_riser=i - last_riser >= RISER_EVERY):
+            last_riser = i
         transitions.append(Transition(len(decks) - 1, len(decks), p, ts, te))
         decks.append(bd)
+    try:
+        from .remix import remix_set
+        remix_set(decks, transitions, ctx, mood_name)
+    except Exception as e:  # noqa: BLE001 - remix moments are extras: a failure must not stop the set
+        print(f"remix moments skipped: {e}")
     return smooth(Mix(decks, transitions), mood_name)
 
 
@@ -1122,6 +1431,63 @@ def _power_curve(t0: float, t1: float, rising: bool, n: int = 8) -> list[tuple[f
     u = np.linspace(0.0, 1.0, n + 1)
     g = np.sin(0.5 * np.pi * u) if rising else np.cos(0.5 * np.pi * u)
     return [(float(t0 + (t1 - t0) * x), float(v)) for x, v in zip(u, g)]
+
+
+def _smooth_edges(A, bd, b, p: TransitionPlan, ts: float, te: float, b_rate_in: float, allow_riser: bool) -> bool:
+    """Smooth in and smooth out around a trick that ends on B's drop (see SMOOTH). Blends and
+    fades already cross over gently and are left alone. Returns True if a riser was placed."""
+    from .levels import inst_bars, quiet
+    from .render import Platter
+
+    tech = p.technique
+    if tech in BLENDS or tech in ("fade", "acapella_drop"):
+        return False
+    m = SMOOTH.get(p.extra.get("mood", "normal"), SMOOTH["normal"])
+    t_D = float(p.extra.get("t_drop", te))
+    d = int(p.extra.get("drop", p.b_start_bar))
+    beat_b = 60.0 / (b.bpm * b_rate_in)
+    # Smooth out: the loop that ends on the drop rings on under B.
+    for lp in A.loops:
+        if abs(lp.end - t_D) < 0.06 and lp.stems != "vox" and m["tail"] > 0:
+            lp.tail = m["tail"]
+            p.extra["tail"] = True
+    # Smooth in, at B's tempo: tricks whose last bar already runs on B's grid.
+    synced_end = (tech == "bend" or (tech == "roll_drop" and abs(_roll_unit(p, A, b, b_rate_in) - 4 * beat_b) < 0.01))
+    drop = float(b.downbeats[min(d, len(b.downbeats) - 1)])
+    if (synced_end and m["swell"] and d >= 1 and bd.in_start >= drop - PRE - 1e-3 and not bd.env["gain"]
+            and not quiet(inst_bars(b), [d - 1], -12.0) and _env_at(bd.env["vox"], t_D - m["swell"] * beat_b) < 0.01):
+        t_sw = t_D - m["swell"] * beat_b
+        bd.in_start = max(0.0, float(bd.to_track(t_sw)))
+        bd.add_env("gain", [(x, 0.55 * v) for x, v in _power_curve(t_sw, t_D - 0.004, rising=True)] + [(t_D, 1.0)])
+        if not bd.env["low"]:
+            bd.add_env("low", [(t_sw, 0.0), (t_D - 0.004, 0.0), (t_D, 1.0)])
+        p.extra["swell"] = True
+        p.reasons.append(f"B's last {m['swell']} beat{'s' * (m['swell'] > 1)} before its drop rise in under the trick, bass held for the one")
+        return False
+    # Smooth in, at any tempo: a noise riser into the drop.
+    # filter_out into B's hook or drop is a build (v14, "make the soft moves a moment"): the
+    # high-pass sweep and a noise riser carry the room into B's big hit.
+    build = tech == "filter_out" and str(p.entry_label) in ("hook", "chorus", "drop")
+    if allow_riser and m["riser"] > 0 and (tech in ("roll_drop", "cut", "echo_cut", "loop_roll") or build):
+        t0 = max(ts, t_D - 8 * beat_b) if t_D - ts > 2 * beat_b else t_D - 4 * beat_b
+        if t_D - t0 > 0.3:
+            A.platters.append(Platter("riser", t0, t_D - t0, 0.0, gain=m["riser"]))
+            p.extra["riser"] = True
+            p.reasons.append("a noise sweep builds into B's drop")
+            return True
+    return False
+
+
+def _env_at(pts: list[tuple[float, float]], t: float) -> float:
+    if not pts:
+        return 1.0
+    return float(np.interp(t, [q[0] for q in pts], [q[1] for q in pts]))
+
+
+def _roll_unit(p, A, b, b_rate_in: float) -> float:
+    """The bar length roll_drop's fast end runs at (B's bar when the tempos relate)."""
+    rolls = [lp for lp in A.loops if abs(lp.end - float(p.extra.get("t_drop", 0.0))) < 0.06]
+    return float(rolls[-1].unit) if rolls else 0.0
 
 
 def _fade_a_before(A, vmA, a_end: float | None, limit_g: float) -> None:
@@ -1241,6 +1607,26 @@ def attach(A, b, p: TransitionPlan, vmB, vmA, b_rate_in, b_rate_out, b_ramp, J):
             b_from = max(a_end_g + 0.1, G0 + 0.25 * span)
             _hand_voice(A, bd, vmA, vmB, p.a_vox_end, b_from, fade_a=True)
             return bd, G0, G1
+        if tech == "drum_bridge":
+            # A strips down to its drums over the first quarter (its voice can finish over them), B's
+            # drums fade in under A's with their kick held back, the drums swap across the middle bar
+            # line (A leaves there), B's drums ride alone, and B's whole song opens over the last two
+            # beats, full on the one.
+            beat_g = span / (4 * L)
+            q = 0.25 * span
+            A.add_env("rest", [(G0, 1.0), (G0 + q, 0.35)])        # A thins to its drums, a little music left
+            A.add_env("gain", [(tm - beat_g, 1.0), (tm + beat_g, 0.0)])
+            A.in_end = float(A.to_track(tm + beat_g)) + 0.01
+            bd.add_env("rest", [(G0, 0.0), (tm - beat_g, 0.0), (tm + beat_g, 0.3), (G1 - 2 * beat_g, 0.4), (G1, 1.0)])
+            bd.add_env("gain", _power_curve(G0 + q, tm + beat_g, rising=True))
+            bd.add_env("low", [(G0, 0.2), (tm - beat_g, 0.2), (tm + beat_g, 1.0)])
+            bd.add_env("vox", [(G0, 0.0)])
+            a_end_g = float(A.to_global(p.a_vox_end)) if p.a_vox_end is not None else G0
+            b_from = max(a_end_g + 0.1, tm)
+            if p.b_vox_on is not None:
+                b_from = max(b_from, min(_vox_floor(bd, b, p), G1))
+            _hand_voice(A, bd, vmA, vmB, p.a_vox_end, b_from, fade_a=True)
+            return bd, G0, G1
         if tech == "trade":
             # Call and response: both beats ride together as in a blend (B fades up, the bass
             # swaps on the middle bar line, A fades down), so the level never moves; only the
@@ -1277,6 +1663,18 @@ def attach(A, b, p: TransitionPlan, vmB, vmA, b_rate_in, b_rate_out, b_ramp, J):
             A.add_env("mid", [(tm, 1.0), (G1 - 0.1 * span, 0.35)])
             A.add_env("high", [(tm + 0.1 * span, 1.0), (G1, 0.3)])
             A.add_env("gain", _power_curve(G1 - 0.5 * span, G1, rising=False))
+        elif tech == "bass_swap":
+            # A phrase-long blend, the way house DJs ride two records: B comes in under A with no
+            # bass and a soft top, the basslines swap hard on the middle phrase line, then A's mids
+            # and highs bow out over the second half while B opens up. Neither volume ever jumps.
+            bd.add_env("gain", _power_curve(G0, G0 + 0.25 * span, rising=True))
+            bd.add_env("low", [(tm - hb, 0.0), (tm + hb, 1.0)])
+            bd.add_env("mid", [(G0, 0.55), (tm, 0.85), (G1, 1.0)])
+            bd.add_env("high", [(G0, 0.45), (tm, 0.8), (G1, 1.0)])
+            A.add_env("low", [(tm - hb, 1.0), (tm + hb, 0.0)])
+            A.add_env("mid", [(tm, 1.0), (G1, 0.4)])
+            A.add_env("high", [(tm, 1.0), (G1 - 0.1 * span, 0.5)])
+            A.add_env("gain", _power_curve(G1 - 0.35 * span, G1, rising=False))
         elif tech == "filter_swap":
             # B comes up without its bass while A plays on whole; the bass swaps on the middle
             # bar line, then A thins to its top end and leaves as B opens fully on the one.
@@ -1358,6 +1756,64 @@ def attach(A, b, p: TransitionPlan, vmB, vmA, b_rate_in, b_rate_out, b_ramp, J):
         _hand_voice(A, bd, vmA, vmB, p.a_vox_end, b_from, fade_a=False)
         return bd, t_L, t_D
 
+    if tech in ("ease", "filter_out"):
+        # A eases out over its last bar or two (volume down a few dB, highs and then lows closing
+        # like a low-pass), its voice finishing its line; a short wash of its last beat rings on.
+        # B starts on the one a little under full and eases up over a beat. Nothing overlaps on a
+        # beat, so tempo and key never clash.
+        beat_a_g = bar_a_g / 4
+        F = p.length_bars * bar_a_g
+        t0 = t_L - F
+        if tech == "ease":
+            # The level holds until the last two beats; only the filter takes the whole ease, and at
+            # most its last two bars (a 4-bar ease that dimmed from its start left a 25 dB hole, v14).
+            f0 = t_L - min(F, 2 * bar_a_g)
+            A.add_env("gain", [(t0, 1.0), (t_L - 2 * beat_a_g, 0.95), (t_L - beat_a_g, 0.8), (t_L - 0.01, 0.66),
+                               (t_L + 0.5 * beat_a_g, 0.0)])
+            A.add_env("high", [(f0, 1.0), (t_L - beat_a_g, 0.5), (t_L, 0.32)])
+            A.add_env("low", [(f0 + 0.5 * (t_L - f0), 1.0), (t_L, 0.55)])
+        else:
+            # filter_out: the lows drain first (a rising high-pass), the mids thin, the highs stay.
+            A.add_env("low", [(t0, 1.0), (t_L - beat_a_g, 0.45), (t_L - 0.25 * beat_a_g, 0.1), (t_L, 0.0)])
+            A.add_env("mid", [(t0 + 0.5 * F, 1.0), (t_L, 0.8)])
+            A.add_env("high", [(t0, 1.0), (t_L, 1.1)])
+            A.add_env("gain", [(t0, 1.0), (t_L - 0.01, 1.0), (t_L + 0.5 * beat_a_g, 0.0)])
+        A.in_end = src1 + 0.5 * bar_a / 4 + 0.01
+        A.echo = (t_L, beat_a_g, "wash")
+        drop = float(b.downbeats[d])
+        lead = 2 * 60.0 / b.bpm                      # B's last two beats before its first bar
+        creep = (EASE_CREEP and drop - lead > 0.05 and d >= 1
+                 and (p.b_vox_on is None or p.b_vox_on >= drop - 0.05)
+                 and not any(ln.end > drop - lead and ln.start < drop - 0.15 for ln in (vmB.lines if vmB else []))
+                 and b.bar_energy_db[d - 1] >= -14.0)
+        if creep:
+            # B's lead-in creeps in under A's ease, high-passed and quiet (no bass, no voice), so
+            # the room hears B arriving instead of one sound switching to another.
+            bd = make_b(drop, t_L, drop - lead)
+            g0 = float(bd.to_global(drop - lead))
+            bd.add_env("gain", [(g0, 0.0), (t_L - 0.02, 0.32), (t_L, 0.62), (t_L + 0.5 * beat_b_g, 0.85),
+                                (t_L + beat_b_g, 1.0)])
+            bd.add_env("low", [(t_L - 0.01, 0.0), (t_L, 1.0)])
+            bd.add_env("mid", [(g0, 0.5), (t_L - 0.01, 0.6), (t_L, 1.0)])
+            bd.add_env("high", [(g0, 0.9), (t_L + beat_b_g, 1.0)])
+            bd.add_env("vox", [(t_L - 0.01, 0.0), (t_L, 1.0)])
+            p.extra["creep"] = True
+        else:
+            bd = make_b(drop, t_L, max(0.0, drop - PRE))
+            g_in = 0.62 if tech == "ease" else 0.88          # filter_out: B drops in nearly full
+            bd.add_env("gain", [(t_L - PRE, g_in), (t_L + 0.5 * beat_b_g, max(g_in, 0.85)), (t_L + beat_b_g, 1.0)])
+            bd.add_env("high", [(t_L - PRE, 0.7), (t_L + beat_b_g, 1.0)])
+        _fade_a_before(A, vmA, p.a_vox_end, t_L)
+        a_end_g = float(A.to_global(p.a_vox_end)) if p.a_vox_end is not None else t_L - 2 * beat_a_g
+        b_from = max(t_L - 1.5 * beat_b_g, a_end_g + 0.1)
+        if p.b_vox_on is not None:
+            if p.b_vox_on < drop - 0.05 and float(bd.to_global(p.b_vox_on)) > a_end_g + 0.1:
+                bd.in_start = max(0.0, p.b_vox_on - 0.05)        # B's pickup leads into its first bar
+                bd.add_env("inst", [(t_L - 0.005, 0.0), (t_L, 1.0)])
+            b_from = max(b_from, _vox_floor(bd, b, p))
+        _hand_voice(A, bd, vmA, vmB, p.a_vox_end, b_from, fade_a=False)
+        return bd, t0, t_L + beat_b_g
+
     if tech == "fade":
         # No beatmatch: B starts on its own grid with its drop on A's exit bar, both fade across.
         F = p.length_bars * bar_a_g
@@ -1365,7 +1821,23 @@ def attach(A, b, p: TransitionPlan, vmB, vmA, b_rate_in, b_rate_out, b_ramp, J):
         bd = make_b(drop, t_L, max(0.0, drop - F))
         lead = [e for e in b.bar_energy_db[max(0, d - p.length_bars):d]]
         quiet_in = drop - F < 0.5 * F or not lead or float(np.mean(lead)) < -8.0
-        if quiet_in and a.duration - src1 > 0.5 * F + 0.1:
+        # Where B lands soft (an intro that only builds a bar or two later), A carries on under it,
+        # beat only, and fades out by the bar where B gets loud, so the level holds.
+        t_loud = t_L
+        for e in range(d, min(d + 4, len(b.bar_energy_db), len(b.downbeats))):
+            if b.bar_energy_db[e] >= -7.0:
+                break
+            if e + 1 < len(b.downbeats):
+                t_loud = float(bd.to_global(b.downbeats[e + 1]))
+        t_loud = min(t_loud, t_L + 3 * bar_a_g)
+        from .levels import audible_span
+        a_heard = min(a.duration, audible_span(a)[1])     # A's music, not its closing silence
+        if t_loud > t_L + 0.5 * F + 0.05 and a_heard - src1 > (t_loud - t_L) + 0.1:
+            A.in_end = float(A.to_track(t_loud)) + 0.01
+            A.add_env("vox", [(t_L - 0.02, 1.0), (t_L, 0.0)])
+            A.add_env("low", [(t_L - eps, 1.0), (t_L, 0.35), (t_loud, 0.0)])
+            A.add_env("gain", [(t_L - 0.5 * F, 1.0)] + _power_curve(t_L, t_loud, rising=False))
+        elif quiet_in and a_heard - src1 > 0.5 * F + 0.1:
             # B has little to play before its landing (it starts at its top or a soft intro):
             # A fades across the landing instead of before it, its beat only (its voice ends on
             # the bar line, where its line ended), so the room is never left with nothing.
@@ -1373,9 +1845,19 @@ def attach(A, b, p: TransitionPlan, vmB, vmA, b_rate_in, b_rate_out, b_ramp, J):
             A.add_env("vox", [(t_L - 0.02, 1.0), (t_L, 0.0)])
             A.add_env("low", [(t_L - eps, 1.0), (t_L, 0.0)])
             A.add_env("gain", _power_curve(t_L - 0.5 * F, t_L + 0.5 * F, rising=False))
+        elif quiet_in:
+            # B has nothing to fill with and A's music ends at its exit bar: fading A out early
+            # would leave a hole (night run: -40 dB). A plays on to its last beat and hands over
+            # on the bar line.
+            beat_a = bar_a_g / 4
+            A.add_env("low", [(t_L - beat_a, 1.0), (t_L, 0.0)])
+            A.add_env("gain", _power_curve(t_L - beat_a, t_L, rising=False))
         else:
-            A.add_env("low", [(t_L - F, 1.0), (t_L - 0.5 * F, 0.0)])
-            A.add_env("gain", _power_curve(t_L - F, t_L, rising=False))
+            # B comes in filtered (no bass, dull top), so it fills little at first: A holds full
+            # for the first half and fades over the second, its bass going out late (night run:
+            # an even crossfade left -40 dB in the middle).
+            A.add_env("low", [(t_L - 0.4 * F, 1.0), (t_L - 0.1 * F, 0.0)])
+            A.add_env("gain", [(t_L - F, 1.0)] + _power_curve(t_L - 0.3 * F, t_L, rising=False))
         bd.add_env("gain", _power_curve(t_L - F, t_L, rising=True))
         bd.add_env("low", [(t_L - eps, 0.0), (t_L, 1.0)])
         a_end_g = float(A.to_global(p.a_vox_end)) if p.a_vox_end is not None else t_L - F
@@ -1460,36 +1942,29 @@ def attach(A, b, p: TransitionPlan, vmB, vmA, b_rate_in, b_rate_out, b_ramp, J):
         _hand_voice(A, bd, vmA, vmB, p.a_vox_end, b_from, fade_a=False)
         return bd, t_L, t_D
 
-    if tech == "rewind":
-        # A is grabbed and thrown back for one beat (so the replay starts on the beat), then its
-        # last two bars play again; the last half bar rolls under a rising high-pass and B's
-        # drop lands as it ends.
-        A.add_env("gain", [(t_L - eps, 1.0), (t_L + TAIL, 0.0)])
-        Ua = bar_a_g
-        spin = Ua / 4
-        A.platters.append(Platter("spinback", t_L, spin, src1 - 0.01, "full", Ua / 4, gain=0.95))
-        t = t_L + spin
-        related = min(abs(math.log(4 * beat_b_g * k / Ua)) for k in (0.5, 1.0, 2.0)) <= math.log(1.15)
-        if related:
-            head = Loop(src1 - 2 * bar_a, src1, "full", t, [1.5 * Ua], 2 * Ua)   # the first bar and a half
-            A.loops.append(head)
-            t = head.end
-            roll = Loop(src1 - 0.5 * bar_a, src1, "full", t, [Ua / 8, Ua / 8, Ua / 16, Ua / 16, Ua / 16, Ua / 16], Ua / 2)
-            roll.hp = [(t, 0.0), (roll.end, 0.7)]
-            A.loops.append(roll)
-            t_D = roll.end
-        else:
-            # B's beat has nothing to do with A's (161 into 102 BPM): a roll at A's speed would
-            # crash into B. The replay plays its two bars out, thinning, and B drops clean.
-            head = Loop(src1 - 2 * bar_a, src1, "full", t, [2 * Ua], 2 * Ua)
-            head.hp = [(t + Ua, 0.0), (head.end, 0.6)]
-            A.loops.append(head)
-            t_D = head.end
+    if tech == "acapella_drop":
+        # The beat drops out for A's last bar (a reverb wash of it rings on), A's voice sings its
+        # line alone over a rising sweep, and B lands on the one at full level.
+        # The break is a bar, or half a bar on a slow song (a whole slow bar without bass sagged,
+        # v13). The beat thins out rather than vanishing: bass gone, the rest down to a whisper.
+        t_cut = t_L - (bar_a_g if bar_a_g <= 2.0 else bar_a_g / 2)
+        A.add_env("inst", [(t_cut - 0.01, 1.0), (t_cut + 0.06, 0.3)])
+        A.add_env("low", [(t_cut - 0.01, 1.0), (t_cut + 0.06, 0.0)])
+        A.add_env("mid", [(t_cut - 0.01, 1.0), (t_cut + 0.06, 0.6)])
+        a_end_g = float(A.to_global(p.a_vox_end)) if p.a_vox_end is not None else t_L
+        t_e = max(t_L, a_end_g + 0.05)
+        A.in_end = float(A.to_track(t_e + 0.2)) + 0.01
+        A.add_env("gain", [(t_e, 1.0), (t_e + 0.15, 0.0)])
+        lvl = SMOOTH.get(p.extra.get("mood", "normal"), SMOOTH["normal"])["riser"] or 0.05
+        A.platters.append(Platter("riser", t_cut, t_L - t_cut, 0.0, gain=lvl))
+        p.extra["riser"] = True
         drop = float(b.downbeats[d])
-        bd = make_b(drop, t_D, max(0.0, drop - PRE))
-        bd.add_env("low", [(t_D - eps, 0.0), (t_D, 1.0)])
-        _hand_voice(A, bd, vmA, vmB, p.a_vox_end, t_D + 0.02, fade_a=False)
-        return bd, t_L, t_D
+        bd = make_b(drop, t_L, max(0.0, drop - PRE))
+        b_from = max(t_L + 0.02, a_end_g + 0.1)
+        if p.b_vox_on is not None:
+            b_from = max(b_from, _vox_floor(bd, b, p))
+        _hand_voice(A, bd, vmA, vmB, p.a_vox_end, b_from, fade_a=False)
+        return bd, t_cut, t_L
 
     if tech == "roll_drop":
         # A's last bar loops and rolls ever shorter under a rising high-pass, on its own tempo;

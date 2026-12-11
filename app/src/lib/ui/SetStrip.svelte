@@ -98,10 +98,10 @@
 
 <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
 <div class="strip" bind:clientWidth={width} onclick={click} title="Jump to a point in the set">
-  <canvas bind:this={canvas} style:width={`${width}px`} style:height={`${H}px`}></canvas>
+  <canvas bind:this={canvas} style:height={`${H}px`}></canvas>
 </div>
 
 <style>
   .strip { position: relative; height: 64px; background: var(--well); border-radius: var(--radius-sm); overflow: hidden; cursor: pointer; box-shadow: inset 0 0 0 1px var(--line); }
-  canvas { display: block; }
+  canvas { position: absolute; left: 0; top: 0; width: 100%; display: block; }
 </style>

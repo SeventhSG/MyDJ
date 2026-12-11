@@ -30,6 +30,10 @@ class Mood:
     hook_bonus: float = 0.0        # extra for landing on B's hook
     arc: str = "wave"              # energy shape of the running order
     min_play_s: float = 90.0       # each song plays at least this long after it lands
+    # How much of a song plays (v14, after the night 2 listen: "full song after full song ain't
+    # right"). A song may leave once its biggest hook has played, and aims for the end of this
+    # many choruses from there. 99 keeps the old rule: play to the outro.
+    hooks_before_exit: int = 99
     fade_bars: int = 2             # length of a fade (no beatmatch), in A's bars
     bend_bars: int = 4             # length of a tempo bend on a loop, in A's bars
     # Time budgets: a transition is sized in seconds, then rounded down to 1, 2, 4 or 8 bars,
@@ -47,31 +51,37 @@ OFF = -20.0
 # Echo cut and cut on the one are last resorts (listening, v8 to v11: they "so rarely fit the
 # song"). The planner drops them whenever any other move can work; this low score only orders them.
 LAST = -9.0
+# drum_bridge is off: in tests (v13) its two drum kits flammed (up to 750 ms) and sparse intro
+# drums left holes. The code stays for a later round.
 MOODS = {
     "chill": Mood(
         "chill",
         base={"blend": 5.5, "mashup": 3.5, "filter_swap": 3.5, "vocal_over_loop": 2.0, "loop_roll": -3.0,
-              "echo_cut": LAST, "cut": LAST, "fade": -3.0, "bend": 2.0, "lyric_loop": 3.0, "roll_drop": -1.5, "drums_in": 3.0, "trade": -3.0, "rewind": OFF,
+              "echo_cut": LAST, "cut": LAST, "fade": -3.0, "bend": 2.0, "lyric_loop": 3.0, "roll_drop": -1.5, "drums_in": 3.0, "trade": OFF, "drum_bridge": OFF, "acapella_drop": OFF,
+              "ease": 1.5, "bass_swap": 3.5, "filter_out": 0.0,
               "echo_out": OFF, "scratch_in": OFF, "spinback": OFF, "brake": OFF},
         blend_bars=8, blend_max_s=20.0, play_from=0.85, exit_target=1.0, exit_slope=0.12,
         loop_ration=4.0, repeat_pen=2.0, hook_bonus=0.0, arc="steady", min_play_s=120.0, fade_bars=4, bend_bars=8,
+        hooks_before_exit=99,
         fade_s=10.0, bend_s=12.0),
     "normal": Mood(
         "normal",
         base={"blend": 4.0, "mashup": 4.0, "filter_swap": 3.5, "vocal_over_loop": 4.0, "loop_roll": -1.0,
-              "echo_cut": LAST, "cut": LAST, "fade": -4.0, "bend": 2.0, "lyric_loop": 5.0, "roll_drop": 0.5, "drums_in": 2.0, "trade": 0.5, "rewind": -0.5,
+              "echo_cut": LAST, "cut": LAST, "fade": -4.0, "bend": 2.0, "lyric_loop": 5.0, "roll_drop": 0.5, "drums_in": 2.0, "trade": 0.5, "drum_bridge": OFF, "acapella_drop": 0.5,
+              "ease": 1.0, "bass_swap": 3.0, "filter_out": -0.5,
               "echo_out": OFF, "scratch_in": OFF, "spinback": OFF, "brake": OFF},
-        blend_bars=8, blend_max_s=13.0, play_from=0.8, exit_target=1.0, exit_slope=0.12,
-        loop_ration=2.5, repeat_pen=5.0, hook_bonus=0.0, arc="wave", min_play_s=120.0, fade_bars=2,
-        fade_s=6.0, bend_s=7.0),
+        blend_bars=8, blend_max_s=16.0, play_from=0.8, exit_target=1.0, exit_slope=0.12,
+        loop_ration=2.5, repeat_pen=5.0, hook_bonus=0.0, arc="wave", min_play_s=75.0, fade_bars=2,
+        fade_s=7.0, bend_s=8.0, hooks_before_exit=2),
     "hype": Mood(
         "hype",
         base={"blend": 2.5, "mashup": 4.0, "filter_swap": 3.0, "vocal_over_loop": 4.5, "loop_roll": 1.0,
-              "echo_cut": LAST, "cut": LAST, "fade": -5.0, "bend": 1.5, "lyric_loop": 6.0, "roll_drop": 2.0, "drums_in": 1.0, "trade": 1.5, "rewind": 2.0,
+              "echo_cut": LAST, "cut": LAST, "fade": -5.0, "bend": 1.5, "lyric_loop": 6.0, "roll_drop": 2.0, "drums_in": 1.0, "trade": 1.5, "drum_bridge": OFF, "acapella_drop": 2.0,
+              "ease": 0.5, "bass_swap": 1.5, "filter_out": 0.0,
               "echo_out": OFF, "scratch_in": OFF, "spinback": OFF, "brake": OFF},
-        blend_bars=4, blend_max_s=7.0, play_from=0.7, exit_target=0.95, exit_slope=0.15,
-        loop_ration=0.8, repeat_pen=5.0, hook_bonus=2.5, arc="rise", min_play_s=80.0, fade_bars=1,
-        fade_s=3.0, bend_s=4.0),
+        blend_bars=4, blend_max_s=10.0, play_from=0.7, exit_target=0.95, exit_slope=0.15,
+        loop_ration=0.8, repeat_pen=5.0, hook_bonus=2.5, arc="rise", min_play_s=50.0, fade_bars=2,
+        fade_s=5.0, bend_s=6.0, hooks_before_exit=1),
 }
 NAMES = ("chill", "normal", "hype", "auto")
 
@@ -149,9 +159,10 @@ SOFT_MAX_BPM = 140.0       # hardstyle kicks fool the drum stem (they measure qu
 SOFT_MAX_SUB_DB = -3.0     # trap hits with 808 sub-bass, which the drum stem misses: a song with
                            # more sub-bass than this (share of energy under 100 Hz) is not soft
 # Score change per move when either song is soft.
-SOFT_ADJ = {"roll_drop": -8.0, "rewind": -8.0, "trade": -6.0, "lyric_loop": -8.0, "loop_roll": -5.0,
+SOFT_ADJ = {"roll_drop": -8.0, "trade": -6.0, "ease": 2.5, "filter_out": 1.0, "bass_swap": 1.0, "lyric_loop": -8.0, "loop_roll": -5.0,
             "vocal_over_loop": -2.0, "echo_cut": -4.0, "cut": -4.0, "mashup": -2.0,
-            "blend": 2.0, "bend": 1.5, "drums_in": 1.5, "filter_swap": 1.0, "fade": 1.0}
+            "blend": 2.0, "bend": 1.5, "drums_in": 1.5, "filter_swap": 1.0, "fade": 1.0,
+            "acapella_drop": -5.0, "drum_bridge": 0.5}
 _DRUMS: dict[str, float | None] = {}
 
 

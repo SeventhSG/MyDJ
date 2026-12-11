@@ -305,3 +305,234 @@ Samples: `_eval/v11/trade.wav` and `_eval/v11/drums_in.wav` (both forced onto th
   the FX pad (the whole set glides to it, pitch and tempo together; reverb comes in under 1x),
   "Save as playlist" next to Reset decks, and the import of the set that was playing at 10:58
   (saved by the engine to `%LOCALAPPDATA%\MyDJ\saved_sets`) as a playlist.
+
+## 17. Smoother moves, a judge, remix moments, pads (v13, 2026-12-08)
+
+Your brief: transitions feel "pretty direct, rough"; keep them heavy but smooth; learn new moves;
+play with songs while they run; volume and output on the deck; launch pads; livelier hands; a
+spectrum; and someone to tell you whether a mix is good.
+
+**The judge** (`src/mydj/judge.py`). It listens to a rendered transition and scores it 0 to 100,
+A to F, with one plain sentence: level sags (dead air), the music stopping dead, no bass, both
+basslines at once, beats that flam, two voices at once, clicks, the room losing energy, and an
+abrupt switch (the whole sound changing at once, against how much the song itself changes at its
+own bar lines). In the app, every transition gets judged as soon as both songs are rendered; the
+grade and sentence show under the thumbs. Verdicts are kept in `%LOCALAPPDATA%\MyDJ\judge.jsonl`.
+
+**Training** (`tools/train.py`). MyDJ mixes random pairs from your library, the judge scores
+each one, and the planner reads the scores back: a move that keeps scoring low is picked less
+(at most 1.5 points, less than a thumb), and a pair that went badly with a move avoids it.
+`--force <move>` tests one move on many pairs, `--wav <folder>` keeps what the judge heard.
+Run it overnight to train: `.venv/Scripts/python.exe tools/train.py --n 200` (not `uv run`, which would re-sync the hand-installed packages).
+
+**Smooth in, smooth out** (`SMOOTH` in livemix.py). B still lands full on the one. What changed:
+- tail: the loop that ends on B's drop rings on as a short reverb, high-passed so B's kick
+  stays clean (rolls, rewinds, bends, lyric loops);
+- swell: where the trick already runs at B's tempo (bend, a roll into a related tempo), B's last
+  beats before its drop rise in underneath, bass held back for the one;
+- riser: where it does not (rewind, roll at A's tempo, cuts), a noise sweep builds into the drop,
+  at most every other transition.
+
+**New moves.** *A cappella drop:* A's beat thins out under its last sung bar (half a bar on slow
+songs), the voice carries over a rising sweep, and B lands on the one. *Drum bridge:* A strips to
+its drums, B's drums take over, B opens on the one. It is built but **switched off**: in tests
+its two drum kits flammed (up to 750 ms) and sparse intro drums left holes.
+
+**Remix moments** (`src/mydj/remix.py`). While a song plays on its own, MyDJ plays with it right
+before its own hooks: the beat drops out under the voice, a drum break, a beat roll, or a filter
+build, each landing back full on the one. Chill gets one filter build per song, normal two
+moments, hype three. Never within 8 bars of a transition, never on a fader a transition uses.
+
+**Deck.** Master volume (Up and Down keys), mute and the output device are in the mixer. A
+16-pad launchpad (keys 1-4, Q-R, A-F, Z-V): stutters, echo throw, sweeps, wash, one- and two-bar
+builds that land on the bar line, break, tape slow, scratches, gate, clear. It shows what the AI
+is doing when it plays a remix moment. A live spectrum of the output (24 bands, from the player)
+sits under "Why this move". The hands now move their fingers: the index finger presses, fingers
+pinch knobs, two fingers ride faders, resting hands keep time with the beat, and they reach for
+the pads during remix moments.
+
+**What the judge measured** (40 random pairs, seed 11, the same judge on both engines):
+
+| | Old engine | v13 |
+|---|---|---|
+| Average, all 40 | 84.3 | 83.5 |
+| Average, the 33 pairs that kept the same move | 84.7 | 85.8 |
+| F grades | 4 | 4 |
+
+The smoothing helps a little where the move stays the same (a bend 61 to 73, a rewind 65 to 76,
+the worst lyric loop 1 to 24). The overall number dropped because the a cappella drop sometimes
+replaced a better move; its score was lowered after this run, and the judge's memory now steers
+it away from pairs where it scored low. Remix moments: 15 placed on real songs, no dead air after
+the fix (worst -22 dB with a faint beat under the voice); the few sharp edges measured were the
+songs' own (the same with remix moments off).
+
+**Open:** the lyric loop from Bubblegum Bitch (Slowed) into Let It Happen still leaves a hole in
+training (it plans differently when forced, so it was not tracked down). The drum bridge is off.
+None of this has been listened to by a person.
+
+## 18. Night run: the move model (2026-12-09, 00:41 to 07:00, unattended)
+
+You asked for the best DJ model I could build overnight. What it is now: the hand-written
+planner still decides which moves are allowed on a pair; a learned model, trained on about 1,450
+judged transitions from your library, tips the choice between them toward what sounds best.
+
+**How it learned** (`tools/explore.py`, `tools/fit_model.py`, `src/mydj/movemodel.py`). For 540
+random pairs of your songs, MyDJ rendered the move it would pick plus up to four other moves that
+fit, and the judge scored each one (1,458 renders). A gradient-boosted tree model learned to
+predict the judge's score from 31 numbers about the pair and the move: tempos and key distance,
+how loud, how sung, how much drum and bass each side has around the cut, where B lands, the move
+and its length. Checked by cross-validation where a pair is never in both the training and the
+test half: its error is 10.5 points against 13.0 for "the move's average". On held-out pairs
+where several moves were judged, the planner alone picked moves that scored 83.7 on average; the
+model's pick scored 90.0 (the best move available: 94.5). What matters most to it: the move, then
+A's bass and drums in its last bars, and how loud A was before the cut.
+
+In the planner, each candidate's score moves by 0.25 points per point the model expects above or
+below the other candidates (at most 4). The weight was chosen on a separate set of 40 pairs
+(seed 33), then confirmed on the fixed benchmark (seed 11). The model lives in
+`%LOCALAPPDATA%\MyDJ\move_model.pkl`; without it, the planner works as before.
+
+**Fades fixed.** Fades caused most F grades. Two causes: B landing on a quiet intro bar (A now
+carries on under it, beat only, until B gets loud), and fades where B enters filtered while A had
+already faded (A now holds and fades over the last 30% of the fade).
+
+**A cappella drop turned down** (chill off, normal 0.5, hype 2.0): it averaged 66 over 45 tries.
+
+**Numbers** (40 fixed pairs, seed 11, same judge throughout):
+
+| | Mean | F grades | Worst |
+|---|---|---|---|
+| Start of the night | 83.5 | 4 | 24 |
+| Fade fix | 87.0 | 1 | 24 |
+| + fade holes, a cappella down | 88.3 | 1 | 24 |
+| + move model v1 | 93.7 | 0 | 65 |
+| + move model v2 (more data) | 93.9 | 0 | 65 |
+
+On the separate validation pairs (seed 33): 83.6 without the model, 89.8 with v2, F 4 to 1.
+
+**Tried and not kept:** a third training round (1,641 rows) gave model v3, which scored 89.6 and
+93.8 against v2's 89.8 and 93.9, so v2 stays live; the extra rows are kept for the next fit. And
+the smoothing settings. No risers and longer echo tails scored a little
+higher on the validation pairs (90.8 against 89.8) but not on the benchmark (93.8 against 93.9),
+so they were reverted. Worth a listen: the judge mildly prefers no risers.
+
+**Honest limits.** All of this is the judge's opinion, not an ear; the next listen is the real
+test. The model knows these 99 songs; a new song is described by the same numbers, but it has
+not been tested on songs outside the library. 2 of the 40 benchmark pairs were also in the
+training data. Not done: new moves from the research (per-band crossfades, learned EQ curves as
+in DJtransGAN, arXiv 2110.06525), and the lyric loop Bubblegum Bitch (Slowed) -> Let It Happen
+(it now scores 80, picked differently, but the cause was not found).
+
+To keep training: `.venv/Scripts/python.exe tools/explore.py --minutes 120`, then
+`.venv/Scripts/python.exe tools/fit_model.py --save`. The log of the night is in
+`%LOCALAPPDATA%\MyDJ\night\NIGHT-LOG.md`.
+
+## 19. Night run 2: a DJ's ear for songs (2026-12-11, 01:01 to about 03:30, unattended)
+
+You asked for structure awareness, no rewind, more and gentler transitions, automatic genres,
+real tempo and key matching, back and forth only on perfect pairs, a focus button on the Deck,
+and hard training. What changed:
+
+**Song structure** (`src/mydj/structure.py`). Every bar gets a label: intro, verse, pre (the
+build), chorus, drop, breakdown, bridge, outro, from what MyDJ already knows about the song
+(energy, bass, the beat without the voice, singing, repeated hooks). A phrase grid (8 bars) is
+fitted to the song. The planner now uses it: A leaves on a phrase line at the end of a section,
+never from inside its fade-out (a near veto) and not in the middle of a build; B lands on a chorus,
+drop or verse start, never on its outro or on a bar with a hole in it; long intros are skipped.
+Loops only take bars that are steady and full (never a fading outro, never a single boom hit).
+Remix moments now go into the run-up to a chorus or a drop.
+
+**Rewind is gone**: the move, its scores, the model, the explorer and the app's move names.
+
+**Tempo and key fit** (`src/mydj/compat.py`). Half and double time count. Keys follow the
+Camelot rules (same, relative, one step, the +2 energy boost; a clash otherwise). A pair is
+perfect (tempo within 4% and keys that fit), good (within 8%, no clash) or poor. Perfect pairs
+get the showpieces (back and forth, mashups, long bass swaps); poor pairs get no loops and no
+layering, only soft moves, roll drops and bends. Back and forth needs a perfect pair on a phrase.
+
+**New moves.** *Ease*: A eases down over a bar or two as its line ends, a low-pass closing in,
+B's lead-in creeps in quietly under it and B eases up from the one. *Filter out*: A's low end
+drains away under a rising high-pass while its highs stay bright, and B drops in on the one.
+*Bass swap*: on perfect pairs, a phrase-long blend where the basslines swap on the one.
+Ease and filter out share one ration with the fade, so a set does not repeat them. Length
+follows the genre: club music gets long blends, rap, pop folk and pop change quickly.
+
+**Automatic genres** (`src/mydj/genre.py`, `tools/learn_genres.py`). None of your files carry a
+genre tag, so MyDJ hears it: the sung language (Whisper on the vocal stem, or the title's
+script), rap against singing (how tonal the voice is), the kick on the beat, brightness. Labels:
+Bulgarian rap, Pop folk, Turkish rap, Turkish pop, Greek, Hip hop, Dance, Rock, Chill, Pop. A
+genre you set yourself always wins. Genres group the set order and the transition choice.
+
+**Focus on the Deck.** A picker in the UP NEXT card: a vibe (sad, chill, groove, hype) or a
+genre, with how many songs fit. The songs that fit play next, the rest wait at the end; the
+playing song and the next one never change. "Any vibe" switches it off.
+
+**Training.** 2,093 judged renders (the old rows converted, plus 658 new ones) train move model
+v2, which now also sees the fit, the key relation, the genres and the structure at the exit and
+the landing. On held-out pairs its pick scores 87.8 against 83.9 for the rules alone.
+
+**Numbers** (205 songs, same judge, 40 fixed pairs each; seed 33 was used for tuning, seed 11
+was only run to confirm):
+
+| | Seed 11 mean | F | Seed 33 mean | F |
+|---|---|---|---|---|
+| Before tonight (v13 + move model v1) | 85.9 | 3 | 82.2 | 5 |
+| Tonight, rules only | | | 85.0 | 2 |
+| Tonight, with move model v2 | 90.3 | 2 | 87.6 | 3 |
+
+Planned without rendering, 60 transitions in 12 ordered sets (`tools/dj_audit.py --seed 5`),
+per 100 transitions, before and after: loops on a bad bar 13.3 to 0, leaving from inside a
+fade-out 13.3 to 0, a fancy move on a pair that does not fit 23.3 to 0, back and forth on a pair
+that is not perfect 3.3 to 0, off the phrase grid 68.3 to 35.0, fades 5.0 to 1.7.
+
+**Tried and not kept.** Filter out with a deep level dip (77.8 forced, against 92.5 after the
+retune). Filter out scored above ease (it took 24 of 40 pairs and the seed 33 mean fell to
+85.9). A key-confidence cutoff of 0.35: every key in the library came out "unknown"; this
+analyser's confidence is the gap to the runner-up key (median 0.106), so the cutoff is 0.03.
+
+**Honest limits.**
+- About 70% of random pairs in this library do not fit (tempo more than 8% apart or keys that
+  clash), so the soft moves (ease and filter out) carry most of those: in the listening pack
+  they are 19 of 30 transitions. Lyric loops and mashups only appear on pairs that fit, which
+  is what you asked for, but it means fewer of them in mixed sets. Ordering by fit helps; a
+  playlist of one genre gets more showpieces.
+- The structure labels are a heuristic (no trained section model is installed), and the judge
+  does not hear structure: the structure rules are checked by the audit, not by the score.
+- Genre detection is weakest for Dance (4 songs found) and for songs without a voice.
+- When a rapper runs right into the outro, the only exit that does not cut a word can be inside
+  the fade (Stay With Me in the benchmark). MyDJ chooses not cutting the lyric.
+- The focus picker was type-checked and built, and the engine side was tested offline; it was
+  not clicked in the running app.
+
+## 20. Shorter plays, deck files, self-update (0.3.0, 2026-12-11)
+
+After the night 2 listen: "very good, but most transitions are meh, a few are WOW", and "full
+song after full song ain't right, DJs jump when the parts match".
+
+- **Plays end after the hook, not at the outro.** Each mood has a hook count: hype leaves after
+  the first chorus, normal after the second, chill still plays the song out. A song never leaves
+  before its best hook has played once. Audit, 60 transitions per mood: play per song normal
+  165 s to 129 s, hype 156 s to 97 s.
+- **Match jumps.** A chorus straight into the next chorus or drop, a verse into a verse on a
+  4-bar line, when the pair fits. From 0 to about 10 per 100 transitions.
+- **Slower soft exits.** Ease and filter out are 2 bars at least, 4 on chill and club songs; hype
+  blends and fades are longer. The ease holds A's level to its last beats instead of dimming it
+  from the start. No soft exit out of a bar with a stop in it or a dip just before it.
+- **Showpiece due.** After two soft exits in a row the showy moves get a lift. Measured: when a
+  soft move wins, the best showpiece is a median 7 points behind, so forcing more would add
+  mistakes.
+- **Fit fix.** A pair the engine will not hold in tempo (each beat on its own) now counts as a
+  poor fit, whatever the numbers say: a lyric loop from 68 into 128 BPM flammed by 310 ms.
+- **Model retrained** with 454 judged filter out and ease transitions (2547 rows in all). On
+  pairs with several judged moves the model's pick scores 89.1 against the planner's 85.4.
+  Benchmarks, 40 pairs each: seed 33 89.3 with 2 F (was 4 F), held-out seed 11 90.4 with 2 F
+  (was 90.0 with 4 F).
+- **Deck files.** Export the deck or a playlist as one .mydjdeck (zip): the songs, their
+  analysis and stems, keyed by the audio fingerprint, so another PC plays them without learning
+  them again. Import only reads known names, never writes outside its folders, caps sizes and
+  keeps what is already there. Tested with a hostile file (path climbing names): nothing escaped.
+- **Self-update.** On start the app asks GitHub for the latest release. When it carries the
+  installer and a .sha256 next to it, the engine downloads the installer from this repo's
+  releases only and checks the hash; the app runs it (`/P /UPDATE /R`) once nothing plays and no
+  set is on the decks, then MyDJ opens again. Not signed with an updater key yet: the trust is
+  the same as downloading the installer from the release page by hand.

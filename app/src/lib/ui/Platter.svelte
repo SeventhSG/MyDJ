@@ -122,7 +122,8 @@
 </div>
 
 <style>
-  .platter { position: relative; width: min(40vh, 380px, 100%); aspect-ratio: 1; touch-action: none; }
+  /* Sized by the room the deck really has (its .mid is a size container), not by the window. */
+  .platter { position: relative; width: min(380px, 100%, 100cqh); aspect-ratio: 1; touch-action: none; }
   .platter.grab .record { cursor: grab; }
   .platter.held .record { cursor: grabbing; }
   .platter.held .rim { box-shadow: inset 0 0 0 1px var(--accent), inset 0 10px 30px color-mix(in oklab, #000 45%, transparent); }

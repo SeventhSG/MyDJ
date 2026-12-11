@@ -74,7 +74,15 @@
         </span>
       </div>
       <div class="right">
-        {#if app.update}<button class="upd small" onclick={() => openUrl(app.update!.url)}>MyDJ {app.update.version} is out</button>{/if}
+        {#if app.update}
+          {#if app.updateStage === "ready"}
+            <button class="upd small" onclick={() => app.updateNow()} disabled={app.playing} title={app.playing ? "Updates when the music stops" : "Close, update and open again"}>Update to {app.update.version}</button>
+          {:else if app.updateStage === "fetching" || app.updateStage === "installing"}
+            <span class="upd small">{app.updateStage === "installing" ? "Updating" : `Getting MyDJ ${app.update.version}`}</span>
+          {:else}
+            <button class="upd small" onclick={() => openUrl(app.update!.url)}>MyDJ {app.update.version} is out</button>
+          {/if}
+        {/if}
         <span class="out small muted"><SpeakerHighIcon size={14} /> {deviceName}</span>
         <span class="eng small" class:up={app.engineUp} title={app.engineError || "AI engine running"}>
           <span class="led"></span>{app.engineUp ? "Engine ready" : "Engine starting"}

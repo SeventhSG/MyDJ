@@ -55,6 +55,9 @@ class Loop:
     # each pattern entry is one pass at the speed it has there.
     bend: tuple[float, float] | None = None
     seam: float | None = None        # set when rendered: how alike the loop's two seams are (0..1)
+    # Release: the loop does not stop dead when its pattern ends. Its last half pass rings on as
+    # a reverb wash at this level (0 = off), high-passed so the next song's kick stays clean.
+    tail: float = 0.0
 
     @property
     def end(self) -> float:
@@ -722,6 +725,7 @@ def _echo_tail(d: Deck, start: int, y: np.ndarray) -> tuple[int, np.ndarray] | N
 
 
 _HP_LOOP = butter(4, 1200.0, "high", fs=SR, output="sos")
+_HP_TAIL = butter(2, 350.0, "high", fs=SR, output="sos")
 
 
 def _onset_env(m: np.ndarray, hop: int) -> np.ndarray:
@@ -843,9 +847,22 @@ def _render_loop(lp: Loop, inst_src: np.ndarray, vox_src: np.ndarray | None):
 
     if lp.stems == "vox":
         vox = build(vox_src) if vox_src is not None else build(inst_src)
-        return int(round(lp.start * SR)), np.zeros_like(vox), vox
-    inst = build(inst_src)
-    vox = build(vox_src) if (lp.stems == "full" and vox_src is not None) else np.zeros_like(inst)
+        inst = np.zeros_like(vox)
+    else:
+        inst = build(inst_src)
+        vox = build(vox_src) if (lp.stems == "full" and vox_src is not None) else np.zeros_like(inst)
+    tail = float(getattr(lp, "tail", 0.0) or 0.0)
+    if tail > 0 and total > 64:
+        # The release: a reverb of the last half pass (at most 0.4 s), without its low end,
+        # fading under whatever comes next. Goes on the instrumental so vocal checks ignore it.
+        k = min(total, int(min(0.5 * lp.unit, 0.4) * SR))
+        src = (inst + vox)[:, total - k:total].copy()
+        src *= np.hanning(2 * k)[k:].astype(np.float32) ** 0.5
+        wet = sosfiltfilt(_HP_TAIL, _reverb(src).astype(np.float64), axis=-1).astype(np.float32) * tail
+        grow = wet.shape[1] - k
+        inst = np.concatenate([inst, np.zeros((2, grow), np.float32)], axis=1)
+        vox = np.concatenate([vox, np.zeros((2, grow), np.float32)], axis=1)
+        inst[:, total - k:] += wet
     return int(round(lp.start * SR)), inst, vox
 
 
@@ -939,6 +956,9 @@ def _vinyl_tone(x: np.ndarray, speed: np.ndarray, sr: float) -> np.ndarray:
 
 def _render_platter(pl: Platter, inst_src: np.ndarray, vox_src: np.ndarray | None):
     """Returns (global start sample, instrumental, vocals) for one platter move."""
+    if pl.kind == "riser":
+        y = riser(pl.dur, pl.gain, seed=int(pl.start * 1000) & 0xFFFF)
+        return int(round(pl.start * SR)), y, np.zeros_like(y)
     n = int(round(pl.dur * SR))
     pos, g = platter_curve(pl, n)
     idx = np.clip(pos * SR, 1, inst_src.shape[1] - 3)
@@ -971,6 +991,42 @@ def _render_platter(pl: Platter, inst_src: np.ndarray, vox_src: np.ndarray | Non
         inst = np.concatenate([inst, np.zeros((2, wet.shape[1] - n), np.float32)], axis=1) + wet
         vox = np.concatenate([vox, np.zeros((2, wet.shape[1] - n), np.float32)], axis=1)
     return int(round(pl.start * SR)), inst, vox
+
+
+def riser(dur: float, level: float, seed: int = 0) -> np.ndarray:
+    """A noise sweep that builds into a drop: white noise through a band-pass whose centre
+    climbs from 300 Hz to 9 kHz, fading up on a curve that rises fastest at the end, slightly
+    wider in stereo as it climbs. It stops exactly at `dur` (the drop) with a 5 ms release.
+    No pitch and no tempo, so it fits any pair. `level` is the peak RMS (linear, full scale)."""
+    n = max(64, int(round(dur * SR)))
+    rng = np.random.default_rng(seed)
+    noise = rng.standard_normal((2, n)).astype(np.float64)
+    u = np.arange(n) / n
+    # Block-wise band-pass with a climbing centre (64 blocks: smooth enough to hear as a sweep).
+    out = np.zeros_like(noise)
+    nb = int(np.clip(n // 1400, 4, 64))
+    edges = np.linspace(0, n, nb + 1).astype(int)
+    xf = 256                       # each block overlaps its neighbours by 2 * xf, crossfaded
+    for k in range(nb):
+        a, b = int(edges[k]), int(edges[k + 1])
+        fc = 300.0 * (9000.0 / 300.0) ** (((a + b) / 2) / n)
+        sos = butter(2, [fc / 1.6, min(fc * 1.6, 0.45 * SR)], "bandpass", fs=SR, output="sos")
+        a0 = a - xf if k else 0
+        b0 = b + xf if k < nb - 1 else n
+        w = np.ones(b0 - a0)
+        if k:
+            w[:2 * xf] = np.linspace(0, 1, 2 * xf)
+        if k < nb - 1:
+            w[-2 * xf:] = np.linspace(1, 0, 2 * xf)
+        out[:, a0:b0] += sosfiltfilt(sos, noise[:, a0:b0], axis=-1) * w
+    side = 0.5 * (out[0] - out[1]) * (0.3 + 0.7 * u)
+    mid = 0.5 * (out[0] + out[1])
+    out = np.stack([mid + side, mid - side])
+    out /= np.sqrt(np.mean(out ** 2)) + 1e-9
+    env = u ** 2.2
+    rel = int(0.005 * SR)
+    env[-rel:] *= np.linspace(1, 0, rel)
+    return (out * env * level).astype(np.float32)
 
 
 _IR: np.ndarray | None = None

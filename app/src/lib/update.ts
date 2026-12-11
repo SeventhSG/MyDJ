@@ -1,11 +1,13 @@
 // Is there a newer MyDJ on GitHub? Asks the releases API once per start; no account, nothing sent
-// beyond the request itself. Installing stays a click: the button opens the release page.
+// beyond the request itself. When there is, the app updates itself (see autoUpdate in state): the
+// engine fetches the installer and checks it against the release's SHA-256, and it runs when
+// nothing is playing. The release page stays the way to update by hand.
 import { getVersion } from "@tauri-apps/api/app";
 
 const API = "https://api.github.com/repos/SeventhSG/MyDJ/releases/latest";
 const PAGE = "https://github.com/SeventhSG/MyDJ/releases/";
 
-export type Update = { version: string; url: string };
+export type Update = { version: string; url: string; auto: boolean };
 
 function parts(v: string): number[] {
   return v.replace(/^v/, "").split(/[.+-]/).slice(0, 3).map((x) => parseInt(x, 10) || 0);
@@ -31,5 +33,10 @@ export async function checkUpdate(): Promise<Update | null> {
   const tag = typeof rel?.tag_name === "string" ? rel.tag_name : "";
   const url = typeof rel?.html_url === "string" && rel.html_url.startsWith(PAGE) ? rel.html_url : PAGE + "latest";
   if (!/^v?\d+\.\d+\.\d+$/.test(tag)) return null;
-  return newer(tag, await currentVersion()) ? { version: tag.replace(/^v/, ""), url } : null;
+  const version = tag.replace(/^v/, "");
+  // Updates itself only when the release carries the installer and its checksum.
+  const names: string[] = Array.isArray(rel?.assets) ? rel.assets.map((a: { name?: unknown }) => String(a?.name ?? "")) : [];
+  const exe = `MyDJ_${version}_x64-setup.exe`;
+  const auto = names.includes(exe) && names.includes(`${exe}.sha256`);
+  return newer(tag, await currentVersion()) ? { version, url, auto } : null;
 }

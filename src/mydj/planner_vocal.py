@@ -48,6 +48,11 @@ def load_context(ta: TrackAnalysis) -> TrackContext:
     inst_bars(ta)          # per-bar beat level without the voice, cached now so planning is quick
     audible_span(ta)
     hooks = get_hooks(ta.path, ta, vm.bar_activity)
+    try:
+        from .genre import features as genre_clues
+        genre_clues(ta, vm)    # measured once while the song is learned, so planning only reads the cache
+    except Exception:  # noqa: BLE001 - a song without genre clues still mixes
+        pass
     return TrackContext(ta, vm, hooks, entry_points(ta, hooks), load_words(ta))
 
 

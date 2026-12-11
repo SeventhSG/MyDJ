@@ -76,6 +76,9 @@ class App {
   engineSetup = $state<EngineSetup | null>(null);
   /** A newer MyDJ on GitHub, found at start. */
   update = $state<Update | null>(null);
+  /** The automatic update: "" (none or not started), fetching the installer, ready to run, running. */
+  updateStage = $state<"" | "fetching" | "ready" | "installing">("");
+  private updatePath = "";
   tracks = $state<Track[]>([]);
   scanning = $state(false);
   private lastScan = 0;
@@ -90,8 +93,11 @@ class App {
   t = $state(0);
   underruns = $state(0);
   devices = $state<Device[]>([]);
-  ready = $state<number[]>([]);           // decks rendered and ready to play instantly
+  ready = $state<number[]>([]);
+  // The judge's verdict on each rendered transition (by index), as the engine hears it.
+  judged = $state<Record<number, Verdict>>({});           // decks rendered and ready to play instantly
   rendering = $state<string | null>(null); // song the engine is preparing right now
+  deckJob = $state<{ stage: "export" | "import"; i: number; n: number } | null>(null);   // a deck file being written or opened
   autoStart = $state(false);              // AI mode: start playing as soon as the first song is ready
   toasts = $state<Toast[]>([]);
   private toastId = 0;
@@ -109,7 +115,7 @@ class App {
     });
     await onPlayerError((m) => this.toast(m, "error"));
     await onAddonCall((c) => this.onAddon(c));
-    if (!import.meta.env.DEV) checkUpdate().then((u) => (this.update = u)).catch(() => {});
+    if (!import.meta.env.DEV) checkUpdate().then((u) => { this.update = u; this.autoUpdate(); }).catch(() => {});
     const st = await engine.setupStatus().catch(() => null);
     if (st && st.stage !== "done") this.engineSetup = st;
     try {
@@ -252,6 +258,105 @@ class App {
     return { ...p, songs: paths };
   }
 
+  /** A newer release is out: fetch its installer in the background (the engine checks it against
+   *  the release's SHA-256), then install it once nothing is playing and no set is on the decks.
+   *  A set on the decks waits for the next launch, when the checked installer is still there. */
+  async autoUpdate() {
+    if (!this.update?.auto || this.updateStage) return;
+    this.updateStage = "fetching";
+    try {
+      for (let i = 0; i < 120 && !this.engineUp; i++) await new Promise((r) => setTimeout(r, 5000));
+      const r = await engine.updateFetch(this.update.version);
+      this.updatePath = r.path;
+      this.updateStage = "ready";
+      this.installWhenIdle();
+    } catch {
+      this.updateStage = "";       // the notice and the release page still work by hand
+      if (this.update) this.update = { ...this.update, auto: false };
+    }
+  }
+
+  private installWhenIdle() {
+    if (this.updateStage !== "ready") return;
+    if (this.playing || this.timeline || this.preparing) {
+      setTimeout(() => this.installWhenIdle(), 30_000);
+      return;
+    }
+    void this.updateNow();
+  }
+
+  /** Run the checked installer now: MyDJ closes, updates and opens again. */
+  async updateNow() {
+    if (this.updateStage !== "ready" || this.playing) return;
+    this.updateStage = "installing";
+    this.toast(`Updating MyDJ to ${this.update?.version}. It opens again in a moment.`);
+    await new Promise((r) => setTimeout(r, 2500));
+    try {
+      await engine.updateInstall(this.updatePath);
+    } catch (e) {
+      this.updateStage = "ready";
+      this.toast(`Could not update: ${e instanceof Error ? e.message : String(e)}`, "error");
+    }
+  }
+
+  /** Write songs, with everything MyDJ learned about them, to one .mydjdeck file for another PC.
+   *  Asks where to save it. */
+  async exportDeck(name: string, paths: string[]) {
+    if (this.deckJob || !paths.length) return;
+    const { save } = await import("@tauri-apps/plugin-dialog");
+    const file = await save({
+      title: "Export deck",
+      defaultPath: `${name.replace(/[<>:"/\\|?*]+/g, " ").trim() || "Deck"}.mydjdeck`,
+      filters: [{ name: "MyDJ deck", extensions: ["mydjdeck"] }],
+    });
+    if (!file) return;
+    this.deckJob = { stage: "export", i: 0, n: paths.length };
+    try {
+      const songs = paths.map((p) => ({ path: p, title: this.tracks.find((t) => t.path === p)?.title ?? titleFromPath(p), genre: this.genreOf(p) }));
+      const r = await engine.deckExport(file, name, songs, this.settings.mood, this.focus);
+      const mb = r.bytes / (1 << 20);
+      const size = mb >= 1024 ? `${(mb / 1024).toFixed(1)} GB` : `${Math.round(mb)} MB`;
+      const gone = r.missing.length ? ` ${r.missing.length} missing song${r.missing.length === 1 ? " was" : "s were"} left out.` : "";
+      const fresh = r.songs - r.learned;
+      const unlearned = fresh > 0 ? ` ${fresh} song${fresh === 1 ? " is" : "s are"} not learned yet and will be learned on the other PC.` : "";
+      this.toast(`Exported ${r.songs} songs (${size}).${gone}${unlearned}`);
+    } catch (e) {
+      this.toast(`Could not export the deck: ${e instanceof Error ? e.message : String(e)}`, "error");
+    } finally {
+      this.deckJob = null;
+    }
+  }
+
+  /** Open a .mydjdeck file: its songs land in the library under Decks, it becomes a playlist in
+   *  play order with its genres, and its mood is picked. Returns the playlist. */
+  async importDeck(): Promise<Playlist | null> {
+    if (this.deckJob) return null;
+    const { open } = await import("@tauri-apps/plugin-dialog");
+    const file = await open({ title: "Import deck", multiple: false, directory: false, filters: [{ name: "MyDJ deck", extensions: ["mydjdeck"] }] });
+    if (!file || Array.isArray(file)) return null;
+    this.deckJob = { stage: "import", i: 0, n: 0 };
+    try {
+      const r = await engine.deckImport(file);
+      await this.downloaded(r.folder, r.songs.map((s) => s.path));
+      const p = this.createPlaylist(r.name, null);
+      const paths = r.songs.map((s) => s.path);
+      this.addToPlaylist(p.id, paths);
+      const tags = { ...this.settings.songGenre };
+      for (const s of r.songs) if (s.genre && s.genre !== this.genreOf(s.path)) tags[s.path] = s.genre;
+      this.settings.songGenre = tags;
+      if (r.mood === "chill" || r.mood === "normal" || r.mood === "hype") this.settings.mood = r.mood;
+      this.save();
+      const again = r.relearn ? ` ${r.relearn} song${r.relearn === 1 ? "" : "s"} will be learned again.` : "";
+      this.toast(`Imported "${p.name}": ${paths.length} songs, ready to prep.${again}`);
+      return { ...p, songs: paths };
+    } catch (e) {
+      this.toast(`Could not import the deck: ${e instanceof Error ? e.message : String(e)}`, "error");
+      return null;
+    } finally {
+      this.deckJob = null;
+    }
+  }
+
   addToPlaylist(id: string, paths: string[]) {
     this.savePlaylists(this.settings.playlists.map((p) => (p.id === id ? { ...p, songs: [...new Set([...p.songs, ...paths])] } : p)));
   }
@@ -290,6 +395,7 @@ class App {
       return;
     }
     this.timeline = null;
+    this.focus = "off";
     this.ready = [];
     this.adding = 0;
     this.t = 0;
@@ -304,6 +410,7 @@ class App {
       const ps = await engine.playerState();
       this.timeline = st.timeline;
       this.ready = (st as { ready?: number[] }).ready ?? [];
+      this.judged = (st as { judged?: Record<number, Verdict> }).judged ?? {};
       this.selected = st.timeline.decks.map((d) => d.path);
       this.t = ps.t;
       this.playing = st.streaming && ps.playing;
@@ -338,14 +445,19 @@ class App {
       this.engineSetup = null;
       this.engineError = "";
       this.importSavedSets();
+    } else if (name === "judged" && typeof data?.index === "number") {
+      this.judged = { ...this.judged, [data.index]: { score: data.score, grade: data.grade, verdict: data.verdict, notes: data.notes ?? [] } };
     } else if (name === "timeline" && data?.decks) {
       this.timeline = data;
+      this.judged = {};
       this.learn();
     } else if (name === "progress" && data?.task === "append") {
       this.adding = data.left ?? 0;
       if (!this.adding) this.toast("New songs are in the set");
     } else if (name === "progress" && data?.task === "append_failed") {
       this.toast(`Could not add ${titleFromPath(data.path)}: ${data.error}`, "error");
+    } else if (name === "progress" && data?.task === "deck") {
+      this.deckJob = { stage: data.stage, i: data.i ?? 0, n: data.n ?? 0 };
     } else if (name === "progress" && data?.task === "render") {
       this.rendering = data.title ?? "the next song";
     } else if (name === "progress" && data?.task === "rendered") {
@@ -510,6 +622,31 @@ class App {
       const r = await this.requestSong(path);
       this.toast(`${r.title} ${r.when}`);
     } catch (e) {
+      this.toast(e instanceof Error ? e.message : String(e), "error");
+    }
+  }
+
+  /** The deck's focus: "off", "vibe:sad|chill|groove|hype" or "genre:<name>". */
+  focus = $state("off");
+
+  /** Regroup what is still to come around a vibe or a genre. The playing song and the next one stay. */
+  async setFocus(v: string) {
+    if (!this.timeline) return;
+    const prev = this.focus;
+    const i = v.indexOf(":");
+    const kind = (v === "off" ? "off" : v.slice(0, i)) as "vibe" | "genre" | "off";
+    const value = v === "off" ? "" : v.slice(i + 1);
+    this.focus = v;
+    try {
+      const tl = await engine.focus(kind, value);
+      this.timeline = tl;
+      this.learn();
+      const f = tl.focus;
+      if (kind === "off") this.toast("Focus off: the set keeps its order from here");
+      else if (f && f.next === 0) this.toast(`No ${value} songs left in this set. Add some from the library.`);
+      else if (f) this.toast(`${f.next} ${value} song${f.next === 1 ? "" : "s"} up next${f.later ? `, ${f.later} moved to the end` : ""}`);
+    } catch (e) {
+      this.focus = prev;
       this.toast(e instanceof Error ? e.message : String(e), "error");
     }
   }
@@ -741,5 +878,7 @@ export function titleFromPath(p: string): string {
   const base = p.split(/[\\/]/).pop() ?? p;
   return base.replace(/\.[^.]+$/, "");
 }
+
+type Verdict = { score: number; grade: string; verdict: string; notes: string[] };
 
 export const app = new App();

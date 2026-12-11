@@ -79,7 +79,7 @@ def _close(deck, t: float, bars: int) -> bool:
 
 
 # Moves where B's drop lands on A's exit with nothing else carrying the downbeat before it.
-CREEP = ("lyric_loop", "roll_drop", "rewind", "loop_roll", "vocal_over_loop", "bend", "scratch_in", "cut", "echo_cut")
+CREEP = ("lyric_loop", "roll_drop", "loop_roll", "vocal_over_loop", "bend", "scratch_in", "cut", "echo_cut")
 CREEP_S = 0.12
 
 

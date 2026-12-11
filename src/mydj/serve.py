@@ -131,7 +131,9 @@ class Session:
         self._learner: threading.Thread | None = None
         self._plans: dict = {}                   # planned moves of the playing set, reused on replans
         self.genres: dict[str, str] = {}         # path -> genre, from the library's playlists
+        self.focus: dict | None = None           # the deck's mood/genre focus: kind, value, mood, from (path)
         self._watch_mtimes: dict[str, float] = {}
+        self.judged: dict[int, dict | None] = {}   # transition -> the judge's verdict on its render
         cache_root().mkdir(parents=True, exist_ok=True)
         # Rendered decks are raw audio (about 60 MB a song) and take seconds to redo:
         # keep only the last day's, so the cache never fills the disk.
@@ -285,6 +287,80 @@ class Session:
     def _genres(self, order: list[str]) -> list[str]:
         return [self.genres.get(p, "") for p in order]
 
+    def _moods(self, order: list[str]) -> list[str | None] | None:
+        """Mood per transition: the focus's mood from the song where the focus began, the set's before."""
+        f = self.focus
+        if not f or not f.get("mood") or f.get("from") not in order:
+            return None
+        k = order.index(f["from"])
+        return [None if i < k else f["mood"] for i in range(max(0, len(order) - 1))]
+
+    FOCUS_MOOD = {"sad": "chill", "chill": "chill", "groove": "normal", "hype": "hype"}
+
+    def focus_set(self, kind: str, value: str) -> dict:
+        """Regroup what is still to come around a mood (sad, chill, groove, hype) or a genre: the
+        songs that fit play next, the rest wait at the end. The playing song and the next one
+        (once it is close) never change. kind "off" clears the focus and keeps the order."""
+        from .genre import fill as fill_genres, genre_gap, vibe
+        from .livemix import build_live_mix, plan_order
+        from .mood import track_energy
+
+        with self.lock:
+            if self.mix is None:
+                raise ValueError("Start a set first, then pick a focus for what comes next.")
+            now = self.play_t
+            cur = max([i for i, d in enumerate(self.mix.decks) if d.g_start <= now] or [0])
+            nxt = cur + 1
+            if nxt < len(self.mix.decks) and self.mix.decks[nxt].g_start - now < self.REQUEST_LEAD_S:
+                nxt += 1
+            order = list(self.order)
+            head, tail = order[:nxt + 1], order[nxt + 1:]
+            mood = self.mood
+        if kind == "off":
+            with self.lock:
+                self.focus = None
+            fit, rest = tail, []
+        else:
+            tracks = [self.tracks[p] for p in order]
+            ctx = [self.ctx[p] for p in order]
+            if kind == "vibe":
+                if value not in self.FOCUS_MOOD:
+                    raise ValueError("The vibe is sad, chill, groove or hype")
+                en = track_energy(tracks) if len(tracks) > 1 else np.zeros(len(tracks))
+                tag = {p: vibe(self.tracks[p], self.ctx[p].vm, float(en[i])) for i, p in enumerate(order)}
+                near = {"sad": ("chill",), "chill": ("sad",), "groove": (), "hype": ()}[value]
+                fit = [p for p in tail if tag[p] == value]
+                close = [p for p in tail if tag[p] in near]
+            elif kind == "genre":
+                gs = dict(zip(order, fill_genres(tracks, ctx, self._genres(order))))
+                fit = [p for p in tail if gs[p].lower() == value.lower()]
+                close = [p for p in tail if p not in fit and genre_gap(gs[p], value) == 0]
+            else:
+                raise ValueError("Focus on a vibe or a genre")
+            fit = fit + close
+            rest = [p for p in tail if p not in fit]
+            if len(fit) >= 3:
+                with self.compute:
+                    idx = plan_order([self.tracks[p] for p in fit], [self.ctx[p] for p in fit],
+                                     self.FOCUS_MOOD.get(value, mood) if kind == "vibe" else mood,
+                                     log=lambda *_: None, genres=self._genres(fit))
+                fit = [fit[i] for i in idx]
+            with self.lock:
+                self.focus = {"kind": kind, "value": value, "from": head[-1],
+                              "mood": self.FOCUS_MOOD.get(value) if kind == "vibe" else None}
+        order = head + fit + rest
+        tracks, ctx = [self.tracks[p] for p in order], [self.ctx[p] for p in order]
+        with self.compute:
+            mix = build_live_mix(tracks, ctx, mood, reuse=self._plans, genres=self._genres(order),
+                                 moods=self._moods(order))
+        with self.lock:
+            self.order = order
+            self._adopt(mix)
+        cur = max([i for i, d in enumerate(self.mix.decks) if d.g_start <= self.play_t] or [0])
+        self.prerender(cur, 3)
+        return {**timeline(self.mix, self.ctx, self.genres),
+                "focus": {"kind": kind, "value": value, "next": len(fit), "later": len(rest)}}
+
     def plan(self, paths: list[str], mood: str, keep_order: bool, genres: dict | None = None) -> dict:
         from .livemix import build_live_mix, plan_order
 
@@ -311,6 +387,7 @@ class Session:
                 idx = plan_order(tracks, ctx, mood, log=lambda *_: None, genres=self._genres(paths))
                 tracks, ctx, paths = [tracks[i] for i in idx], [ctx[i] for i in idx], [paths[i] for i in idx]
             self._plans = {}
+            self.focus = None
             mix = build_live_mix(tracks, ctx, mood, reuse=self._plans, genres=self._genres(paths))
         with self.lock:
             self.order, self.mood = paths, mood
@@ -318,7 +395,7 @@ class Session:
         self.prerender(0, 2)
         if later:
             self.append_later(later)
-        return {**timeline(self.mix, self.ctx), "pending": len(later)}
+        return {**timeline(self.mix, self.ctx, self.genres), "pending": len(later)}
 
     def append_later(self, paths: list[str]) -> int:
         """Queue songs for the end of the playing set; each is learned, then added on its own,
@@ -351,11 +428,12 @@ class Session:
                         order = [p for p in self.order if p != path] + [path]
                         tracks, ctx, mood = [self.tracks[p] for p in order], [self.ctx[p] for p in order], self.mood
                     with self.compute:
-                        mix = build_live_mix(tracks, ctx, mood, reuse=self._plans, genres=self._genres(order))
+                        mix = build_live_mix(tracks, ctx, mood, reuse=self._plans, genres=self._genres(order),
+                                             moods=self._moods(order))
                     with self.lock:
                         self.order = order
                         self._adopt(mix)
-                        tl = timeline(self.mix, self.ctx)
+                        tl = timeline(self.mix, self.ctx, self.genres)
                         cur = max([i for i, d in enumerate(self.mix.decks) if d.g_start <= self.play_t] or [0])
                     self.prerender(cur, 3)
                     self.out.event("timeline", **tl)
@@ -389,7 +467,7 @@ class Session:
                 nxt += 1
             if path in self.order[: nxt + 1]:
                 # Already playing or coming up next: nothing to move.
-                return {**timeline(self.mix, self.ctx), "request": {"after": self.order.index(path) - cur}}
+                return {**timeline(self.mix, self.ctx, self.genres), "request": {"after": self.order.index(path) - cur}}
             order = [p for p in self.order if p != path]
             at = min(nxt + 1, len(order))
             # Its slot starts when the song now at that slot starts; push it back a song at a
@@ -402,13 +480,14 @@ class Session:
             tracks, ctx = [self.tracks[p] for p in order], [self.ctx[p] for p in order]
             mood = self.mood
         with self.compute:
-            mix = build_live_mix(tracks, ctx, mood, reuse=self._plans, genres=self._genres(order))
+            mix = build_live_mix(tracks, ctx, mood, reuse=self._plans, genres=self._genres(order),
+                                 moods=self._moods(order))
         with self.lock:
             self.order = order
             self._adopt(mix)
         cur = max([i for i, d in enumerate(self.mix.decks) if d.g_start <= self.play_t] or [0])
         self.prerender(cur, 3)
-        return {**timeline(self.mix, self.ctx), "request": {"after": after}}
+        return {**timeline(self.mix, self.ctx, self.genres), "request": {"after": after}}
 
     def clear(self) -> None:
         """Take everything off the decks: stop the music, forget the set and the songs waiting to
@@ -422,6 +501,7 @@ class Session:
             self._plans = {}
             self._bg_failed = {}
             self.play_t = 0.0
+            self.focus = None
 
     def _adopt(self, mix) -> None:
         """Take a new plan; keep rendered decks whose plan did not change."""
@@ -440,6 +520,56 @@ class Session:
             if f not in [v[0] for v in self.deck_files.values()]:
                 f.unlink(missing_ok=True)
                 f.with_suffix(".json").unlink(missing_ok=True)
+        self.judged = {}
+        for i in list(self.deck_files):
+            self._judge_ready(i)
+
+    # ---- the judge
+
+    def _judge_ready(self, i: int) -> None:
+        """Judge every transition whose two decks are now rendered (once each, in the background)."""
+        with self.lock:
+            mix, metas = self.mix, dict(self.deck_files)
+            if mix is None:
+                return
+            todo = [k for k, tr in enumerate(mix.transitions)
+                    if i in (tr.a, tr.b) and tr.a in metas and tr.b in metas and k not in self.judged]
+            for k in todo:
+                self.judged[k] = None
+        for k in todo:
+            threading.Thread(target=self._judge_one, args=(mix, k, metas), name=f"judge-{k}", daemon=True).start()
+
+    def _judge_one(self, mix, k: int, metas: dict) -> None:
+        from .judge import judge, record
+        from .render import SR
+
+        try:
+            tr = mix.transitions[k]
+            w0, w1 = max(0.0, tr.t_start - 12.0), tr.t_end + 20.0
+            a0, a1 = int(w0 * SR), int(w1 * SR)
+            ys = []
+            for d in (tr.a, tr.b):
+                f, s0, n = metas[d]
+                y = np.zeros((2, a1 - a0), np.float32)
+                lo, hi = max(a0, s0), min(a1, s0 + n)
+                if hi > lo:
+                    mm = np.memmap(f, dtype=np.float32, mode="r", shape=(n, 2))
+                    y[:, lo - a0:hi - a0] = mm[lo - s0:hi - s0].T
+                    del mm
+                ys.append(y)
+            p = tr.plan
+            v = judge(ys[0], ys[1], w0, tr.t_start, tr.t_end, tech=p.technique, t_drop=p.extra.get("t_drop"),
+                      key_distance=p.key_distance)
+            with self.lock:
+                if self.mix is not mix:
+                    return
+                self.judged[k] = v
+            self.out.event("judged", index=k, move=p.technique, score=v["score"], grade=v["grade"],
+                           verdict=v["verdict"], notes=v["notes"][:3])
+            A, B = mix.decks[tr.a].ta, mix.decks[tr.b].ta
+            record(A.fingerprint, B.fingerprint, p.technique, p.extra.get("mood", self.mood), v, source="live")
+        except Exception as e:  # noqa: BLE001 - a verdict is a nice extra, never a reason to stop
+            print(f"judge {k} failed: {e}", file=sys.stderr)
 
     # ---- rendering
 
@@ -493,6 +623,7 @@ class Session:
         with self.lock:
             ready = sorted(self.deck_files)
         self.out.event("progress", task="rendered", deck=i, ready=ready)
+        self._judge_ready(i)
 
     def _render_deck(self, i: int) -> None:
         from .render import SR, Mix, iter_parts
@@ -722,9 +853,21 @@ def deck_shape(d, c) -> dict:
             "phase0": round(beats[0], 4) if beats else round(float(d.g_start), 4)}
 
 
-def timeline(mix, ctx: dict | None = None) -> dict:
+def timeline(mix, ctx: dict | None = None, genres: dict | None = None) -> dict:
     """What the UI needs to show the set and animate the hands on the board."""
     decks = []
+    tags = [("", "")] * len(mix.decks)
+    try:
+        from .genre import fill as fill_genres, vibe
+        from .mood import track_energy
+
+        tas = [d.ta for d in mix.decks]
+        cs = [(ctx or {}).get(t.path) for t in tas]
+        gs = fill_genres(tas, cs, [(genres or {}).get(t.path, "") for t in tas])
+        en = track_energy(tas) if len(tas) > 1 else np.zeros(len(tas))
+        tags = [(g, vibe(t, c.vm if c else None, float(e))) for t, c, g, e in zip(tas, cs, gs, en)]
+    except Exception as e:  # noqa: BLE001 - labels are extras
+        print(f"genre labels failed: {e}", file=sys.stderr)
     for i, d in enumerate(mix.decks):
         c = (ctx or {}).get(d.ta.path)
         try:
@@ -741,6 +884,8 @@ def timeline(mix, ctx: dict | None = None) -> dict:
             "loops": [[round(lp.start, 3), round(lp.end, 3)] for lp in d.loops],
             "scratches": [[round(pl.start, 3), round(pl.end, 3), pl.kind] for pl in d.platters],
             "echo": round(d.echo[0], 3) if d.echo else None,
+            "remix": [[t, k] for t, k in getattr(d, "remix", [])],
+            "genre": tags[i][0], "vibe": tags[i][1],
         })
     trans = [{"a": tr.a, "b": tr.b, "start": round(tr.t_start, 3), "end": round(tr.t_end, 3),
               "move": tr.plan.technique, "flavor": tr.plan.flavor, "mood": tr.plan.extra.get("mood"),
@@ -775,6 +920,8 @@ def handle(s: Session, cmd: str, a: dict):
         if a.get("genre"):
             s.genres[a["path"]] = str(a["genre"])
         return s.request(a["path"])
+    if cmd == "set.focus":
+        return s.focus_set(str(a.get("kind", "off")), str(a.get("value", "")))
     if cmd == "set.clear":
         s.clear()
         return {"cleared": True}
@@ -783,8 +930,10 @@ def handle(s: Session, cmd: str, a: dict):
     if cmd == "set.state":
         # Lets a reloaded UI pick up the set that is already playing.
         with s.lock:
-            return {"timeline": timeline(s.mix, s.ctx) if s.mix is not None else None,
-                    "streaming": bool(s.streaming), "mood": s.mood, "ready": sorted(s.deck_files)}
+            return {"timeline": timeline(s.mix, s.ctx, s.genres) if s.mix is not None else None,
+                    "streaming": bool(s.streaming), "mood": s.mood, "ready": sorted(s.deck_files),
+                    "judged": {str(k): {kk: v[kk] for kk in ("score", "grade", "verdict", "notes")}
+                               for k, v in s.judged.items() if v}}
     if cmd == "set.saved":
         # Sets saved on disk (saved_sets/*.json) that the app has not turned into playlists yet.
         # Each file is handed over once, then renamed to .imported.json.
@@ -831,6 +980,29 @@ def handle(s: Session, cmd: str, a: dict):
         from .voice import say
 
         return say(a, cache_root())
+    if cmd == "update.fetch":
+        # The automatic update: fetch and check the newer installer (the app runs it when idle).
+        from .selfupdate import fetch_installer
+
+        return fetch_installer(str(a.get("version", "")),
+                               lambda got, total: s.out.event("progress", task="update", got=got, total=total))
+    if cmd == "deck.export":
+        # The set (or a playlist) as one .mydjdeck file: songs, analysis and stems, for another PC.
+        from .deckfile import export_deck
+
+        def prog(i, n, title):
+            s.out.event("progress", task="deck", stage="export", i=i, n=n, title=title)
+
+        return export_deck(a["file"], str(a.get("name", "Deck")), list(a.get("songs") or []),
+                           str(a.get("mood", "normal")), str(a.get("focus", "off")), prog)
+    if cmd == "deck.import":
+        from .deckfile import import_deck
+        from .ytsource import default_library
+
+        def prog(i, n, title):
+            s.out.event("progress", task="deck", stage="import", i=i, n=n, title=title)
+
+        return import_deck(a["file"], default_library(), prog)
     if cmd == "fetch":
         from .ytsource import fetch
 
@@ -845,14 +1017,15 @@ def handle(s: Session, cmd: str, a: dict):
 
 
 # Slow, but must not wait behind song analysis: an announcement is due now.
-OWN_THREAD = {"voice.say"}
+OWN_THREAD = {"voice.say", "deck.export", "deck.import", "update.fetch"}   # long file work must not wait behind analysis
 
 QUICK = {"ping", "player.position", "stream.stop", "stream.start", "set.state", "set.clear", "move.rate"}
 
 
 # Modules that hold no state worth keeping: reloaded in place when their source changes, so a
 # fix to the mixing engine applies without restarting the app. Order matters (dependencies first).
-RELOADABLE = ("keys", "planner", "mood", "words", "tricks", "planner_vocal", "smooth", "render", "ratings", "livemix")
+RELOADABLE = ("keys", "planner", "mood", "words", "tricks", "planner_vocal", "smooth", "render", "ratings", "judge",
+              "remix", "movemodel", "livemix")
 
 
 def reload_engine(s: "Session", force: bool = False) -> list[str]:

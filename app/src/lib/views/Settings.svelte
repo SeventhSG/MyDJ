@@ -19,6 +19,7 @@
     try {
       app.update = await checkUpdate();
       updMsg = app.update ? "" : "You have the latest version.";
+      void app.autoUpdate();
     } catch {
       updMsg = "Could not reach GitHub. Check the connection and try again.";
     }
@@ -192,7 +193,11 @@
     <div class="gh"><h2 class="h2">About and help</h2><p class="muted">MyDJ {version}. Something went wrong? Report it with the log files attached.</p></div>
     <div class="ctl">
       <div class="row">
-        {#if app.update}
+        {#if app.update && app.updateStage === "ready"}
+          <button class="btn primary" disabled={app.playing} onclick={() => app.updateNow()}>Update to {app.update.version} now</button>
+        {:else if app.update && app.updateStage === "fetching"}
+          <button class="btn" disabled>Getting MyDJ {app.update.version}</button>
+        {:else if app.update}
           <button class="btn primary" onclick={() => openUrl(app.update!.url)}>Get MyDJ {app.update.version}</button>
         {:else}
           <button class="btn" disabled={checking} onclick={checkNow}>{checking ? "Checking" : "Check for updates"}</button>
@@ -200,6 +205,7 @@
         <button class="btn ghost" onclick={report}>Report a problem</button>
       </div>
       {#if updMsg}<p class="small muted">{updMsg}</p>{/if}
+      <p class="small muted">MyDJ updates itself: a new version downloads in the background and installs when nothing is playing.</p>
       <p class="small muted">Report a problem opens the logs folder and a new GitHub issue. Drag engine.log into the issue and say what you were doing.</p>
     </div>
   </div>

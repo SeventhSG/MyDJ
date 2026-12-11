@@ -73,6 +73,7 @@ pub struct Shared {
     pub drain: AtomicBool,
     pub scratch: AtomicBool,   // set by start(): open the new position with a short scratch
     pub fx: FxControls,        // live deck effects over the rendered set
+    pub spectrum: crate::spectrum::SpectrumLevels, // live band levels of the output, for the display
     /// Spoken announcements (interleaved stereo at the device rate), mixed over the music with
     /// the music ducked under them. The callback owns the other end.
     pub voice: std::sync::Mutex<Option<rtrb::Producer<f32>>>,
@@ -140,6 +141,7 @@ impl Player {
             drain: AtomicBool::new(false),
             scratch: AtomicBool::new(false),
             fx: FxControls::new(),
+            spectrum: crate::spectrum::SpectrumLevels::new(),
             voice: std::sync::Mutex::new(None),
         });
         let (cmd_tx, cmd_rx) = mpsc::channel::<Cmd>();
@@ -331,6 +333,7 @@ fn open_stream(
     // Effects and their scratch buffer are made here, before the stream runs: the callback
     // itself never allocates.
     let mut fx = Fx::new(rate);
+    let mut analyzer = crate::spectrum::Analyzer::new(rate);
     const BLOCK: usize = 2048;
     let mut tmp = vec![0f32; BLOCK * 2];
     // Varispeed, like a turntable: the ring is read at `spd` frames per output frame with a cubic
@@ -356,6 +359,7 @@ fn open_stream(
                 }
                 let vol = f32::from_bits(sh.volume.load(Ordering::Relaxed));
                 if sh.paused.load(Ordering::Relaxed) {
+                    analyzer.decay(&sh.spectrum);
                     out.fill(0.0); // the driver's buffer is not guaranteed to be silent
                     // An announcement still plays with the deck stopped.
                     for o in out.chunks_mut(channels) {
@@ -409,6 +413,7 @@ fn open_stream(
                         spd += (target - spd).clamp(-glide, glide);
                     }
                     fx.process(&mut tmp[..2 * m], &sh.fx, spd as f32);
+                    analyzer.process(&tmp[..2 * m]);
                     for k in 0..m {
                         let o = &mut out[(done + k) * channels..(done + k + 1) * channels];
                         let (vl, vr, speaking) = if voice.slots() >= 2 {
@@ -424,6 +429,7 @@ fn open_stream(
                     }
                     done += m;
                 }
+                analyzer.publish(&sh.spectrum);
                 if starved {
                     sh.underruns.fetch_add(1, Ordering::Relaxed);
                 }

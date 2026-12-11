@@ -1,6 +1,10 @@
 <script lang="ts" module>
   // The set's speed outlives the pad: it keeps playing slowed while you browse the library.
   let speed = $state(1);
+  /** The set speed the pad holds (the launchpad's tape stop comes back to it). */
+  export function fxSpeed(): number {
+    return speed;
+  }
 </script>
 
 <script lang="ts">

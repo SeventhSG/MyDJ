@@ -41,8 +41,8 @@ import numpy as np
 
 MOODS = ("chill", "normal", "hype", "auto")
 # Moves that put two songs on one beat (a loose beat grid must never be in one of these).
-SYNCED = ("blend", "mashup", "filter_swap", "loop_roll", "vocal_over_loop", "lyric_loop", "scratch_in", "bend",
-          "drums_in", "trade")
+SYNCED = ("blend", "mashup", "filter_swap", "loop_roll", "vocal_over_loop", "lyric_loop", "scratch_in", "bend", "drum_bridge",
+          "drums_in", "trade", "bass_swap")
 HANDS = ("spinback", "brake", "scratch_in")
 GLIDE_WINDOW_S = 8.0
 GLIDE_AUDIBLE_PCT = 1.0      # a song changing speed by more than this within 8 s is heard
