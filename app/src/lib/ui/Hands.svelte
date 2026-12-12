@@ -237,6 +237,14 @@
   .hand.idle { opacity: 0.35; }
   .hand.busy .band, .hand.busy .tip { fill: var(--accent); }
   .hand.busy .skin path, .hand.busy .skin rect { stroke: color-mix(in oklab, var(--accent) 70%, var(--text)); }
+  /* Holiday: the hands wear berry gloves with a snow-white fur cuff and a gold trim. */
+  :global([data-theme="holiday"]) .s0 { stop-color: var(--berry); stop-opacity: 0.95; }
+  :global([data-theme="holiday"]) .s1 { stop-color: var(--berry-deep); stop-opacity: 0.97; }
+  :global([data-theme="holiday"]) .skin path, :global([data-theme="holiday"]) .skin rect { stroke: color-mix(in oklab, var(--berry) 45%, var(--snow)); }
+  :global([data-theme="holiday"]) .skin .cuff { fill: var(--snow); stroke: color-mix(in oklab, var(--snow) 70%, var(--muted)); }
+  :global([data-theme="holiday"]) .joints path { stroke: color-mix(in oklab, var(--berry-deep) 60%, #000); }
+  :global([data-theme="holiday"]) .band { fill: var(--accent); }
+  :global([data-theme="holiday"]) .tip { fill: var(--snow); }
   .tap {
     position: absolute; width: 14px; height: 14px; margin: -7px 0 0 -7px; border-radius: 50%;
     border: 1.5px solid var(--accent); animation: ripple 700ms var(--ease-out) forwards;

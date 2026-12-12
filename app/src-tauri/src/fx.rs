@@ -9,6 +9,8 @@
 //!   roll     repeats the last stretch of audio (a fraction of a beat to a bar) while held
 //!   scratch  a hand scratch on the last beat: baby strokes, then chirps, with the record's tone
 //!            following its speed (slow movement sounds duller and quieter, like vinyl)
+//!   eq       three bands like a DJ isolator (low, mid, high): 0 kills a band, 1 leaves it, up
+//!            to 1.5 lifts it. The bands are split and summed back, so all at 1 is the dry signal
 //!   speed    the whole set's speed, pitch and tempo together like a turntable; the player
 //!            glides to it. Below 1x a reverb comes in, fuller the slower it plays.
 //!
@@ -25,6 +27,7 @@ pub struct FxControls {
     pub scratch_beat: AtomicU32, // > 0: start a scratch with this beat length (seconds); the callback clears it
     pub scratch_style: AtomicU32, // 0 baby, 1 chirp
     pub speed: AtomicU32,      // target playback speed, 1 = as rendered
+    pub eq: [AtomicU32; 3],    // low, mid, high band levels: 0 kill, 1 flat, 1.5 most boost
     pub reset: AtomicBool,
 }
 
@@ -38,6 +41,7 @@ impl FxControls {
             scratch_beat: AtomicU32::new(0f32.to_bits()),
             scratch_style: AtomicU32::new(0),
             speed: AtomicU32::new(1f32.to_bits()),
+            eq: [AtomicU32::new(1f32.to_bits()), AtomicU32::new(1f32.to_bits()), AtomicU32::new(1f32.to_bits())],
             reset: AtomicBool::new(false),
         }
     }
@@ -60,7 +64,10 @@ struct Biquad {
 
 impl Biquad {
     fn set(&mut self, rate: f32, fc: f32, high: bool) {
-        let q = 0.85f32;
+        self.set_q(rate, fc, high, 0.85);
+    }
+
+    fn set_q(&mut self, rate: f32, fc: f32, high: bool, q: f32) {
         let w = std::f32::consts::TAU * (fc / rate).min(0.45);
         let (s, c) = w.sin_cos();
         let alpha = s / (2.0 * q);
@@ -204,7 +211,54 @@ pub struct Fx {
     rev: Reverb,
     rev_wet: f32,
     rev_tail: usize, // frames left to run after the reverb is turned off, so its tail rings out
+    // eq: a 3-band Linkwitz-Riley crossover (each split is two cascaded Butterworth stages)
+    eq: Crossover,
+    eq_g: [f32; 3],  // smoothed band levels
 }
+
+/// Splits stereo into low, mid and high with 4th-order Linkwitz-Riley filters. The low band also
+/// goes through the upper split's all-pass, so the three bands add back to a flat (all-pass)
+/// signal: with every band at 1 nothing changes but a little phase, which nobody hears.
+struct Crossover {
+    lp1: [Biquad; 2],
+    hp1: [Biquad; 2],
+    lp2: [Biquad; 2],
+    hp2: [Biquad; 2],
+    ap_lp: [Biquad; 2],
+    ap_hp: [Biquad; 2],
+}
+
+impl Crossover {
+    fn new(rate: f32, f1: f32, f2: f32) -> Self {
+        let q = std::f32::consts::FRAC_1_SQRT_2;
+        let mk = |fc: f32, high: bool| {
+            let mut b = Biquad::default();
+            b.set_q(rate, fc, high, q);
+            [b, b]
+        };
+        Crossover { lp1: mk(f1, false), hp1: mk(f1, true), lp2: mk(f2, false), hp2: mk(f2, true),
+                    ap_lp: mk(f2, false), ap_hp: mk(f2, true) }
+    }
+
+    #[inline]
+    fn two(b: &mut [Biquad; 2], ch: usize, x: f32) -> f32 {
+        let y = b[0].run(ch, x);
+        b[1].run(ch, y)
+    }
+
+    #[inline]
+    fn split(&mut self, ch: usize, x: f32) -> [f32; 3] {
+        let low = Self::two(&mut self.lp1, ch, x);
+        let up = Self::two(&mut self.hp1, ch, x);
+        let mid = Self::two(&mut self.lp2, ch, up);
+        let high = Self::two(&mut self.hp2, ch, up);
+        let low = Self::two(&mut self.ap_lp, ch, low) + Self::two(&mut self.ap_hp, ch, low);
+        [low, mid, high]
+    }
+}
+
+const EQ_LOW_HZ: f32 = 250.0;
+const EQ_HIGH_HZ: f32 = 2500.0;
 
 impl Fx {
     pub fn new(rate: u32) -> Self {
@@ -233,6 +287,8 @@ impl Fx {
             rev: Reverb::new(rate),
             rev_wet: 0.0,
             rev_tail: 0,
+            eq: Crossover::new(rate as f32, EQ_LOW_HZ, EQ_HIGH_HZ),
+            eq_g: [1.0; 3],
         }
     }
 
@@ -319,6 +375,8 @@ impl Fx {
             let fc = if self.filt_high { 20.0 * (6000.0f32 / 20.0).powf(x) } else { 20000.0 * (150.0f32 / 20000.0).powf(x) };
             self.filt.set(rate, fc, self.filt_high);
         }
+        let eq_want = [0, 1, 2].map(|i| load(&ctl.eq[i]).clamp(0.0, 1.5));
+        let eq_step = 1.0 / (0.015 * rate);   // a knob turn reaches the sound in about 15 ms
         let echo_d = ((echo_s * rate) as usize).min(self.dly.len() / 2 - 1).max(1);
         // reverb: none at 1x or faster, starting just below and full by 0.85x
         let rev_target = ((0.99 - speed) / 0.14).clamp(0.0, 1.0);
@@ -430,9 +488,76 @@ impl Fx {
                 r = r * (1.0 - 0.3 * w) + rr * 1.6;
             }
 
+            // ---- eq: always running, so a knob turn never clicks
+            for i in 0..3 {
+                self.eq_g[i] += (eq_want[i] - self.eq_g[i]) * eq_step;
+            }
+            let bl = self.eq.split(0, l);
+            let br = self.eq.split(1, r);
+            l = bl[0] * self.eq_g[0] + bl[1] * self.eq_g[1] + bl[2] * self.eq_g[2];
+            r = br[0] * self.eq_g[0] + br[1] * self.eq_g[1] + br[2] * self.eq_g[2];
+
             // never let an effect clip the output
             buf[2 * f] = l.clamp(-1.0, 1.0);
             buf[2 * f + 1] = r.clamp(-1.0, 1.0);
         }
+    }
+}
+
+#[cfg(test)]
+mod eq_tests {
+    use super::*;
+
+    fn sine(hz: f32, rate: f32, n: usize) -> Vec<f32> {
+        (0..n).flat_map(|i| {
+            let v = (std::f32::consts::TAU * hz * i as f32 / rate).sin() * 0.5;
+            [v, v]
+        }).collect()
+    }
+
+    fn rms(x: &[f32]) -> f32 {
+        (x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32).sqrt()
+    }
+
+    fn run(eq: [f32; 3], hz: f32) -> (Vec<f32>, Vec<f32>) {
+        let rate = 48_000u32;
+        let ctl = FxControls::new();
+        for i in 0..3 {
+            ctl.eq[i].store(eq[i].to_bits(), Ordering::Relaxed);
+        }
+        let mut fx = Fx::new(rate);
+        let dry = sine(hz, rate as f32, rate as usize);
+        let mut wet = dry.clone();
+        for c in wet.chunks_mut(1024) {
+            fx.process(c, &ctl, 1.0);
+        }
+        // judge the second half, after the knobs have settled
+        let h = dry.len() / 2;
+        (dry[h..].to_vec(), wet[h..].to_vec())
+    }
+
+    #[test]
+    fn bands_sum_back_to_the_dry_signal() {
+        // A hair off 1 forces the split path; it must still sound like the input.
+        // All bands at 1: the same level at every frequency (only the phase moves).
+        for hz in [40.0, 250.0, 900.0, 2500.0, 9000.0] {
+            let (dry, wet) = run([1.0, 1.0, 1.0], hz);
+            let k = rms(&wet) / rms(&dry);
+            assert!((k - 1.0).abs() < 0.02, "{hz} Hz comes out at {k}");
+        }
+    }
+
+    #[test]
+    fn low_kill_removes_the_bass_and_keeps_the_rest() {
+        let (dry, wet) = run([0.0, 1.0, 1.0], 50.0);
+        assert!(rms(&wet) < 0.15 * rms(&dry), "bass left: {}", rms(&wet) / rms(&dry));
+        let (dry, wet) = run([0.0, 1.0, 1.0], 1000.0);
+        assert!(rms(&wet) > 0.85 * rms(&dry), "mids lost: {}", rms(&wet) / rms(&dry));
+    }
+
+    #[test]
+    fn high_kill_removes_the_highs() {
+        let (dry, wet) = run([1.0, 1.0, 0.0], 8000.0);
+        assert!(rms(&wet) < 0.2 * rms(&dry), "highs left: {}", rms(&wet) / rms(&dry));
     }
 }

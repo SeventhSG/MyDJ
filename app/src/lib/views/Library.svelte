@@ -26,13 +26,26 @@
   import ArchiveIcon from "phosphor-svelte/lib/ArchiveIcon";
 
   type Where = { kind: "all" } | { kind: "unsorted" } | { kind: "playlist"; id: string } | { kind: "disk"; dir: string };
-  type SortKey = "title" | "genre" | "bpm" | "key" | "time";
+  type SortKey = "order" | "title" | "artist" | "added" | "genre" | "bpm" | "key" | "time";
+  const SORT_KEYS: SortKey[] = ["order", "title", "artist", "added", "genre", "bpm", "key", "time"];
+  /** The sort the user picked last, kept between runs. The default, "order", is a playlist's own
+   *  order inside a playlist and title A-Z everywhere else. */
+  function loadSort(): { key: SortKey; dir: 1 | -1 } {
+    try {
+      const v = JSON.parse(localStorage.getItem("mydj.librarySort") ?? "null");
+      if (v && SORT_KEYS.includes(v.key) && (v.dir === 1 || v.dir === -1)) return { key: v.key, dir: v.dir };
+    } catch {
+      // Storage can be blocked or hold junk: use the default.
+    }
+    return { key: "order", dir: 1 };
+  }
 
   let where = $state<Where>({ kind: "all" });
   let query = $state("");
   let genreFilter = $state("");
-  let sortKey = $state<SortKey>("title");
-  let sortDir = $state<1 | -1>(1);
+  const savedSort = loadSort();
+  let sortKey = $state<SortKey>(savedSort.key);
+  let sortDir = $state<1 | -1>(savedSort.dir);
   let renaming = $state(false);
   let nameDraft = $state("");
   let confirmDelete = $state(false);
@@ -42,6 +55,15 @@
   let yt = $state("");
   let fetching = $state(false);
   let bulkGenre = $state("");
+
+  // Remember the chosen sort between runs.
+  $effect(() => {
+    try {
+      localStorage.setItem("mydj.librarySort", JSON.stringify({ key: sortKey, dir: sortDir }));
+    } catch {
+      // Storage full or blocked: the sort still works for this session.
+    }
+  });
 
   const cur = $derived(where.kind === "playlist" ? app.playlist(where.id) : undefined);
   // A deleted playlist (or one removed elsewhere) sends the view back to all songs.
@@ -72,6 +94,12 @@
     return app.tracks.map((t) => t.path);
   });
 
+  /** The artist is the text before the first " - " in the title, or "" when there is none. */
+  function artistOf(title: string): string {
+    const i = title.indexOf(" - ");
+    return i < 0 ? "" : title.slice(0, i).trim();
+  }
+
   type Row = Track & { genre: string; missing: boolean };
   const rows = $derived.by((): Row[] => {
     const q = query.trim().toLowerCase();
@@ -85,12 +113,29 @@
       if (g && genre.toLowerCase() !== g) continue;
       out.push(row);
     }
-    const val = (r: Row): string | number =>
-      sortKey === "title" ? r.title.toLowerCase() : sortKey === "genre" ? r.genre.toLowerCase() || "~"
-        : sortKey === "bpm" ? r.bpm ?? 1e9 : sortKey === "key" ? r.camelot ?? "~" : r.duration ?? 1e9;
-    // Inside a playlist the order is the playlist's own until a column is clicked.
-    if (where.kind === "playlist" && sortKey === "title" && sortDir === 1 && !q) return out;
-    return out.sort((a, b) => (val(a) < val(b) ? -1 : val(a) > val(b) ? 1 : 0) * sortDir);
+    // "order" outside a playlist means title A-Z; inside a playlist it keeps the playlist's own order.
+    const k = sortKey === "order" && where.kind !== "playlist" ? "title" : sortKey;
+    if (k === "order") return out;
+    const val = (r: Row): string | number | null => {
+      switch (k) {
+        case "title": return r.title || null;
+        case "artist": return artistOf(r.title) || null;
+        case "added": return r.added ?? null;
+        case "genre": return r.genre || null;
+        case "bpm": return r.bpm ?? null;
+        case "key": return r.camelot || null;
+        default: return r.duration ?? null; // time
+      }
+    };
+    const text = (a: string, b: string) => a.localeCompare(b, undefined, { sensitivity: "base", numeric: true });
+    return out.sort((a, b) => {
+      const va = val(a), vb = val(b);
+      // Missing values go last in both directions, so they are settled before the direction applies.
+      if (va === null || vb === null) return va === vb ? 0 : va === null ? 1 : -1;
+      let c = typeof va === "string" && typeof vb === "string" ? text(va, vb) : (va as number) - (vb as number);
+      if (c === 0 && k === "artist") c = text(a.title, b.title);
+      return c * sortDir;
+    });
   });
 
   const picked = $derived(new Set(app.selected));
@@ -123,6 +168,37 @@
   function sortBy(k: SortKey) {
     if (sortKey === k) sortDir = sortDir === 1 ? -1 : 1;
     else { sortKey = k; sortDir = 1; }
+  }
+
+  // The sort dropdown mirrors the header clicks: one value per key and direction.
+  const sortValue = $derived(`${sortKey === "order" && where.kind !== "playlist" ? "title" : sortKey}:${sortDir}`);
+  const sortLabel: Record<SortKey, string> = {
+    order: "Playlist order", title: "Title", artist: "Artist", added: "Added",
+    genre: "Genre", bpm: "BPM", key: "Key", time: "Time",
+  };
+  const sortOptions = $derived.by((): [string, string][] => {
+    const opts: [string, string][] = [
+      ["title:1", "Title A-Z"], ["title:-1", "Title Z-A"],
+      ["artist:1", "Artist A-Z"], ["artist:-1", "Artist Z-A"],
+      ["added:-1", "Newest first"], ["added:1", "Oldest first"],
+      ["genre:1", "Genre A-Z"], ["genre:-1", "Genre Z-A"],
+      ["bpm:1", "BPM low to high"], ["bpm:-1", "BPM high to low"],
+      ["key:1", "Key"],
+      ["time:1", "Shortest first"], ["time:-1", "Longest first"],
+    ];
+    if (where.kind === "playlist") opts.unshift(["order:1", "Playlist order"]);
+    if (!opts.some(([v]) => v === sortValue)) {
+      const [k, d] = sortValue.split(":");
+      opts.push([sortValue, `${sortLabel[k as SortKey]}${d === "-1" ? " (reversed)" : ""}`]);
+    }
+    return opts;
+  });
+
+  function pickSort(v: string) {
+    const [k, d] = v.split(":");
+    if (!SORT_KEYS.includes(k as SortKey)) return;
+    sortKey = k as SortKey;
+    sortDir = d === "-1" ? -1 : 1;
   }
 
   function toggle(path: string) {
@@ -429,6 +505,10 @@
       <select class="input sel" bind:value={genreFilter} aria-label="Show one genre">
         <option value="">Every genre</option>
         {#each app.genreList as g}<option value={g}>{g}</option>{/each}
+      </select>
+      <select class="input sel" aria-label="Sort songs" value={sortValue}
+        onchange={(e) => pickSort((e.currentTarget as HTMLSelectElement).value)}>
+        {#each sortOptions as [v, label] (v)}<option value={v}>{label}</option>{/each}
       </select>
       {#if pickedHere}
         <div class="bulk">

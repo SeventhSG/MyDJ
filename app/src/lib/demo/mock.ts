@@ -24,7 +24,28 @@ export function installDemo() {
       if (c === "library.analyze") return { tracks };
       if (c === "set.plan" || c === "set.request") return tl;
       if (c === "fetch") return { files: [] };
+      if (c === "sfx.list") return { folder: "C:/Users/demo/AppData/Local/MyDJ/sounds", sounds: [
+        ["Air horn", "horn"], ["Dub siren", "siren"], ["Sub drop boom", "boom"], ["Reverse cymbal", "sweep"],
+        ["Crowd cheer", "crowd"], ["Laser", "laser"], ["Record scratch", "scratch"], ["Hey shout", "crowd"],
+        ["Tape rewind", "rewind"], ["Noise riser", "sweep"]].map(([name, kind]) => ({ id: `${name}.mp3`, name, kind })) };
+      if (c === "voice.list") {
+        const v = (id: string, gender: string) => ({ id, locale: id.split("-").slice(0, -1).join("-"), gender, multilingual: id.includes("Multilingual"), styles: [] });
+        return { source: "saved", voices: [
+          v("en-US-AndrewNeural", "Male"), v("en-US-AndrewMultilingualNeural", "Male"), v("en-GB-SoniaNeural", "Female"),
+          v("bg-BG-BorislavNeural", "Male"), v("bg-BG-KalinaNeural", "Female"), v("fr-FR-HenriNeural", "Male"),
+          v("de-DE-KatjaNeural", "Female"), v("tr-TR-AhmetNeural", "Male"), v("sr-Latn-RS-NicholasNeural", "Male"),
+          v("sr-RS-SophieNeural", "Female"), v("zh-CN-liaoning-XiaobeiNeural", "Female"), v("el-GR-NestorasNeural", "Male"),
+        ] };
+      }
     }
+    // Voices are never spoken in the demo: it has no audio.
+    if (cmd === "voice_say") return { seconds: 2.4, voice: "demo", note: null };
+    if (cmd === "voice_play") return 2.4;
+    // The soundboard is silent in the demo, like the voices.
+    if (cmd === "sfx_load") return (args.ids as string[]).length;
+    if (cmd === "sfx_play") return 1.5;
+    if (cmd === "sfx_folder") return;
+    if (cmd === "voice_prepare") return { id: 1, seconds: 2.4, voice: "demo", note: null };
     if (cmd === "audio_devices") return [{ id: "demo", name: "Speakers (demo)", default: true }];
     if (cmd === "play_from") {
       t = args.t; playing = true;

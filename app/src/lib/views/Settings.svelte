@@ -4,6 +4,8 @@
   import { THEMES } from "../themes";
   import ArrowsClockwiseIcon from "phosphor-svelte/lib/ArrowsClockwiseIcon";
   import type { TtsProvider } from "../state.svelte";
+  import type { EdgeVoice } from "../engine";
+  import { languages, voiceLabel, voiceParts, voicePlace } from "../voices";
   import { checkUpdate, currentVersion } from "../update";
   import { openUrl } from "@tauri-apps/plugin-opener";
 
@@ -32,21 +34,65 @@
   }
 
   const PROVIDERS: { id: TtsProvider; name: string; note: string; key: boolean }[] = [
-    { id: "edge", name: "Microsoft online voices (free)", note: "Natural voices in English and Bulgarian. Bulgarian text gets the Bulgarian voice on its own. Needs internet; offline, English falls back to the Windows voice.", key: false },
-    { id: "windows", name: "Windows voice (offline)", note: "Always works, no internet. English only on most PCs: it cannot read Bulgarian.", key: false },
+    { id: "edge", name: "Microsoft online voices (free)", note: "Natural voices in about 75 languages. Needs internet; offline, text in Latin letters falls back to the Windows voice.", key: false },
+    { id: "windows", name: "Windows voice (offline)", note: "Always works, no internet. English only on most PCs: it cannot read Cyrillic.", key: false },
     { id: "openai", name: "OpenAI speech API", note: "Your own OpenAI API key. Billed by OpenAI.", key: true },
     { id: "elevenlabs", name: "ElevenLabs", note: "Not wired yet: the Microsoft online voices speak for now.", key: true },
     { id: "azure", name: "Azure Speech", note: "Not wired yet: the Microsoft online voices speak for now.", key: true },
     { id: "custom", name: "Custom (OpenAI-compatible)", note: "Any server that speaks the OpenAI /v1/audio/speech format, local or remote.", key: true },
   ];
-  // Edge voices that exist (checked against the service's voice list).
-  const EN_VOICES = ["en-US-AndrewNeural", "en-US-BrianNeural", "en-US-ChristopherNeural", "en-US-GuyNeural", "en-US-AvaNeural", "en-US-EmmaNeural", "en-US-JennyNeural", "en-US-AriaNeural", "en-GB-RyanNeural", "en-GB-ThomasNeural", "en-GB-SoniaNeural", "en-GB-LibbyNeural"];
-  const BG_VOICES = ["bg-BG-BorislavNeural", "bg-BG-KalinaNeural"];
-  const voiceLabel = (v: string) => {
-    const [, region, name] = v.split("-");
-    return `${name.replace("Neural", "")} (${region === "BG" ? "Bulgarian" : region === "GB" ? "British" : "American"})`;
-  };
+  // Every Microsoft online voice, from the engine (kept on disk there, so this works offline).
+  let voices = $state<EdgeVoice[]>([]);
+  let voicesFrom = $state<"online" | "saved" | "builtin" | "">("");
+  let voicesErr = $state("");
+  async function loadVoices(refresh = false) {
+    voicesErr = "";
+    try {
+      const r = await engine.voices(refresh);
+      voices = r.voices;
+      voicesFrom = r.source;
+    } catch (e) {
+      voicesErr = app.engineUp ? String(e) : "The voice list loads once the engine is running.";
+    }
+  }
+  $effect(() => { if (app.engineUp && !voices.length) loadVoices(); });
+
+  const langs = $derived(languages(voices));
+  // The language menu follows the chosen voice; picking a language then picks its first voice.
+  let lang = $state(voiceParts(app.settings.ttsVoiceEdge).lang || "en");
+  const langVoices = $derived(
+    voices.filter((v) => voiceParts(v.id).lang === lang)
+      .sort((a, b) => voicePlace(a.id).localeCompare(voicePlace(b.id)) || a.id.localeCompare(b.id)),
+  );
+
+  function pickLang(code: string) {
+    lang = code;
+    const first = voices.filter((v) => voiceParts(v.id).lang === code)
+      .sort((a, b) => Number(b.multilingual) - Number(a.multilingual) || a.id.localeCompare(b.id))[0];
+    if (first) setVoice(first.id);
+  }
+  function setVoice(id: string) {
+    app.settings.ttsVoiceEdge = id;
+    app.save();
+  }
+  function setNum(k: "ttsRate" | "ttsPitch", v: number) {
+    app.settings[k] = v;
+    app.save();
+  }
+
+  let testText = $state("This is MyDJ. The music keeps going.");
+  let testing = $state(false);
+  async function test() {
+    testing = true;
+    await app.announcer.sayNow(testText, "Settings test").catch((e) => app.toast(String(e), "error"));
+    testing = false;
+  }
+
   const edgeVoices = $derived(["edge", "elevenlabs", "azure"].includes(app.settings.ttsProvider));
+  const MOODS = [
+    { id: "chill", label: "Chill" }, { id: "normal", label: "Normal" }, { id: "hype", label: "Hype" }, { id: "auto", label: "Auto" },
+  ] as const;
+  const holidayNow = $derived(app.themeNow() === "holiday");
   const needsKey = $derived(PROVIDERS.find((x) => x.id === app.settings.ttsProvider)?.key ?? false);
   let keyInput = $state("");
   let hasKey = $state(false);
@@ -97,14 +143,66 @@
   </div>
 
   <div class="group">
-    <div class="gh"><h2 class="h2">Theme</h2><p class="muted">Ten looks, one accent each.</p></div>
-    <div class="themes">
-      {#each THEMES as t}
-        <button class="theme" class:on={app.settings.theme === t.id} onclick={() => app.setTheme(t.id)} style:background={t.bg} style:border-color={app.settings.theme === t.id ? t.accent : t.line}>
-          <span class="sw" style:background={t.panel} style:border-color={t.line}><i style:background={t.accent}></i></span>
-          <span class="tn" style:color={t.text}>{t.name}</span>
-        </button>
-      {/each}
+    <div class="gh"><h2 class="h2">Theme</h2><p class="muted">Ten looks and a holiday one, one accent each.</p></div>
+    <div class="ctl">
+      <div class="themes">
+        {#each THEMES as t}
+          <button class="theme" class:on={app.settings.theme === t.id} onclick={() => app.setTheme(t.id)} style:background={t.bg} style:border-color={app.settings.theme === t.id ? t.accent : t.line}>
+            <span class="sw" style:background={t.panel} style:border-color={t.line}><i style:background={t.accent}></i></span>
+            <span class="tn" style:color={t.text}>{t.name}</span>
+          </button>
+        {/each}
+      </div>
+      <label class="switch">
+        <input type="checkbox" checked={app.settings.seasonal} onchange={(e) => app.setSeasonal((e.currentTarget as HTMLInputElement).checked)} />
+        <span class="knob"></span><span>Holiday theme from 1 December to 6 January</span>
+      </label>
+      {#if app.settings.seasonal && app.settings.theme !== "holiday"}
+        <p class="small muted">{holidayNow ? `In season now. ${THEMES.find((t) => t.id === app.settings.theme)?.name ?? "Your theme"} comes back on 7 January.` : "Your theme stays until 1 December."}</p>
+      {/if}
+      {#if holidayNow}
+        <div class="holiday">
+          <label class="switch">
+            <input type="checkbox" checked={app.settings.lights} onchange={(e) => { app.settings.lights = (e.currentTarget as HTMLInputElement).checked; app.save(); }} />
+            <span class="knob"></span><span>String lights</span>
+          </label>
+          <label class="switch">
+            <input type="checkbox" checked={app.settings.snow} onchange={(e) => { app.settings.snow = (e.currentTarget as HTMLInputElement).checked; app.save(); }} />
+            <span class="knob"></span><span>Snow</span>
+          </label>
+          <label class="switch">
+            <input type="checkbox" checked={app.settings.newYear} onchange={(e) => { app.settings.newYear = (e.currentTarget as HTMLInputElement).checked; app.save(); }} />
+            <span class="knob"></span><span>New Year countdown</span>
+          </label>
+        </div>
+        <p class="small muted">Lights along the top bar. Snow stops on the deck while a set plays. From 26 December the top bar counts down to midnight, and at midnight confetti falls for a few seconds without getting in the way of the decks. With light visuals or reduced motion, nothing moves.</p>
+      {/if}
+    </div>
+  </div>
+
+  <div class="group">
+    <div class="gh"><h2 class="h2">Sets</h2><p class="muted">How a new set starts. You can still change both for each set.</p></div>
+    <div class="ctl">
+      <div class="field">
+        <span class="label">MOOD</span>
+        <div class="seg">
+          {#each MOODS as m}
+            <button class:on={app.settings.mood === m.id} onclick={() => { app.settings.mood = m.id; app.save(); }}>{m.label}</button>
+          {/each}
+        </div>
+      </div>
+      <div class="field">
+        <span class="label">SONG ORDER</span>
+        <div class="seg">
+          <button class:on={app.settings.letAiOrder} onclick={() => { app.settings.letAiOrder = true; app.save(); }}>MyDJ picks</button>
+          <button class:on={!app.settings.letAiOrder} onclick={() => { app.settings.letAiOrder = false; app.save(); }}>Keep my order</button>
+        </div>
+      </div>
+      <label class="switch">
+        <input type="checkbox" checked={app.settings.autoSounds} onchange={(e) => { app.settings.autoSounds = (e.currentTarget as HTMLInputElement).checked; app.save(); }} />
+        <span class="knob"></span><span>MyDJ uses the soundboard</span>
+      </label>
+      <p class="small muted">Now and then a horn, a shout or a boom right on a big drop: on rap, party and dance songs, never in a chill set, never two within a minute. Your own pad presses always work.</p>
     </div>
   </div>
 
@@ -127,17 +225,10 @@
   <div class="group">
     <div class="gh">
       <h2 class="h2">Announcements</h2>
-      <p class="muted">MyDJ says what is coming up between songs. Pick a voice source; paid voice APIs need your own key, which stays in Windows Credential Manager on this PC.</p>
+      <p class="muted">The voice that speaks announcements and song intros. Paid voice APIs need your own key, which stays in Windows Credential Manager on this PC.</p>
+      <button class="btn ghost open" onclick={() => (app.view = "announce")}>Open announcements</button>
     </div>
     <div class="ctl">
-      <label class="switch">
-        <input type="checkbox" checked={app.settings.announce} onchange={(e) => { app.settings.announce = (e.currentTarget as HTMLInputElement).checked; app.save(); }} />
-        <span class="knob"></span><span>{app.settings.announce ? "On" : "Off"}</span>
-      </label>
-      <div class="seg">
-        <button class:on={app.settings.voiceLang === "en"} onclick={() => { app.settings.voiceLang = "en"; app.save(); }}>English</button>
-        <button class:on={app.settings.voiceLang === "bg"} onclick={() => { app.settings.voiceLang = "bg"; app.save(); }}>Bulgarian</button>
-      </div>
       <div class="field">
         <span class="label">VOICE SOURCE</span>
         <select class="input sel" value={app.settings.ttsProvider} onchange={(e) => { app.settings.ttsProvider = (e.currentTarget as HTMLSelectElement).value as TtsProvider; app.save(); checkKey(); }}>
@@ -164,18 +255,37 @@
         </div>
       {/if}
       {#if edgeVoices}
-        <div class="field">
-          <span class="label">ENGLISH VOICE</span>
-          <select class="input sel" value={app.settings.ttsVoiceEn} onchange={(e) => { app.settings.ttsVoiceEn = (e.currentTarget as HTMLSelectElement).value; app.save(); }}>
-            {#each EN_VOICES as v}<option value={v}>{voiceLabel(v)}{v === "en-US-AndrewNeural" ? ", default" : ""}</option>{/each}
-          </select>
-        </div>
-        <div class="field">
-          <span class="label">BULGARIAN VOICE</span>
-          <select class="input sel" value={app.settings.ttsVoiceBg} onchange={(e) => { app.settings.ttsVoiceBg = (e.currentTarget as HTMLSelectElement).value; app.save(); }}>
-            {#each BG_VOICES as v}<option value={v}>{voiceLabel(v)}{v === "bg-BG-BorislavNeural" ? ", default" : ""}</option>{/each}
-          </select>
-        </div>
+        {#if voices.length}
+          <div class="pair">
+            <div class="field">
+              <span class="label">LANGUAGE</span>
+              <select class="input" value={lang} onchange={(e) => pickLang((e.currentTarget as HTMLSelectElement).value)}>
+                {#each langs as l}<option value={l.code}>{l.name} ({l.count})</option>{/each}
+              </select>
+            </div>
+            <div class="field">
+              <span class="label">VOICE</span>
+              <select class="input" value={app.settings.ttsVoiceEdge} onchange={(e) => setVoice((e.currentTarget as HTMLSelectElement).value)}>
+                {#if !langVoices.some((v) => v.id === app.settings.ttsVoiceEdge)}<option value={app.settings.ttsVoiceEdge} disabled>Pick a voice</option>{/if}
+                {#each langVoices as v}<option value={v.id}>{voiceLabel(v)}</option>{/each}
+              </select>
+            </div>
+          </div>
+          <p class="muted small">{voices.length} voices{voicesFrom === "builtin" ? ": the short list MyDJ ships with, until it can reach the voice service" : voicesFrom === "saved" ? ", saved on this PC" : ""}.
+            <button class="link" onclick={() => loadVoices(true)}>Refresh the list</button></p>
+        {:else}
+          <p class="muted small">{voicesErr || "Loading the voices"}</p>
+        {/if}
+        <label class="range">
+          <span class="label">SPEED</span>
+          <input type="range" min="-30" max="30" step="5" value={app.settings.ttsRate} oninput={(e) => setNum("ttsRate", +(e.currentTarget as HTMLInputElement).value)} />
+          <span class="mono muted">{app.settings.ttsRate > 0 ? "+" : ""}{app.settings.ttsRate}%</span>
+        </label>
+        <label class="range">
+          <span class="label">PITCH</span>
+          <input type="range" min="-20" max="20" step="2" value={app.settings.ttsPitch} oninput={(e) => setNum("ttsPitch", +(e.currentTarget as HTMLInputElement).value)} />
+          <span class="mono muted">{app.settings.ttsPitch > 0 ? "+" : ""}{app.settings.ttsPitch} Hz</span>
+        </label>
       {:else if app.settings.ttsProvider !== "windows"}
         <div class="field">
           <span class="label">VOICE NAME</span>
@@ -183,7 +293,21 @@
             onchange={(e) => { app.settings.ttsVoice = (e.currentTarget as HTMLInputElement).value.trim(); app.save(); }} />
         </div>
       {/if}
-      <p class="muted small">Addons speak with this voice. MyDJ cleans the text first: links, emoji and symbols are never read out. Between-song announcements from MyDJ itself are not built yet.</p>
+      <label class="range">
+        <span class="label">MUSIC</span>
+        <input type="range" min="0" max="0.8" step="0.02" value={app.settings.duck} oninput={(e) => app.setDuck(+(e.currentTarget as HTMLInputElement).value)} />
+        <span class="mono muted">{Math.round(app.settings.duck * 100)}%</span>
+      </label>
+      <p class="muted small">How loud the music stays while the voice speaks.</p>
+      <div class="field">
+        <span class="label">TRY THE VOICE</span>
+        <div class="inline">
+          <input class="input sel" maxlength="200" bind:value={testText} aria-label="Text to try the voice with" />
+          <button class="btn" disabled={testing || !testText.trim()} onclick={test}>{testing ? "Speaking" : "Say it"}</button>
+        </div>
+        <p class="muted small">Plays through your speakers now. Turn the volume down first if you have headphones on.</p>
+      </div>
+      <p class="muted small">Addons speak with this voice too. MyDJ cleans the text first: links, emoji and symbols are never read out.</p>
     </div>
   </div>
 
@@ -221,7 +345,11 @@
         <button class="btn ghost" onclick={report}>Report a problem</button>
       </div>
       {#if updMsg}<p class="small muted">{updMsg}</p>{/if}
-      <p class="small muted">MyDJ updates itself: a new version downloads in the background and installs when nothing is playing.</p>
+      <label class="switch">
+        <input type="checkbox" checked={app.settings.autoUpdate} onchange={(e) => { app.settings.autoUpdate = (e.currentTarget as HTMLInputElement).checked; app.save(); if (app.settings.autoUpdate) void app.autoUpdate(); }} />
+        <span class="knob"></span><span>Update by itself</span>
+      </label>
+      <p class="small muted">{app.settings.autoUpdate ? "A new version downloads in the background and installs when nothing is playing." : "A new version is only announced at the top. You choose when to get it."}</p>
       <p class="small muted">Report a problem opens the logs folder and a new GitHub issue. Drag engine.log into the issue and say what you were doing.</p>
     </div>
   </div>
@@ -242,7 +370,13 @@
   .range { display: grid; grid-template-columns: 60px minmax(0, 320px) 36px; gap: 12px; align-items: center; }
   .range input { accent-color: var(--accent); }
   .label { font: 500 10px/1.2 var(--mono); letter-spacing: 0.08em; color: var(--muted); }
-  .themes { display: grid; grid-template-columns: repeat(5, 1fr); gap: 10px; }
+  .themes { display: grid; grid-template-columns: repeat(auto-fill, minmax(104px, 1fr)); gap: 10px; }
+  .pair { display: grid; grid-template-columns: minmax(0, 220px) minmax(0, 1fr); gap: 10px; max-width: 620px; }
+  .pair .input { width: 100%; }
+  .link { border: none; background: none; padding: 0 0 0 4px; color: var(--accent); font-size: 12px; }
+  .link:hover { text-decoration: underline; }
+  .open { margin-top: 12px; }
+  .holiday { display: flex; flex-wrap: wrap; gap: 10px 24px; }
   .theme { border: 1px solid; border-radius: var(--radius); padding: 10px; display: grid; gap: 10px; text-align: left; }
   .theme.on { outline: 1px solid var(--accent); }
   .sw { display: block; height: 36px; border: 1px solid; border-radius: var(--radius-sm); position: relative; }

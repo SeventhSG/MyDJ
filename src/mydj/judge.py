@@ -276,3 +276,39 @@ def adjust(cands, a_fp: str, b_fp: str) -> None:
         if s is not None and s < 60:
             p.score -= 4.0
             p.reasons.append(f"(the judge heard this pair go badly with this move: {s:.0f}/100)")
+
+
+def _bootstrap_live_swap() -> None:
+    """An engine started before serve.py could swap itself in live: give it that ability now.
+    The engine reloads this module when it changes; if the running session's module has no
+    reload_self, its new code is loaded beside it and swapped in once. From then on the engine
+    keeps serve.py current by itself, and this does nothing."""
+    import gc
+    import importlib.util
+    import sys
+    from pathlib import Path
+
+    main = sys.modules.get("__main__")
+    Session = getattr(main, "Session", None)
+    if Session is None or hasattr(main, "reload_self") or getattr(main, "__file__", "").endswith("judge.py"):
+        return
+    live = next((o for o in gc.get_objects() if type(o) is Session), None)
+    if live is None:
+        return
+    spec = importlib.util.spec_from_file_location("mydj._serve_boot", Path(__file__).with_name("serve.py"))
+    new = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(new)
+    live.__dict__["_self_mtime"] = 0.0   # differs from the file: the first call swaps everything
+    # This runs inside the engine's module reload, which holds the compute lock the swap needs:
+    # swap from a thread of its own once that lock is free.
+    import threading
+
+    threading.Thread(target=new.reload_self, args=(live,), daemon=True, name="live-swap").start()
+
+
+try:
+    _bootstrap_live_swap()
+except Exception as _e:  # noqa: BLE001 - a failed bootstrap leaves the engine as it was
+    import sys as _sys
+    print(f"live swap bootstrap failed: {_e}", file=_sys.stderr)
+

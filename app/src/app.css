@@ -28,6 +28,16 @@
   -webkit-font-smoothing: antialiased;
   font-feature-settings: "ss01", "cv11";
 }
+
+/* Holiday decoration colours. Only for ornaments (lights, the record label, the mittens, confetti),
+   never for controls or state: the deep berry is kept well apart from --danger, which stays the
+   only red that means something. */
+:root[data-theme="holiday"] {
+  --berry: #a8333f;
+  --berry-deep: #6e1f29;
+  --pine: #3f8a5e;
+  --snow: #f4eedf;
+}
 :root[data-mode="light"] { color-scheme: light; }
 
 * { box-sizing: border-box; }

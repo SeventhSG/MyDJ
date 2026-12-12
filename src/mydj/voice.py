@@ -1,9 +1,11 @@
 """Spoken announcements: text in, a short voice clip out, ready for the deck to play over the mix.
 
 Providers:
-- edge: Microsoft's online neural voices (the ones Edge reads aloud with). The default. Text in
-  Cyrillic gets a Bulgarian voice on its own. If the service cannot be reached, the Windows
-  voice speaks instead, but never Bulgarian with an English voice: that only spells out symbols.
+- edge: Microsoft's online neural voices (the ones Edge reads aloud with), in every language
+  the service has (voices() lists them). The default. Text in Cyrillic, given to a voice whose
+  language is not written in Cyrillic, goes to the Cyrillic voice instead (Bulgarian unless
+  chosen otherwise). If the service cannot be reached, the Windows voice speaks instead, but
+  only for text it can read: never Cyrillic, which it only spells out as symbols.
 - windows: the Windows voice (System.Speech). Offline, always there, English on most PCs.
 - openai, custom: any server that speaks the OpenAI /v1/audio/speech format.
 ElevenLabs and Azure are not wired yet: they use the Edge voice for now, and the reply says so.
@@ -68,25 +70,70 @@ def clean(text: str) -> str:
     return text[:400]
 
 
-def is_bulgarian(text: str) -> bool:
+def is_cyrillic(text: str) -> bool:
     letters = [c for c in text if c.isalpha()]
     return bool(letters) and sum(bool(CYRILLIC.match(c)) for c in letters) / len(letters) > 0.3
 
 
-def edge_voice(a: dict, bulgarian: bool) -> str:
-    """The Edge voice for this text: the Bulgarian one for Cyrillic, the English one otherwise.
-    A name that is not an Edge voice name falls back to MyDJ's default for that language."""
-    lang = "bg" if bulgarian else "en"
-    v = str(a.get(f"voice_{lang}") or "")
-    ok = re.fullmatch(r"[a-z]{2,3}-[A-Z]{2}-\w+Neural", v) and v.startswith(lang + "-")
-    return v if ok else EDGE_DEFAULT[lang]
+is_bulgarian = is_cyrillic   # the older name, kept for callers outside this file
+
+# Edge voice names: language, optional script or dialect parts, region, then the name, e.g.
+# en-US-AndrewNeural, sr-Latn-RS-NicholasNeural, zh-CN-liaoning-XiaobeiNeural.
+VOICE_NAME = re.compile(r"[a-z]{2,3}(-[A-Za-z]{2,10}){1,3}-[A-Za-z]+Neural")
+# Languages Edge speaks that are written in Cyrillic (Serbian only without "Latn").
+CYRILLIC_LANGS = {"bg", "ru", "uk", "mk", "sr", "kk", "mn", "be", "tg", "ky"}
 
 
-async def _edge_stream(text: str, voice: str) -> bytes:
+def _valid(v: str) -> bool:
+    return bool(VOICE_NAME.fullmatch(v))
+
+
+def _reads_cyrillic(v: str) -> bool:
+    lang = v.split("-")[0]
+    return lang in CYRILLIC_LANGS and "-Latn-" not in v
+
+
+def _gender(v: str) -> str:
+    """A voice's gender from the saved voice list (or the built-in one), "" when unknown."""
+    try:
+        for x in json.loads(_voices_file().read_text(encoding="utf-8")).get("voices", []):
+            if x.get("id") == v:
+                return str(x.get("gender") or "")
+    except (OSError, ValueError):
+        pass
+    return next((g for n, g in FALLBACK_VOICES if n == v), "")
+
+
+def edge_voice(a: dict, cyrillic: bool) -> str:
+    """The Edge voice for this text: the one chosen in Settings. Only when the text is Cyrillic
+    and that voice's language is not written in Cyrillic (it would spell the letters out) does a
+    Bulgarian voice of the same gender read it instead. A name that is not an Edge voice name
+    falls back to MyDJ's default. Older callers sent voice_en and voice_bg; those still work."""
+    main = str(a.get("edge_voice") or a.get("voice_en") or "")
+    main = main if _valid(main) else EDGE_DEFAULT["en"]
+    if not cyrillic or _reads_cyrillic(main):
+        return main
+    alt = str(a.get("cyrillic_voice") or a.get("voice_bg") or "")
+    if _valid(alt) and _reads_cyrillic(alt):
+        return alt
+    return "bg-BG-KalinaNeural" if _gender(main).lower() == "female" else "bg-BG-BorislavNeural"
+
+
+def _prosody(a: dict) -> tuple[str, str]:
+    """Speed (percent) and pitch (Hz) as Edge wants them, kept to a range that still sounds human."""
+    def num(k: str) -> int:
+        try:
+            return max(-50, min(50, int(a.get(k) or 0)))
+        except (TypeError, ValueError):
+            return 0
+    return f"{num('rate'):+d}%", f"{num('pitch'):+d}Hz"
+
+
+async def _edge_stream(text: str, voice: str, rate: str, pitch: str) -> bytes:
     import edge_tts
 
     data = bytearray()
-    async for chunk in edge_tts.Communicate(text, voice).stream():
+    async for chunk in edge_tts.Communicate(text, voice, rate=rate, pitch=pitch).stream():
         if chunk["type"] == "audio":
             data += chunk["data"]
     if not data:
@@ -94,11 +141,73 @@ async def _edge_stream(text: str, voice: str) -> bytes:
     return bytes(data)
 
 
-def _edge(text: str, voice: str) -> bytes:
+def _edge(text: str, voice: str, rate: str = "+0%", pitch: str = "+0Hz") -> bytes:
     try:
-        return asyncio.run(asyncio.wait_for(_edge_stream(text, voice), timeout=20))
+        return asyncio.run(asyncio.wait_for(_edge_stream(text, voice, rate, pitch), timeout=20))
     except Exception as e:  # noqa: BLE001 - any failure: offline, blocked, service change
         raise RuntimeError(f"The online voice could not be reached ({type(e).__name__})") from None
+
+
+# --------------------------------------------------------------------------- the voice list
+
+VOICES_MAX_AGE_S = 14 * 24 * 3600
+# Used only when the service has never been reached from this PC: the voices MyDJ shipped with.
+FALLBACK_VOICES = [
+    ("en-US-AndrewNeural", "Male"), ("en-US-AndrewMultilingualNeural", "Male"), ("en-US-BrianNeural", "Male"),
+    ("en-US-ChristopherNeural", "Male"), ("en-US-GuyNeural", "Male"), ("en-US-AvaNeural", "Female"),
+    ("en-US-EmmaNeural", "Female"), ("en-US-JennyNeural", "Female"), ("en-US-AriaNeural", "Female"),
+    ("en-GB-RyanNeural", "Male"), ("en-GB-ThomasNeural", "Male"), ("en-GB-SoniaNeural", "Female"),
+    ("en-GB-LibbyNeural", "Female"), ("bg-BG-BorislavNeural", "Male"), ("bg-BG-KalinaNeural", "Female"),
+]
+
+
+def _voices_file() -> Path:
+    base = os.environ.get("LOCALAPPDATA") or str(Path.home() / ".cache")
+    return Path(base) / "MyDJ" / "voices.json"
+
+
+def _shape(v: dict) -> dict | None:
+    name = str(v.get("ShortName") or "")
+    if not _valid(name):
+        return None
+    tag = v.get("VoiceTag") or {}
+    return {
+        "id": name,
+        "locale": str(v.get("Locale") or name.rsplit("-", 1)[0]),
+        "gender": str(v.get("Gender") or ""),
+        "multilingual": "Multilingual" in name,
+        "styles": [str(s) for s in (tag.get("VoicePersonalities") or [])][:4],
+    }
+
+
+def voices(refresh: bool = False) -> dict:
+    """Every Edge voice, as [{id, locale, gender, multilingual, styles}]. Fetched from the
+    service at most every two weeks and kept on disk, so the menu works offline too.
+    `source` says where the list came from: online, saved or builtin."""
+    f = _voices_file()
+    saved = None
+    try:
+        saved = json.loads(f.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        pass
+    fresh = saved and time.time() - float(saved.get("at", 0)) < VOICES_MAX_AGE_S
+    if saved and fresh and not refresh:
+        return {"voices": saved["voices"], "source": "saved"}
+    try:
+        import edge_tts
+        got = asyncio.run(asyncio.wait_for(edge_tts.list_voices(), timeout=15))
+        out = sorted((s for s in map(_shape, got) if s), key=lambda s: s["id"])
+        if not out:
+            raise RuntimeError("empty voice list")
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text(json.dumps({"at": time.time(), "voices": out}), encoding="utf-8")
+        return {"voices": out, "source": "online"}
+    except Exception:  # noqa: BLE001 - offline or the service changed: use what we have
+        if saved and saved.get("voices"):
+            return {"voices": saved["voices"], "source": "saved"}
+        return {"voices": [{"id": n, "locale": n.rsplit("-", 1)[0], "gender": g,
+                            "multilingual": "Multilingual" in n, "styles": []} for n, g in FALLBACK_VOICES],
+                "source": "builtin"}
 
 
 def _sapi(text: str, voice: str) -> bytes:
@@ -183,18 +292,19 @@ def say(a: dict, out_dir: Path) -> dict:
         raise ValueError("Nothing to say")
     provider = str(a.get("provider") or "edge")
     voice = str(a.get("voice") or "")[:80]
-    bulgarian = is_bulgarian(text)
+    cyrillic = is_cyrillic(text)
     note = ""
     if provider in ("elevenlabs", "azure"):
         note = f"The {provider} voice is not wired yet, so the online Edge voice spoke."
         provider, voice = "edge", ""
     if provider == "edge":
-        v = edge_voice(a, bulgarian)
+        v = edge_voice(a, cyrillic)
+        rate, pitch = _prosody(a)
         try:
-            data = _edge(text, v)
+            data = _edge(text, v, rate, pitch)
         except RuntimeError as e:
-            if bulgarian:
-                raise RuntimeError(f"{e}. The Windows voice cannot read Bulgarian, so nothing was said") from None
+            if cyrillic:
+                raise RuntimeError(f"{e}. The Windows voice cannot read Cyrillic, so nothing was said") from None
             data = _sapi(text, "")
             note = (note + " " if note else "") + f"{e}, so the Windows voice spoke."
         else:
@@ -208,8 +318,8 @@ def say(a: dict, out_dir: Path) -> dict:
             raise ValueError("Set the custom voice server's address in Settings first")
         data = _openai(text, voice, endpoint, str(a.get("key") or ""))
     else:
-        if bulgarian:
-            raise RuntimeError("The Windows voice cannot read Bulgarian: pick the Edge voice in Settings")
+        if cyrillic:
+            raise RuntimeError("The Windows voice cannot read Cyrillic: pick the Microsoft online voices in Settings")
         data = _sapi(text, voice)
     y = _level(_decode(data))
     out_dir.mkdir(parents=True, exist_ok=True)

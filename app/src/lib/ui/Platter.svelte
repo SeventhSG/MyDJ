@@ -149,4 +149,19 @@
   .mark { position: absolute; left: 50%; top: 4%; width: 2px; height: 22%; margin-left: -1px; background: var(--text); opacity: 0.85; border-radius: 1px; }
   .ring { position: absolute; inset: 9%; border-radius: 50%; border: 1px solid transparent; transition: border-color 160ms var(--ease-out); }
   .looping .ring { border-color: var(--accent); }
+
+  /* Holiday: a peppermint label with a gold rim, on a record with a faint pine sheen. It turns
+     with the record, so the stripes show the spin. */
+  :global([data-theme="holiday"]) .record {
+    background:
+      conic-gradient(from 30deg, transparent 0 8%, color-mix(in oklab, var(--snow) 8%, transparent) 12%, transparent 18% 58%, color-mix(in oklab, var(--accent) 7%, transparent) 62%, transparent 68%),
+      repeating-radial-gradient(circle at 50% 50%, #111a16 0 1px, #090f0c 1px 3px);
+  }
+  :global([data-theme="holiday"]) .label {
+    background:
+      radial-gradient(circle at 50% 50%, transparent 0 60%, var(--accent) 61% 67%, transparent 68%),
+      radial-gradient(circle at 50% 50%, var(--snow) 0 26%, transparent 27%),
+      repeating-conic-gradient(from 0deg, var(--berry) 0 30deg, var(--snow) 30deg 60deg);
+  }
+  :global([data-theme="holiday"]) .spindle { box-shadow: 0 0 0 2px var(--accent); }
 </style>

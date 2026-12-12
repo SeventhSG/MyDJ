@@ -68,7 +68,7 @@ MOODS = {
         "normal",
         base={"blend": 4.0, "mashup": 4.0, "filter_swap": 3.5, "vocal_over_loop": 4.0, "loop_roll": -1.0,
               "echo_cut": LAST, "cut": LAST, "fade": -4.0, "bend": 2.0, "lyric_loop": 5.0, "roll_drop": 0.5, "drums_in": 2.0, "trade": 0.5, "drum_bridge": OFF, "acapella_drop": 0.5,
-              "ease": 1.0, "bass_swap": 3.0, "filter_out": -0.5,
+              "ease": 0.0, "bass_swap": 3.0, "filter_out": -1.5,   # 2026-12-12: "too much ease and filter_out"
               "echo_out": OFF, "scratch_in": OFF, "spinback": OFF, "brake": OFF},
         blend_bars=8, blend_max_s=16.0, play_from=0.8, exit_target=1.0, exit_slope=0.12,
         loop_ration=2.5, repeat_pen=5.0, hook_bonus=0.0, arc="wave", min_play_s=75.0, fade_bars=2,
@@ -77,7 +77,7 @@ MOODS = {
         "hype",
         base={"blend": 2.5, "mashup": 4.0, "filter_swap": 3.0, "vocal_over_loop": 4.5, "loop_roll": 1.0,
               "echo_cut": LAST, "cut": LAST, "fade": -5.0, "bend": 1.5, "lyric_loop": 6.0, "roll_drop": 2.0, "drums_in": 1.0, "trade": 1.5, "drum_bridge": OFF, "acapella_drop": 2.0,
-              "ease": 0.5, "bass_swap": 1.5, "filter_out": 0.0,
+              "ease": -0.5, "bass_swap": 1.5, "filter_out": -1.0,
               "echo_out": OFF, "scratch_in": OFF, "spinback": OFF, "brake": OFF},
         blend_bars=4, blend_max_s=10.0, play_from=0.7, exit_target=0.95, exit_slope=0.15,
         loop_ration=0.8, repeat_pen=5.0, hook_bonus=2.5, arc="rise", min_play_s=50.0, fade_bars=2,

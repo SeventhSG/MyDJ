@@ -26,19 +26,29 @@ const AI_COMMANDS: &[&str] = &[
     "set.append",
     "set.focus",
     "move.rate",
+    "sfx.list",
     "set.saved",
     "deck.export", "deck.import",
     "update.fetch",
     "set.clear",
     "engine.reload",
     "fetch",
+    "voice.list",
 ];
 
 struct AppState {
     ai: Mutex<Option<Arc<Sidecar>>>,
     player: Arc<Player>,
     closing: std::sync::atomic::AtomicBool,
+    /// Announcements spoken ahead of time and waiting for their cue (id, stereo samples at
+    /// SOURCE_RATE). A few at most: the oldest goes when a new one would pass the cap.
+    clips: Mutex<Vec<(u64, Vec<f32>)>>,
+    clip_id: std::sync::atomic::AtomicU64,
+    /// Soundboard sounds ready to fire, by file name: samples at the device rate, and that rate.
+    sounds: Mutex<std::collections::HashMap<String, (Arc<Vec<f32>>, u32)>>,
 }
+
+const MAX_CLIPS: usize = 6;
 
 impl AppState {
     fn ai(&self) -> Result<Arc<Sidecar>, String> {
@@ -94,8 +104,14 @@ fn fx_set(
     scratch_beat: Option<f32>,
     scratch_style: Option<u32>,
     speed: Option<f32>,
+    eq: Option<[f32; 3]>,
 ) {
     let fx = &state.player.shared.fx;
+    if let Some(e) = eq {
+        for (i, v) in e.into_iter().enumerate() {
+            fx.eq[i].store(v.clamp(0.0, 1.5).to_bits(), Ordering::Relaxed);
+        }
+    }
     if let Some(v) = speed {
         fx.speed.store(v.clamp(0.7, 1.25).to_bits(), Ordering::Relaxed);
     }
@@ -204,32 +220,42 @@ fn addon_reply(addons: State<'_, AddonsState>, id: u64, ok: bool, data: Value) {
     addons.reply(id, ok, data);
 }
 
-/// Speak `text` over the deck with the voice chosen in Settings. Returns the seconds it speaks.
-#[tauri::command]
-async fn voice_say(
-    state: State<'_, AppState>,
-    text: String,
+/// The voice chosen in Settings, as the UI sends it with every announcement.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct VoiceOpts {
     provider: String,
+    #[serde(default)]
     voice: String,
+    #[serde(default)]
     endpoint: String,
-    lang: String,
-    voice_en: Option<String>,
-    voice_bg: Option<String>,
-) -> Result<Value, String> {
+    #[serde(default)]
+    edge_voice: String,     // the Edge voice, any language Edge speaks
+    #[serde(default)]
+    cyrillic_voice: String, // the Edge voice for Cyrillic text when the main one cannot read it
+    #[serde(default)]
+    rate: i32,              // speed, percent (-50..50)
+    #[serde(default)]
+    pitch: i32,             // pitch, Hz (-50..50)
+}
+
+/// Turn `text` into a clip (stereo at SOURCE_RATE) with the chosen voice, plus the engine's reply.
+async fn synth(state: &AppState, text: &str, o: &VoiceOpts) -> Result<(Vec<f32>, Value), String> {
     let text: String = text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(400).collect();
     if text.is_empty() {
         return Err("Nothing to say".into());
     }
     // The key stays in Rust and the engine: the UI never sees it.
-    let key = match provider.as_str() {
-        "openai" | "custom" => tts_entry(&provider)?.get_password().unwrap_or_default(),
+    let key = match o.provider.as_str() {
+        "openai" | "custom" => tts_entry(&o.provider)?.get_password().unwrap_or_default(),
         _ => String::new(),
     };
     let ai = state.ai()?;
     let res = ai
-        .call("voice.say", json!({ "text": text, "provider": provider, "voice": voice,
-                                   "endpoint": endpoint, "lang": lang, "key": key,
-                                   "voice_en": voice_en.unwrap_or_default(), "voice_bg": voice_bg.unwrap_or_default() }))
+        .call("voice.say", json!({ "text": text, "provider": o.provider, "voice": o.voice,
+                                   "endpoint": o.endpoint, "key": key,
+                                   "edge_voice": o.edge_voice, "cyrillic_voice": o.cyrillic_voice,
+                                   "rate": o.rate.clamp(-50, 50), "pitch": o.pitch.clamp(-50, 50) }))
         .await?;
     let path = res.get("path").and_then(Value::as_str).ok_or("the engine made no audio")?;
     let bytes = std::fs::read(path).map_err(|e| e.to_string());
@@ -238,8 +264,112 @@ async fn voice_say(
         .chunks_exact(4)
         .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
         .collect();
+    Ok((samples, res))
+}
+
+/// Speak `text` over the deck now. Returns the seconds it speaks.
+#[tauri::command]
+async fn voice_say(state: State<'_, AppState>, text: String, opts: VoiceOpts) -> Result<Value, String> {
+    let (samples, res) = synth(&state, &text, &opts).await?;
     let seconds = state.player.say(&samples, player::SOURCE_RATE)?;
     Ok(json!({ "seconds": seconds, "voice": res.get("voice"), "note": res.get("note") }))
+}
+
+/// Make the announcement now but keep it for its cue (voice_play), so a scheduled one starts
+/// on time instead of a second or two late while the voice service answers.
+#[tauri::command]
+async fn voice_prepare(state: State<'_, AppState>, text: String, opts: VoiceOpts) -> Result<Value, String> {
+    let (samples, res) = synth(&state, &text, &opts).await?;
+    let seconds = samples.len() as f64 / 2.0 / player::SOURCE_RATE as f64;
+    let id = state.clip_id.fetch_add(1, Ordering::Relaxed);
+    let mut clips = state.clips.lock().unwrap();
+    clips.push((id, samples));
+    while clips.len() > MAX_CLIPS {
+        clips.remove(0);
+    }
+    Ok(json!({ "id": id, "seconds": seconds, "voice": res.get("voice"), "note": res.get("note") }))
+}
+
+/// Play a prepared announcement. Each one plays once.
+#[tauri::command]
+fn voice_play(state: State<'_, AppState>, id: u64) -> Result<f64, String> {
+    let samples = {
+        let mut clips = state.clips.lock().unwrap();
+        let k = clips.iter().position(|(i, _)| *i == id).ok_or("That announcement is no longer ready")?;
+        clips.remove(k).1
+    };
+    state.player.say(&samples, player::SOURCE_RATE)
+}
+
+/// Decode a soundboard sound (engine) and keep it at the device rate, ready to fire at once.
+async fn sound_ready(state: &AppState, id: &str) -> Result<(Arc<Vec<f32>>, u32), String> {
+    let rate = state.player.out_rate();
+    if let Some((b, r)) = state.sounds.lock().unwrap().get(id) {
+        if *r == rate {
+            return Ok((b.clone(), *r));
+        }
+    }
+    let res = state.ai()?.call("sfx.decode", json!({ "id": id })).await?;
+    let path = res.get("path").and_then(Value::as_str).ok_or("the engine made no audio")?;
+    let src_rate = res.get("rate").and_then(Value::as_u64).unwrap_or(44_100) as u32;
+    let bytes = std::fs::read(path).map_err(|e| e.to_string());
+    let _ = std::fs::remove_file(path);
+    let samples: Vec<f32> = bytes?
+        .chunks_exact(4)
+        .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        .collect();
+    let buf = Arc::new(player::resample(&samples, src_rate, rate));
+    state.sounds.lock().unwrap().insert(id.to_string(), (buf.clone(), rate));
+    Ok((buf, rate))
+}
+
+/// Load soundboard sounds ahead of time, so the first press of each pad is instant.
+#[tauri::command]
+async fn sfx_load(state: State<'_, AppState>, ids: Vec<String>) -> Result<usize, String> {
+    let mut n = 0;
+    for id in ids.iter().take(32) {
+        if sound_ready(&state, id).await.is_ok() {
+            n += 1;
+        }
+    }
+    Ok(n)
+}
+
+/// Fire a soundboard sound `delay` seconds from now (the UI snaps it to the beat) at `gain`.
+#[tauri::command]
+async fn sfx_play(state: State<'_, AppState>, id: String, delay: f64, gain: f32) -> Result<f64, String> {
+    let (buf, rate) = sound_ready(&state, &id).await?;
+    match state.player.sfx(buf, rate, delay, gain) {
+        Err(e) if e == "rate" => {
+            state.sounds.lock().unwrap().remove(&id); // the device changed: decode again
+            let (buf, rate) = sound_ready(&state, &id).await?;
+            state.player.sfx(buf, rate, delay, gain)
+        }
+        r => r,
+    }
+}
+
+/// Open MyDJ's sounds folder in Explorer, to add or remove soundboard sounds. Only that folder:
+/// the path is fixed here, never taken from the UI.
+#[tauri::command]
+fn sfx_folder() -> Result<(), String> {
+    let base = std::env::var("LOCALAPPDATA").map_err(|_| "no local app data folder".to_string())?;
+    let dir = std::path::Path::new(&base).join("MyDJ").join("sounds");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    std::process::Command::new("explorer").arg(&dir).spawn().map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Forget a prepared announcement that will not play (its cue was skipped or it was cancelled).
+#[tauri::command]
+fn voice_drop(state: State<'_, AppState>, id: u64) {
+    state.clips.lock().unwrap().retain(|(i, _)| *i != id);
+}
+
+/// How loud the music stays under an announcement (0..1).
+#[tauri::command]
+fn voice_duck(state: State<'_, AppState>, level: f32) {
+    state.player.set_duck(level);
 }
 
 #[tauri::command]
@@ -382,6 +512,9 @@ pub fn run() {
                 ai: Mutex::new(None),
                 player: player.clone(),
                 closing: std::sync::atomic::AtomicBool::new(false),
+                clips: Mutex::new(Vec::new()),
+                clip_id: std::sync::atomic::AtomicU64::new(1),
+                sounds: Mutex::new(std::collections::HashMap::new()),
             });
 
             // Start the AI engine; route its audio chunks to the player, the rest to the UI. If it
@@ -450,6 +583,13 @@ pub fn run() {
             addons_network,
             addon_reply,
             voice_say,
+            voice_prepare,
+            voice_play,
+            voice_drop,
+            sfx_load,
+            sfx_folder,
+            sfx_play,
+            voice_duck,
             update_install
         ])
         .run(tauri::generate_context!())

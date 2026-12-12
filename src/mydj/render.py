@@ -917,13 +917,27 @@ def platter_curve(pl: Platter, n: int) -> tuple[np.ndarray, np.ndarray]:
     if pl.kind == "scratch":
         pos, g = _scratch_motion(pl, n, seed=int(pl.src * 1000) & 0xFFFF)
         return pos, g * pl.gain
+    # No two hands move a record the same way (Ozan, 2026-12-12: "always the same"): each move
+    # gets its own grab, throw and slowdown, fixed by where it sits so a replan sounds the same.
+    rng = np.random.default_rng(int(pl.start * 1000) & 0xFFFFFF)
     if pl.kind == "spinback":
-        grab = min(0.05, 0.2 * pl.dur)
-        rate = np.where(t < grab, 1 - 4.5 * t / grab, -3.5 * (1 - np.clip((t - grab) / (pl.dur - grab), 0, 1)) ** 2)
-        g = np.clip(1.6 * (1 - u), 0, 1)
+        grab = min(rng.uniform(0.03, 0.08), 0.25 * pl.dur)          # how long the hand takes to stop it
+        throw = rng.uniform(2.6, 4.6)                                 # how hard it is thrown back
+        curve = rng.uniform(1.5, 2.6)                                 # how fast the throw dies
+        v = np.clip((t - grab) / max(pl.dur - grab, 1e-6), 0, 1)
+        back = -throw * (1 - v) ** curve
+        # A second, smaller push halfway through on some throws, the way a hand nudges a slowing record.
+        if rng.random() < 0.4:
+            back += -0.8 * throw * np.exp(-((v - rng.uniform(0.35, 0.6)) / 0.08) ** 2) * (1 - v)
+        rate = np.where(t < grab, 1 - (1 + throw) * t / grab, back)
+        g = np.clip(rng.uniform(1.4, 2.0) * (1 - u), 0, 1)
     elif pl.kind == "brake":
-        rate = (1 - u) ** 1.6
-        g = np.clip(2.5 * (1 - u), 0, 1)
+        # A turntable stopping: the motor lets go, the platter's weight carries it on, then it
+        # dies. Some stops are quick, some drag; a slight wobble as it slows.
+        k = rng.uniform(1.2, 2.3)
+        rate = (1 - u) ** k
+        rate *= 1 + rng.uniform(0.004, 0.012) * np.sin(2 * np.pi * rng.uniform(0.8, 1.6) * t) * u
+        g = np.clip(rng.uniform(2.0, 3.0) * (1 - u), 0, 1)
     else:
         raise ValueError(pl.kind)
     pos = pl.src + np.concatenate([[0.0], np.cumsum(rate[:-1]) / SR])
@@ -959,6 +973,10 @@ def _render_platter(pl: Platter, inst_src: np.ndarray, vox_src: np.ndarray | Non
     if pl.kind == "riser":
         y = riser(pl.dur, pl.gain, seed=int(pl.start * 1000) & 0xFFFF)
         return int(round(pl.start * SR)), y, np.zeros_like(y)
+    if pl.kind == "impact":
+        # src carries the boom's pitch (Hz) for this kind: the song's root note, down low.
+        y = impact(pl.dur, pl.gain, f_end=pl.src or 45.0, seed=int(pl.start * 1000) & 0xFFFF)
+        return int(round(pl.start * SR)), y, np.zeros_like(y)
     n = int(round(pl.dur * SR))
     pos, g = platter_curve(pl, n)
     idx = np.clip(pos * SR, 1, inst_src.shape[1] - 3)
@@ -976,7 +994,8 @@ def _render_platter(pl: Platter, inst_src: np.ndarray, vox_src: np.ndarray | Non
         fr = (idx - i1).astype(np.float32)
         p0, p1, p2, p3 = x[:, i1 - 1], x[:, i1], x[:, i1 + 1], x[:, i1 + 2]
         y = p1 + 0.5 * fr * (p2 - p0 + fr * (2 * p0 - 5 * p1 + 4 * p2 - p3 + fr * (3 * (p1 - p2) + p3 - p0)))
-        if pl.kind == "scratch":
+        if pl.kind in ("scratch", "spinback", "brake"):
+            # The cartridge: the slower the record moves, the duller it sounds (any direction).
             y = _vinyl_tone(y.astype(np.float64), speed, float(SR)).astype(np.float32)
         return (y * w).astype(np.float32)
 
@@ -1027,6 +1046,27 @@ def riser(dur: float, level: float, seed: int = 0) -> np.ndarray:
     rel = int(0.005 * SR)
     env[-rel:] *= np.linspace(1, 0, rel)
     return (out * env * level).astype(np.float32)
+
+
+def impact(dur: float, level: float, f_end: float = 45.0, seed: int = 0) -> np.ndarray:
+    """The hit on a drop: a sub boom whose pitch falls fast onto `f_end` (the song's root note,
+    so it sits in key) and dies away, under a short bright crash. `level` is the boom's peak
+    (linear, full scale); the crash sits well under it. Mono boom, stereo crash."""
+    n = max(64, int(round(dur * SR)))
+    t = np.arange(n) / SR
+    f = f_end + 1.8 * f_end * np.exp(-t / 0.04)
+    boom = np.sin(2 * np.pi * np.cumsum(f) / SR) * np.exp(-t / 0.5)
+    att = int(0.003 * SR)
+    boom[:att] *= np.linspace(0, 1, att)
+    boom = np.tanh(1.8 * boom) / np.tanh(1.8)          # a little grit, so small speakers hear it too
+    rng = np.random.default_rng(seed)
+    crash = sosfiltfilt(butter(2, 3500.0, "high", fs=SR, output="sos"), rng.standard_normal((2, n)), axis=-1)
+    crash *= np.exp(-t / 0.3)
+    crash /= np.sqrt(np.mean(crash[:, : int(0.3 * SR)] ** 2)) + 1e-9
+    out = boom[None, :] * level + crash * (0.12 * level)
+    rel = min(n, int(0.05 * SR))
+    out[:, -rel:] *= np.linspace(1, 0, rel)
+    return out.astype(np.float32)
 
 
 _IR: np.ndarray | None = None

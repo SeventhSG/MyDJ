@@ -3,9 +3,12 @@
 import { engine, onAddonCall, addons, type AddonCall, onAi, onPlayerError, onPosition, type Device, type EngineSetup, type Timeline, type Track } from "./engine";
 import { checkUpdate, type Update } from "./update";
 import { matchSongs, songId } from "./match";
-import { applyTheme } from "./themes";
+import { applyTheme, seasonalTheme } from "./themes";
+import { AutoSounds } from "./autosound.svelte";
+import { Announcer, type Announcement, type Intro } from "./announce.svelte";
+import type { VoiceOpts } from "./engine";
 
-export type View = "deck" | "library" | "settings" | "addons";
+export type View = "deck" | "library" | "announce" | "settings" | "addons";
 export type Mood = "chill" | "normal" | "hype" | "auto";
 
 type Settings = {
@@ -16,16 +19,25 @@ type Settings = {
   mood: Mood;
   letAiOrder: boolean;
   nonCommercial: boolean;
-  voiceLang: "en" | "bg";
-  announce: boolean;
   ttsProvider: TtsProvider;
   ttsEndpoint: string;   // custom provider only: an OpenAI-compatible /v1/audio/speech URL
   ttsVoice: string;      // provider voice name for OpenAI-compatible voices; empty = the provider's default
-  ttsVoiceEn: string;    // Edge voice for English announcements
-  ttsVoiceBg: string;    // Edge voice for Bulgarian announcements (picked when the text is Cyrillic)
+  ttsVoiceEdge: string;  // Microsoft online voice, any language it speaks (Cyrillic text it cannot
+                         // read goes to a Bulgarian voice of the same gender, in the engine)
+  ttsRate: number;       // voice speed, percent (-50..50)
+  ttsPitch: number;      // voice pitch, Hz (-50..50)
+  duck: number;          // music level under an announcement, 0..1
+  announcements: Announcement[];
+  intro: Intro;          // MyDJ names the next song between songs
   playlists: Playlist[];
   songGenre: Record<string, string>;   // a song's own genre, over the playlist's
   visuals: "auto" | "full" | "light";  // light: half-rate deck, no animated hands or spectrum
+  autoUpdate: boolean;   // fetch and install new versions without asking
+  seasonal: boolean;     // the holiday theme from 1 December to 6 January
+  autoSounds: boolean;   // MyDJ fires a soundboard sound on some big drops
+  snow: boolean;         // light snowfall over the app with the holiday theme
+  lights: boolean;       // string lights along the top bar with the holiday theme
+  newYear: boolean;      // the New Year countdown and the midnight moment with the holiday theme
 };
 
 /** A playlist is a folder in the library: it holds songs and other playlists. Its genre is
@@ -44,23 +56,39 @@ const DEFAULTS: Settings = {
   mood: "normal",
   letAiOrder: true,
   nonCommercial: true,
-  voiceLang: "en",
-  announce: false,
   ttsProvider: "edge",
   ttsEndpoint: "",
   ttsVoice: "",
-  ttsVoiceEn: "en-US-AndrewNeural",
-  ttsVoiceBg: "bg-BG-BorislavNeural",
+  ttsVoiceEdge: "en-US-AndrewNeural",
+  ttsRate: 0,
+  ttsPitch: 0,
+  duck: 0.28,
+  announcements: [],
+  intro: { on: false, every: 3, text: "Up next, {next}." },
   playlists: [],
   songGenre: {},
   visuals: "auto",
+  autoUpdate: true,
+  seasonal: false,
+  autoSounds: true,
+  snow: true,
+  lights: true,
+  newYear: true,
 };
 
 function load(): Settings {
   try {
-    const s = { ...DEFAULTS, ...JSON.parse(localStorage.getItem("mydj.settings") ?? "{}") };
+    const raw = JSON.parse(localStorage.getItem("mydj.settings") ?? "{}");
+    const s = { ...DEFAULTS, ...raw };
     if (!Array.isArray(s.playlists)) s.playlists = [];
     if (!s.songGenre || typeof s.songGenre !== "object") s.songGenre = {};
+    if (!Array.isArray(s.announcements)) s.announcements = [];
+    s.intro = { ...DEFAULTS.intro, ...(s.intro ?? {}) };
+    // Before any language: an English and a Bulgarian voice, and a language switch between them.
+    if (!raw.ttsVoiceEdge && (raw.ttsVoiceEn || raw.ttsVoiceBg)) {
+      s.ttsVoiceEdge = (raw.voiceLang === "bg" ? raw.ttsVoiceBg : raw.ttsVoiceEn) || DEFAULTS.ttsVoiceEdge;
+    }
+    for (const k of ["voiceLang", "announce", "ttsVoiceEn", "ttsVoiceBg", "ttsVoiceCyrillic"]) delete s[k];
     return s;
   } catch {
     return { ...DEFAULTS };
@@ -69,8 +97,11 @@ function load(): Settings {
 
 export type Toast = { id: number; kind: "info" | "error"; text: string };
 
-class App {
+export class App {
   view = $state<View>("deck");
+  /** Announcements: said now, scheduled, and between songs. */
+  announcer = new Announcer(this);
+  autoSounds = new AutoSounds(this);
   settings = $state<Settings>(DEFAULTS);
   engineUp = $state(false);
   engineError = $state("");
@@ -145,7 +176,7 @@ class App {
 
   async init() {
     this.settings = load();
-    applyTheme(this.settings.theme);
+    applyTheme(this.themeNow());
     await onAi((e) => this.onEngine(e.name, e.data));
     await onPosition((t, u) => {
       this.underruns = u;
@@ -176,6 +207,9 @@ class App {
     this.devices = await engine.devices().catch(() => []);
     if (this.settings.device) await engine.device(this.settings.device);
     await engine.volume(this.settings.volume);
+    await engine.voiceDuck(this.settings.duck).catch(() => {});
+    this.announcer.start();
+    this.autoSounds.start();
     if (this.settings.folders.length) this.rescan();
     // New files show up on their own: when the window comes back, and every two minutes.
     const fresh = () => {
@@ -308,7 +342,7 @@ class App {
    *  the release's SHA-256), then install it once nothing is playing and no set is on the decks.
    *  A set on the decks waits for the next launch, when the checked installer is still there. */
   async autoUpdate() {
-    if (!this.update?.auto || this.updateStage) return;
+    if (!this.update?.auto || this.updateStage || !this.settings.autoUpdate) return;
     this.updateStage = "fetching";
     try {
       for (let i = 0; i < 120 && !this.engineUp; i++) await new Promise((r) => setTimeout(r, 5000));
@@ -473,7 +507,33 @@ class App {
 
   setTheme(id: string) {
     this.settings.theme = id;
-    applyTheme(id);
+    applyTheme(this.themeNow());
+    this.save();
+  }
+
+  /** The theme to show: the holiday one in season when that is switched on, else the chosen one. */
+  themeNow(): string {
+    return seasonalTheme(this.settings.seasonal) ?? this.settings.theme;
+  }
+
+  setSeasonal(on: boolean) {
+    this.settings.seasonal = on;
+    applyTheme(this.themeNow());
+    this.save();
+  }
+
+  /** The voice announcements are spoken with, as chosen in Settings. */
+  voiceOpts(): VoiceOpts {
+    const s = this.settings;
+    return {
+      provider: s.ttsProvider, voice: s.ttsVoice, endpoint: s.ttsEndpoint,
+      edgeVoice: s.ttsVoiceEdge, rate: s.ttsRate, pitch: s.ttsPitch,
+    };
+  }
+
+  async setDuck(level: number) {
+    this.settings.duck = level;
+    await engine.voiceDuck(level).catch(() => {});
     this.save();
   }
 
@@ -494,8 +554,23 @@ class App {
     } else if (name === "judged" && typeof data?.index === "number") {
       this.judged = { ...this.judged, [data.index]: { score: data.score, grade: data.grade, verdict: data.verdict, notes: data.notes ?? [] } };
     } else if (name === "timeline" && data?.decks) {
+      // Keep the scores of transitions the new set did not change (a song added further along):
+      // same two songs, same move. The engine sends any it judges again under the new numbers.
+      const old = this.timeline;
+      const idOf = (tl: Timeline, i: number) => {
+        const x = tl.transitions[i];
+        return `${tl.decks[x.a]?.path}|${tl.decks[x.b]?.path}|${x.move}`;
+      };
+      const kept: Record<number, Verdict> = {};
+      if (old) {
+        const byId = new Map(Object.entries(this.judged).map(([i, v]) => [idOf(old, +i), v]));
+        (data as Timeline).transitions.forEach((_, i) => {
+          const v = byId.get(idOf(data, i));
+          if (v) kept[i] = v;
+        });
+      }
       this.timeline = data;
-      this.judged = {};
+      this.judged = kept;
       this.learn();
     } else if (name === "progress" && data?.task === "append") {
       this.adding = data.left ?? 0;
@@ -555,9 +630,13 @@ class App {
     this.scanning = true;
     this.lastScan = Date.now();
     try {
-      const { files } = await engine.scan(this.settings.folders);
+      const { files, added = {} } = await engine.scan(this.settings.folders);
       const known = new Map(this.tracks.map((t) => [t.path, t]));
-      this.tracks = files.map((p) => known.get(p) ?? { path: p, title: titleFromPath(p) });
+      this.tracks = files.map((p) => {
+        const t = known.get(p) ?? { path: p, title: titleFromPath(p) };
+        const a = added[p];
+        return typeof a === "number" && t.added !== a ? { ...t, added: a } : t;
+      });
       this.learn();
     } catch (e) {
       this.toast(`Could not read the library: ${e}`, "error");
@@ -886,10 +965,8 @@ class App {
       case "announce": {
         const text = str(a.text, 400);
         if (!text) throw new Error("Nothing to say");
-        const s = this.settings;
-        const said = await engine.say(text, s.ttsProvider, s.ttsVoice, s.ttsEndpoint, s.voiceLang, s.ttsVoiceEn, s.ttsVoiceBg);
+        const said = await this.announcer.sayNow(text, c.name);
         this.toast(`${c.name}: "${text.length > 90 ? text.slice(0, 90) + "..." : text}"`);
-        if (said.note) this.toast(said.note);
         return { seconds: Math.round(said.seconds * 10) / 10, voice: said.voice, note: said.note || null };
       }
     }

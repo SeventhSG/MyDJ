@@ -24,7 +24,19 @@ pub const SOURCE_RATE: u32 = 44_100;
 const SCRATCH_S: f32 = 0.42;
 const VOICE_LEAD_S: f64 = 0.35;   // silence before an announcement while the music ducks
 const VOICE_MAX_S: f32 = 40.0;    // longest announcement the voice ring holds
-const DUCK: f32 = 0.28;           // music level under a voice
+const DUCK: f32 = 0.28;           // music level under a voice, until Settings says otherwise
+const SFX_DUCK: f32 = 0.7;        // music under a soundboard sound: about 3 dB, the sound sits on top
+const SFX_MAX_S: f64 = 12.0;      // longest soundboard sound played
+
+/// A soundboard sound to play: interleaved stereo at the device rate, after `delay` frames (so it
+/// lands on the beat), at `gain`. The buffer is shared with the sound bank, so the audio thread
+/// never frees it.
+pub struct Sfx {
+    pub buf: Arc<Vec<f32>>,
+    pub rate: u32,
+    pub delay: usize,
+    pub gain: f32,
+}
 const DUCK_ATTACK_S: f32 = 0.18;
 const DUCK_RELEASE_S: f32 = 0.7;
 
@@ -77,6 +89,9 @@ pub struct Shared {
     /// Spoken announcements (interleaved stereo at the device rate), mixed over the music with
     /// the music ducked under them. The callback owns the other end.
     pub voice: std::sync::Mutex<Option<rtrb::Producer<f32>>>,
+    /// Soundboard triggers. One sound plays at a time: a new one replaces the one playing.
+    pub sfx: std::sync::Mutex<Option<rtrb::Producer<Sfx>>>,
+    pub duck: AtomicU32, // f32 bits: music level under a voice (0..1)
 }
 
 impl Shared {
@@ -95,6 +110,8 @@ pub struct Chunk {
 enum Cmd {
     Open(Option<String>),
     Pause(bool),
+    /// A voice is queued: run the output for this many seconds even with the deck stopped.
+    Wake(f64),
 }
 
 pub struct Player {
@@ -143,6 +160,8 @@ impl Player {
             fx: FxControls::new(),
             spectrum: crate::spectrum::SpectrumLevels::new(),
             voice: std::sync::Mutex::new(None),
+            sfx: std::sync::Mutex::new(None),
+            duck: AtomicU32::new(DUCK.to_bits()),
         });
         let (cmd_tx, cmd_rx) = mpsc::channel::<Cmd>();
         let (chunk_tx, chunk_rx) = mpsc::channel::<Chunk>();
@@ -230,7 +249,38 @@ impl Player {
         for v in buf {
             let _ = prod.push(v);
         }
+        drop(slot);
+        let secs = frames_out as f64 / out_rate + VOICE_LEAD_S;
+        let _ = self.cmd.send(Cmd::Wake(secs));
         Ok(frames_out as f64 / out_rate)
+    }
+
+    /// The device rate sounds must be resampled to (see `resample`).
+    pub fn out_rate(&self) -> u32 {
+        self.shared.out_rate.load(Ordering::SeqCst).max(1)
+    }
+
+    /// Fire a soundboard sound `delay_s` from now. `buf` must already be at `out_rate()`; a sound
+    /// made for another rate (the device changed since) is refused, so the caller resamples again.
+    pub fn sfx(&self, buf: Arc<Vec<f32>>, rate: u32, delay_s: f64, gain: f32) -> Result<f64, String> {
+        let out_rate = self.out_rate();
+        if rate != out_rate {
+            return Err("rate".into());
+        }
+        let delay = (delay_s.clamp(0.0, 8.0) * out_rate as f64) as usize;
+        let secs = (buf.len() / 2) as f64 / out_rate as f64;
+        let mut slot = self.shared.sfx.lock().unwrap();
+        let prod = slot.as_mut().ok_or("no audio output is open")?;
+        prod.push(Sfx { buf, rate, delay, gain: gain.clamp(0.0, 1.5) })
+            .map_err(|_| "too many sounds at once".to_string())?;
+        drop(slot);
+        let _ = self.cmd.send(Cmd::Wake(delay_s + secs));
+        Ok(secs)
+    }
+
+    /// How loud the music stays under an announcement: 0 silences it, 1 leaves it as it is.
+    pub fn set_duck(&self, v: f32) {
+        self.shared.duck.store(v.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
     }
 
     pub fn set_volume(&self, v: f32) {
@@ -238,6 +288,14 @@ impl Player {
             .volume
             .store(v.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
     }
+}
+
+/// Interleaved stereo at `rate` resampled to `out_rate`, at most SFX_MAX_S long (soundboard).
+pub fn resample(src: &[f32], rate: u32, out_rate: u32) -> Vec<f32> {
+    let cap = (rate as f64 * SFX_MAX_S) as usize * 2;
+    let mut v = voice_frames(&src[..src.len().min(cap) & !1], rate, out_rate as f64);
+    v.drain(..((out_rate as f64 * VOICE_LEAD_S) as usize * 2).min(v.len()));
+    v
 }
 
 /// A voice clip (interleaved stereo at `rate`) resampled to the device rate, after a short
@@ -268,10 +326,36 @@ fn audio_thread(
     on_error: Arc<dyn Fn(String) + Send + Sync>,
 ) {
     let mut stream: Option<cpal::Stream> = None;
-    while let Ok(cmd) = rx.recv() {
+    // With the deck stopped the output is paused, so a voice would wait in its ring unheard.
+    // A voice wakes it until this moment; then it is paused again (a running output can keep
+    // Windows from sleeping).
+    let mut awake_until: Option<std::time::Instant> = None;
+    loop {
+        let cmd = match awake_until {
+            Some(t) => match rx.recv_timeout(t.saturating_duration_since(std::time::Instant::now())) {
+                Ok(c) => Some(c),
+                Err(mpsc::RecvTimeoutError::Timeout) => None,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            },
+            None => match rx.recv() {
+                Ok(c) => Some(c),
+                Err(_) => break,
+            },
+        };
+        let Some(cmd) = cmd else {
+            // The voice is done: back to sleep if the deck is still stopped.
+            awake_until = None;
+            if shared.paused.load(Ordering::SeqCst) {
+                if let Some(s) = &stream {
+                    let _ = s.pause();
+                }
+            }
+            continue;
+        };
         match cmd {
             Cmd::Open(id) => {
                 stream = None; // closes the old device first
+                awake_until = None;
                 match open_stream(id, &shared, on_error.clone()) {
                     Ok((s, producer)) => {
                         if !shared.paused.load(Ordering::SeqCst) {
@@ -284,11 +368,27 @@ fn audio_thread(
                 }
             }
             Cmd::Pause(p) => {
+                if p {
+                    awake_until.get_or_insert_with(std::time::Instant::now); // let a voice finish first
+                    continue;
+                }
+                awake_until = None;
                 if let Some(s) = &stream {
-                    let r = if p { s.pause() } else { s.play() };
-                    if let Err(e) = r {
+                    if let Err(e) = s.play() {
                         on_error(format!("Audio output: {e}"));
                     }
+                }
+            }
+            Cmd::Wake(secs) => {
+                if let Some(s) = &stream {
+                    if shared.paused.load(Ordering::SeqCst) {
+                        if let Err(e) = s.play() {
+                            on_error(format!("Audio output: {e}"));
+                        }
+                    }
+                    // Kept while the music plays too, so pausing mid-announcement lets it finish.
+                    let until = std::time::Instant::now() + Duration::from_secs_f64(secs.max(0.0) + 1.0);
+                    awake_until = Some(awake_until.map_or(until, |t| t.max(until)));
                 }
             }
         }
@@ -326,6 +426,11 @@ fn open_stream(
         rtrb::RingBuffer::<f32>::new((rate as f32 * RING_SECONDS) as usize * 2);
     let (voice_prod, mut voice) = rtrb::RingBuffer::<f32>::new((rate as f32 * VOICE_MAX_S) as usize * 2);
     *shared.voice.lock().unwrap() = Some(voice_prod); // a new device starts with no voice queued
+    let (sfx_prod, mut sfx_in) = rtrb::RingBuffer::<Sfx>::new(8);
+    *shared.sfx.lock().unwrap() = Some(sfx_prod);
+    // The sound playing: buffer, read position (in samples), frames still to wait, gain.
+    let mut sfx_now: Option<(Arc<Vec<f32>>, usize, usize, f32)> = None;
+    let mut sfx_duck = 1.0f32;
     let mut duck = 1.0f32;
     let attack = 1.0 - (-1.0 / (DUCK_ATTACK_S * rate as f32)).exp();
     let release = 1.0 - (-1.0 / (DUCK_RELEASE_S * rate as f32)).exp();
@@ -358,19 +463,41 @@ fn open_stream(
                     return;
                 }
                 let vol = f32::from_bits(sh.volume.load(Ordering::Relaxed));
+                let duck_to = f32::from_bits(sh.duck.load(Ordering::Relaxed));
+                while let Ok(t) = sfx_in.pop() {
+                    if t.rate == rate {
+                        sfx_now = Some((t.buf, 0, t.delay, t.gain)); // the newest sound wins
+                    }
+                }
+                // One soundboard frame (left, right, whether it is sounding).
+                let mut sfx_frame = || -> (f32, f32, bool) {
+                    let Some((buf, pos, wait, g)) = sfx_now.as_mut() else { return (0.0, 0.0, false) };
+                    if *wait > 0 {
+                        *wait -= 1;
+                        return (0.0, 0.0, false);
+                    }
+                    if *pos + 1 >= buf.len() {
+                        sfx_now = None;
+                        return (0.0, 0.0, false);
+                    }
+                    let (l, r) = (buf[*pos] * *g, buf[*pos + 1] * *g);
+                    *pos += 2;
+                    (l, r, true)
+                };
                 if sh.paused.load(Ordering::Relaxed) {
                     analyzer.decay(&sh.spectrum);
                     out.fill(0.0); // the driver's buffer is not guaranteed to be silent
                     // An announcement still plays with the deck stopped.
                     for o in out.chunks_mut(channels) {
-                        if voice.slots() < 2 {
-                            break;
-                        }
-                        let l = voice.pop().unwrap_or(0.0);
-                        let r = voice.pop().unwrap_or(0.0);
-                        o[0] = l * vol;
+                        let (l, r) = if voice.slots() >= 2 {
+                            (voice.pop().unwrap_or(0.0), voice.pop().unwrap_or(0.0))
+                        } else {
+                            (0.0, 0.0)
+                        };
+                        let (sl, sr, _) = sfx_frame();
+                        o[0] = (l + sl) * vol;
                         if channels > 1 {
-                            o[1] = r * vol;
+                            o[1] = (r + sr) * vol;
                         }
                     }
                     return;
@@ -421,10 +548,13 @@ fn open_stream(
                         } else {
                             (0.0, 0.0, false)
                         };
-                        duck += if speaking { (DUCK - duck) * attack } else { (1.0 - duck) * release };
-                        o[0] = (tmp[2 * k] * duck + vl) * vol;
+                        duck += if speaking { (duck_to - duck) * attack } else { (1.0 - duck) * release };
+                        let (sl, sr, sounding) = sfx_frame();
+                        sfx_duck += if sounding { (SFX_DUCK - sfx_duck) * attack } else { (1.0 - sfx_duck) * release };
+                        let m = duck.min(sfx_duck);
+                        o[0] = (tmp[2 * k] * m + vl + sl) * vol;
                         if channels > 1 {
-                            o[1] = (tmp[2 * k + 1] * duck + vr) * vol;
+                            o[1] = (tmp[2 * k + 1] * m + vr + sr) * vol;
                         }
                     }
                     done += m;
@@ -442,6 +572,23 @@ fn open_stream(
     Ok((stream, producer))
 }
 
+#[cfg(windows)]
+fn raise_priority() {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentThread() -> *mut std::ffi::c_void;
+        fn SetThreadPriority(thread: *mut std::ffi::c_void, priority: i32) -> i32;
+    }
+    const THREAD_PRIORITY_ABOVE_NORMAL: i32 = 1;
+    // SAFETY: both calls act on the calling thread's own pseudo-handle and take no pointers.
+    unsafe {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    }
+}
+
+#[cfg(not(windows))]
+fn raise_priority() {}
+
 fn feeder_thread(
     rx: Receiver<Chunk>,
     prod_rx: Receiver<rtrb::Producer<f32>>,
@@ -449,6 +596,9 @@ fn feeder_thread(
     flush: Arc<AtomicBool>,
     on_error: Arc<dyn Fn(String) + Send + Sync>,
 ) {
+    // This thread keeps the ring full: above normal priority, so learning a song (which can
+    // load every core) never leaves the output waiting for audio.
+    raise_priority();
     let mut producer: Option<rtrb::Producer<f32>> = None;
     let mut resampler: Option<(u32, Fft<f32>)> = None;
     let mut pending: VecDeque<f32> = VecDeque::new(); // resampled, waiting for ring space

@@ -56,6 +56,8 @@ GENRE_SWITCH = {"filter_swap": 1.0, "blend": -0.5, "mashup": -5.0,
                 "drums_in": 0.5, "trade": -1.0, "drum_bridge": 1.0, "acapella_drop": 1.0,
                 "ease": 0.5, "bass_swap": -1.0, "filter_out": 0.5}
 SOFT_EXITS = ("ease", "filter_out", "fade")
+FRESH = 1.0             # credit for a real move not heard in the last eight handovers
+SOFT_TWICE = 2.5        # score off a soft handover right after another one
 SHOWPIECES = ("lyric_loop", "roll_drop", "bend", "vocal_over_loop", "loop_roll", "mashup", "trade", "bass_swap",
               "drums_in", "acapella_drop", "filter_swap")
 EXIT_STOP_DB = -26.0     # A's exit bar has a stop in it (quietest half beat, no voice): no soft exit
@@ -236,8 +238,14 @@ def plan_move(a: TrackContext, b: TrackContext, history: list[TransitionPlan], J
     prev = history[-1] if history else None
 
     def variety(tech: str) -> float:
-        recent = used[-6:]
-        pen = -(3.0 if tech == "echo_out" else 2.0) * recent.count(tech)
+        # Ozan, 2026-12-12: "the more transition variety the better, not just 2-3 moves". A move
+        # costs more the more it ran in the last eight handovers, and a real move the set has not
+        # heard for that long gets a little credit.
+        recent = used[-8:]
+        n = recent.count(tech)
+        pen = -(3.0 if tech == "echo_out" else 2.5) * n - (1.5 if n >= 2 else 0.0)
+        if n == 0 and len(used) >= 2 and tech not in LAST_RESORT + SOFT_EXITS:
+            pen += FRESH
         for fam in (LOOPS, HANDS):
             if tech in fam:
                 pen -= mood.loop_ration * sum(u in fam for u in recent)
@@ -752,6 +760,10 @@ def plan_move(a: TrackContext, b: TrackContext, history: list[TransitionPlan], J
         elif fit.grade != "poor" and lab_x == lab_l == "verse" and st_a.on_phrase(xs, 4):
             p.score += 0.6
             p.reasons.append("verse into verse on a phrase line")
+        # Two soft handovers back to back sound like the same move twice (Ozan, 2026-12-12).
+        if used and used[-1] in SOFT_EXITS and p.technique in SOFT_EXITS:
+            p.score -= SOFT_TWICE
+            p.reasons.append("(the last handover was soft too)")
         if soft_run and p.technique in SHOWPIECES:
             p.score += SHOW_DUE
             p.reasons.append("two soft handovers in a row: time for a moment")
@@ -1158,7 +1170,10 @@ def plan_order(tracks, ctx, mood_name: str = "normal", log=print, genres: list[s
                 p = plan_move(ctx[i], ctx[j], [], junction(tracks[i], tracks[j]), mood, switch=_switch(genres, i, j))
                 if p is not None:
                     # Order for blends and mashups: a pair that only allows a trick is a weaker pair.
-                    q[i, j] = min(p.score, 12.0) - (0.0 if p.technique in BLENDS + ("lyric_loop", "vocal_over_loop") else 3.0)
+                    # A pair whose best is a soft handover weaker still: those are for pairs that
+                    # fit nothing else, and a set full of them is "too much ease" (2026-12-12).
+                    q[i, j] = min(p.score, 12.0) - (0.0 if p.technique in BLENDS + ("lyric_loop", "vocal_over_loop")
+                                                    else 5.0 if p.technique in SOFT_EXITS else 3.0)
     cost = -q
     w_arc = 0.0 if arc == "steady" else 2.5
 

@@ -10,6 +10,7 @@ export type Track = {
   bpm?: number;
   key?: string;
   camelot?: string;
+  added?: number;      // when the file arrived on this PC (Unix seconds)
   error?: string;
 };
 
@@ -27,6 +28,7 @@ export type DeckPlan = {
   env: Env;
   loops: [number, number][];
   scratches: [number, number, string][];
+  remix?: [number, string, number, string][];   // the AI's remix moments: [hit time, kind, build start, build style]
   echo: number | null;
   bars: number[][];      // [start, end, energy, bass, tonal, vocal, rate] in set time; levels 0..1
   lines: number[][];     // vocal lines [start, end] in set time
@@ -91,7 +93,7 @@ export const engine = {
   ping: () => ai<{ pong: boolean }>("ping"),
   openLogs: () => invoke<void>("open_logs"),
   setupStatus: () => invoke<EngineSetup | null>("engine_setup"),
-  scan: (folders: string[]) => ai<{ files: string[] }>("library.scan", { folders }),
+  scan: (folders: string[]) => ai<{ files: string[]; added?: Record<string, number | null> }>("library.scan", { folders }),
   analyze: (paths: string[]) => ai<{ tracks: Track[] }>("library.analyze", { paths }),
   plan: (paths: string[], mood: string, keepOrder: boolean, genres: Record<string, string> = {}) =>
     ai<Timeline>("set.plan", { paths, mood, keep_order: keepOrder, genres }),
@@ -109,8 +111,8 @@ export const engine = {
   savedSets: () => ai<{ sets: { saved: string; mood: string; songs: { path: string; title: string }[] }[] }>("set.saved"),
   rate: (index: number, vote: 1 | 0 | -1) =>
     ai<{ move: string; standing: number; votes: { up: number; down: number } }>("move.rate", { index, vote }),
-  fx: (o: { filter?: number; echo?: boolean; echoS?: number; rollS?: number; scratchBeat?: number; scratchStyle?: number; speed?: number }) =>
-    invoke<void>("fx_set", { filter: o.filter, echo: o.echo, echoS: o.echoS, rollS: o.rollS, scratchBeat: o.scratchBeat, scratchStyle: o.scratchStyle, speed: o.speed }),
+  fx: (o: { filter?: number; echo?: boolean; echoS?: number; rollS?: number; scratchBeat?: number; scratchStyle?: number; speed?: number; eq?: [number, number, number] }) =>
+    invoke<void>("fx_set", { filter: o.filter, echo: o.echo, echoS: o.echoS, rollS: o.rollS, scratchBeat: o.scratchBeat, scratchStyle: o.scratchStyle, speed: o.speed, eq: o.eq }),
   fetch: (queries: string[], to?: string) => ai<{ files: string[]; folder: string }>("fetch", { queries, to }),
   playFrom: (t: number, scratch?: boolean) => invoke<void>("play_from", { t, scratch }),
   state: () => ai<{ timeline: Timeline | null; streaming: boolean; mood: string; ready: number[] }>("set.state"),
@@ -124,9 +126,36 @@ export const engine = {
   bands: () => invoke<number[]>("player_bands"),
   devices: () => invoke<Device[]>("audio_devices"),
   device: (id: string | null) => invoke<void>("audio_device", { id }),
-  say: (text: string, provider: string, voice: string, endpoint: string, lang: string, voiceEn: string, voiceBg: string) =>
-    invoke<{ seconds: number; voice: string | null; note: string | null }>("voice_say", { text, provider, voice, endpoint, lang, voiceEn, voiceBg }),
+  say: (text: string, opts: VoiceOpts) =>
+    invoke<{ seconds: number; voice: string | null; note: string | null }>("voice_say", { text, opts }),
+  /** Make an announcement ahead of its cue; play it with voicePlay(id). */
+  voicePrepare: (text: string, opts: VoiceOpts) =>
+    invoke<{ id: number; seconds: number; voice: string | null; note: string | null }>("voice_prepare", { text, opts }),
+  voicePlay: (id: number) => invoke<number>("voice_play", { id }),
+  voiceDrop: (id: number) => invoke<void>("voice_drop", { id }),
+  voiceDuck: (level: number) => invoke<void>("voice_duck", { level }),
+  /** The soundboard: every sound file in the sounds folder. */
+  sounds: () => ai<{ sounds: Sound[]; folder: string }>("sfx.list"),
+  soundsFolder: () => invoke<void>("sfx_folder"),
+  soundsLoad: (ids: string[]) => invoke<number>("sfx_load", { ids }),
+  /** Fire a sound `delay` seconds from now; returns how long it plays. */
+  soundPlay: (id: string, delay = 0, gain = 1) => invoke<number>("sfx_play", { id, delay, gain }),
+  voices: (refresh = false) => ai<{ voices: EdgeVoice[]; source: "online" | "saved" | "builtin" }>("voice.list", { refresh }),
 };
+
+/** The voice an announcement is spoken with (see voice.py for how a voice is picked). */
+export type Sound = { id: string; name: string; kind: string };
+
+export type VoiceOpts = {
+  provider: string;
+  voice: string;          // OpenAI-compatible providers
+  endpoint: string;
+  edgeVoice: string;      // Microsoft online voices: any language
+  rate: number;           // percent, -50..50
+  pitch: number;          // Hz, -50..50
+};
+
+export type EdgeVoice = { id: string; locale: string; gender: string; multilingual: boolean; styles: string[] };
 
 export type AiEvent = { name: string; data: any };
 

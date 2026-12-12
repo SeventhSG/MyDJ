@@ -23,6 +23,7 @@
   import ThumbsUpIcon from "phosphor-svelte/lib/ThumbsUpIcon";
   import ThumbsDownIcon from "phosphor-svelte/lib/ThumbsDownIcon";
   import FxPad from "../ui/FxPad.svelte";
+  import Soundboard from "../ui/Soundboard.svelte";
   import Launchpad from "../ui/Launchpad.svelte";
   import Spectrum from "../ui/Spectrum.svelte";
   import SpeakerHighIcon from "phosphor-svelte/lib/SpeakerHighIcon";
@@ -170,10 +171,18 @@
     for (const s of [board.left, board.right]) {
       const d = s.deck;
       if (!d || !s.playing) continue;
+      for (const [hit, kind, from, style] of d.remix ?? []) {
+        if (T < from || T > hit + d.bar_s) continue;
+        const build = style ? `${style.toUpperCase()} BUILD` : "BUILD-UP";
+        if (kind === "big_drop") return T < hit ? build : "DROP";
+        if (kind === "fake_drop") return T < hit ? build : "FAKE DROP";
+        if (kind === "run_back") return "RUN IT BACK";
+      }
       if (envAt(d.env.rest, T) < 0.5) return "DRUM BREAK";
       if (envAt(d.env.inst, T) < 0.5) return "BEAT OUT";
       if (s.looping && !board.live) return "BEAT ROLL";
-      if (!board.live && envAt(d.env.low, T) < 0.6) return "FILTER BUILD";
+      if (!board.live && envAt(d.env.low, T) > 1.05) return "BASS UP";
+      if (!board.live && envAt(d.env.low, T) < 0.6) return "BASS DOWN";
     }
     return null;
   });
@@ -383,6 +392,7 @@
       </div>
       <div class="card"><FxPad {beat} /></div>
       <div class="card"><Launchpad {beat} barS={nowDeck?.bar_s ?? 2} phase0={nowDeck?.phase0 ?? 0} t={T} ai={aiPad} /></div>
+      <div class="card"><Soundboard {beat} barS={nowDeck?.bar_s ?? 2} phase0={nowDeck?.phase0 ?? 0} t={T} /></div>
       <div class="card queue">
         <div class="qhead">
           <div class="label">UP NEXT</div>
@@ -526,7 +536,7 @@
   .clock .muted { font-size: 11px; }
   .wait { font-size: 10px; letter-spacing: 0.08em; color: var(--accent); max-width: 180px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; animation: blink 1.4s ease-in-out infinite; }
   @keyframes blink { 50% { opacity: 0.45; } }
-  .info { display: grid; grid-template-columns: 1fr 1.3fr 1.1fr 0.9fr; gap: 12px; }
+  .info { display: grid; grid-template-columns: 1fr 1.25fr 1.05fr 1fr 0.9fr; gap: 12px; }
   .card { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 10px 14px; min-height: 84px; }
   .card p { margin: 6px 0 0; font-size: 13px; }
   .why { display: grid; grid-template-rows: auto 1fr auto; }

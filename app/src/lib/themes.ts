@@ -1,6 +1,6 @@
 import { invalidateColors } from "./colors";
 
-// Ten themes. Each one locks a single accent across the whole app; red is reserved for errors
+// Ten themes and a seasonal one. Each one locks a single accent across the whole app; red is reserved for errors
 // and never used as an accent. Dark themes use off-black, never pure black.
 
 export type Theme = {
@@ -28,7 +28,15 @@ export const THEMES: Theme[] = [
   { id: "reactor", name: "Reactor", dark: true, bg: "#0a0f0e", panel: "#111917", well: "#070b0a", line: "#1e2a27", text: "#e2efeb", muted: "#7f948f", accent: "#4ff0c0", accentInk: "#03180f" },
   { id: "daylight", name: "Daylight", dark: false, bg: "#eceef1", panel: "#f7f8fa", well: "#e1e4e8", line: "#cfd4da", text: "#15181c", muted: "#5d646d", accent: "#1f5eff", accentInk: "#ffffff" },
   { id: "studio", name: "Studio", dark: false, bg: "#e9ebe9", panel: "#f5f6f4", well: "#dde0dd", line: "#c9cdc9", text: "#161917", muted: "#5b625d", accent: "#0f8a6c", accentInk: "#ffffff" },
+  // The season: pine at night and gold lights. Not red: red stays for errors, even at Christmas.
+  { id: "holiday", name: "Holiday", dark: true, bg: "#0a1411", panel: "#0f1e19", well: "#060d0a", line: "#1c3027", text: "#f4efe3", muted: "#93a69b", accent: "#e6b94f", accentInk: "#1b1403" },
 ];
+
+/** The holiday theme between 1 December and 6 January when `on`, else null. */
+export function seasonalTheme(on: boolean, d = new Date()): string | null {
+  const m = d.getMonth();
+  return on && (m === 11 || (m === 0 && d.getDate() <= 6)) ? "holiday" : null;
+}
 
 export function applyTheme(id: string): Theme {
   const t = THEMES.find((x) => x.id === id) ?? THEMES[0];
@@ -42,6 +50,7 @@ export function applyTheme(id: string): Theme {
   r.setProperty("--accent", t.accent);
   r.setProperty("--accent-ink", t.accentInk);
   document.documentElement.dataset.mode = t.dark ? "dark" : "light";
+  document.documentElement.dataset.theme = t.id;
   invalidateColors();
   return t;
 }

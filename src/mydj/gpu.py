@@ -34,6 +34,7 @@ IDLE_S = 90            # the helper (and its memory) goes after this long with n
 
 _lock = threading.Lock()
 _proc: subprocess.Popen | None = None
+HELPER_THREADS = max(2, (os.cpu_count() or 6) // 3)
 _lines: queue.Queue | None = None
 _failed_songs = 0
 _cpu_only = os.environ.get("MYDJ_GPU", "1") == "0"
@@ -59,13 +60,17 @@ def _reap() -> None:
 
 def _start() -> None:
     global _proc, _lines
-    env = dict(os.environ, MYDJ_GPU_WORKER="1", PYTHONIOENCODING="utf-8")
+    # A third of the cores at most: the set must keep playing while a song is learned.
+    n = str(HELPER_THREADS)
+    env = dict(os.environ, MYDJ_GPU_WORKER="1", PYTHONIOENCODING="utf-8",
+               OMP_NUM_THREADS=n, MKL_NUM_THREADS=n, OPENBLAS_NUM_THREADS=n)
     if _cpu_only:
         env["MYDJ_GPU"] = "0"
     _proc = subprocess.Popen(
         [sys.executable, "-m", "mydj.gpu"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL, env=env, text=True, encoding="utf-8",
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        # Below normal priority: when the CPU is busy, the playing set wins over learning.
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0))
     _lines = queue.Queue()
     proc, lines = _proc, _lines
 
@@ -183,6 +188,11 @@ def beats(mono: np.ndarray) -> tuple[np.ndarray, np.ndarray] | None:
 
 def _serve() -> None:
     """The helper: run jobs until stdin closes. Each model loads the first time it is needed."""
+    try:
+        import torch
+        torch.set_num_threads(HELPER_THREADS)
+    except Exception:  # noqa: BLE001 - no torch: the jobs will say so
+        pass
     for line in sys.stdin:
         parts = line.rstrip("\n").split("\t")
         kind, src, dst = parts if len(parts) == 3 else ("stems", *parts)   # older engines sent two fields

@@ -33,6 +33,22 @@ AHEAD_S = 40.0           # keep this much audio rendered ahead of the play head
 WARMUP_S = 0.5           # limiter context rendered before each chunk
 
 
+def background_priority() -> None:
+    """Run the calling thread below normal priority (Windows): learning songs, judging and other
+    extras must never take the CPU from the thread that keeps the set playing."""
+    if os.name != "nt":
+        return
+    try:
+        import ctypes
+        k = ctypes.windll.kernel32
+        k.SetThreadPriority(k.GetCurrentThread(), -1)     # THREAD_PRIORITY_BELOW_NORMAL
+    except Exception:  # noqa: BLE001
+        pass
+
+
+JUDGE_SLOTS = threading.Semaphore(1)   # one verdict at a time: many at once starved the stream
+
+
 def cache_root() -> Path:
     return Path(os.getenv("LOCALAPPDATA", Path.home())) / "MyDJ" / "live"
 
@@ -134,6 +150,9 @@ class Session:
         self.focus: dict | None = None           # the deck's mood/genre focus: kind, value, mood, from (path)
         self._watch_mtimes: dict[str, float] = {}
         self.judged: dict[int, dict | None] = {}   # transition -> the judge's verdict on its render
+        # Verdicts by what the transition is (songs, move, bars), so adding a song to the set
+        # keeps the scores of the transitions it did not change instead of judging them again.
+        self.verdicts: dict[tuple, dict] = {}
         cache_root().mkdir(parents=True, exist_ok=True)
         # Rendered decks are raw audio (about 60 MB a song) and take seconds to redo:
         # keep only the last day's, so the cache never fills the disk.
@@ -255,6 +274,8 @@ class Session:
     def _learn_loop(self) -> None:
         from .analysis import analyze_file
         from .planner_vocal import load_context
+
+        background_priority()
 
         while True:
             with self.lock:
@@ -414,6 +435,7 @@ class Session:
     def _append_loop(self) -> None:
         from .livemix import build_live_mix
 
+        background_priority()
         while True:
             with self.lock:
                 if not self._append_q or self.mix is None:
@@ -520,11 +542,41 @@ class Session:
             if f not in [v[0] for v in self.deck_files.values()]:
                 f.unlink(missing_ok=True)
                 f.with_suffix(".json").unlink(missing_ok=True)
-        self.judged = {}
+        self._carry_verdicts()
         for i in list(self.deck_files):
             self._judge_ready(i)
 
+    def _upgrade(self) -> None:
+        """Attributes added since this session started (serve.py swapped in live): defaults."""
+        self.__dict__.setdefault("verdicts", {})
+
     # ---- the judge
+
+    @staticmethod
+    def _tr_id(mix, k: int) -> tuple:
+        """What transition k is, independent of where it sits in the set."""
+        tr = mix.transitions[k]
+        p = tr.plan
+        return (mix.decks[tr.a].ta.fingerprint, mix.decks[tr.b].ta.fingerprint, p.technique,
+                int(p.a_start_bar), int(p.b_start_bar), getattr(p, "flavor", ""))
+
+    def _carry_verdicts(self) -> None:
+        """A new set (a song added or moved): keep every verdict whose transition is unchanged,
+        under its new number, and tell the UI. Only new or changed transitions are judged."""
+        with self.lock:
+            mix = self.mix
+            self.judged = {}
+            if mix is None:
+                return
+            carried = []
+            for k in range(len(mix.transitions)):
+                v = self.verdicts.get(self._tr_id(mix, k))
+                if v is not None:
+                    self.judged[k] = v
+                    carried.append((k, v))
+        for k, v in carried:
+            self.out.event("judged", index=k, move=mix.transitions[k].plan.technique, score=v["score"],
+                           grade=v["grade"], verdict=v["verdict"], notes=v["notes"][:3])
 
     def _judge_ready(self, i: int) -> None:
         """Judge every transition whose two decks are now rendered (once each, in the background)."""
@@ -540,6 +592,11 @@ class Session:
             threading.Thread(target=self._judge_one, args=(mix, k, metas), name=f"judge-{k}", daemon=True).start()
 
     def _judge_one(self, mix, k: int, metas: dict) -> None:
+        background_priority()
+        with JUDGE_SLOTS:
+            self._judge_one_now(mix, k, metas)
+
+    def _judge_one_now(self, mix, k: int, metas: dict) -> None:
         from .judge import judge, record
         from .render import SR
 
@@ -561,8 +618,15 @@ class Session:
             v = judge(ys[0], ys[1], w0, tr.t_start, tr.t_end, tech=p.technique, t_drop=p.extra.get("t_drop"),
                       key_distance=p.key_distance)
             with self.lock:
+                self.verdicts[self._tr_id(mix, k)] = v
                 if self.mix is not mix:
-                    return
+                    # The set changed while this ran: the verdict still counts if the same
+                    # transition is in the new set (a song added further along).
+                    now = self.mix
+                    tid = self._tr_id(mix, k)
+                    k = next((j for j in range(len(now.transitions)) if self._tr_id(now, j) == tid), -1) if now else -1
+                    if k < 0:
+                        return
                 self.judged[k] = v
             self.out.event("judged", index=k, move=p.technique, score=v["score"], grade=v["grade"],
                            verdict=v["verdict"], notes=v["notes"][:3])
@@ -805,9 +869,19 @@ def _check_vocals(d, parts) -> None:
         raise RuntimeError(f"{d.ta.title}: the vocal stem is silent, splitting it again")
 
 
+def file_added(path) -> float | None:
+    """When the file arrived on this PC (Unix seconds): its birth time where the OS has it, else
+    ctime. Not the modified time: a download keeps the upload date there."""
+    try:
+        st = os.stat(path)
+        return round(float(getattr(st, "st_birthtime", st.st_ctime)), 0)
+    except OSError:
+        return None
+
+
 def track_info(ta) -> dict:
     return {"path": ta.path, "title": ta.title, "duration": round(ta.duration, 2), "bpm": round(ta.bpm, 1),
-            "key": ta.key, "camelot": ta.camelot_str, "lufs": round(ta.lufs, 1)}
+            "key": ta.key, "camelot": ta.camelot_str, "lufs": round(ta.lufs, 1), "added": file_added(ta.path)}
 
 
 def _lvl(db: float, floor: float = -30.0) -> float:
@@ -882,9 +956,10 @@ def timeline(mix, ctx: dict | None = None, genres: dict | None = None) -> dict:
             "start": round(float(d.g_start), 3), "end": round(float(d.t_last), 3),
             "env": {k: [[round(float(t), 3), round(float(v), 3)] for t, v in pts] for k, pts in d.env.items()},
             "loops": [[round(lp.start, 3), round(lp.end, 3)] for lp in d.loops],
-            "scratches": [[round(pl.start, 3), round(pl.end, 3), pl.kind] for pl in d.platters],
+            "scratches": [[round(pl.start, 3), round(pl.end, 3), pl.kind] for pl in d.platters
+                          if pl.kind not in ("riser", "impact")],          # sounds, not hands on the record
             "echo": round(d.echo[0], 3) if d.echo else None,
-            "remix": [[t, k] for t, k in getattr(d, "remix", [])],
+            "remix": [list(r) for r in getattr(d, "remix", [])],     # [hit time, kind, build start]
             "genre": tags[i][0], "vibe": tags[i][1],
         })
     trans = [{"a": tr.a, "b": tr.b, "start": round(tr.t_start, 3), "end": round(tr.t_end, 3),
@@ -908,7 +983,8 @@ def handle(s: Session, cmd: str, a: dict):
         s.learn_later(files)
         folders = list(a.get("folders", []))
         threading.Thread(target=s.prune_cache, args=(folders, files), daemon=True, name="prune").start()
-        return {"files": files}
+        # When each file arrived, so the library can sort newest first before a song is learned.
+        return {"files": files, "added": {f: file_added(f) for f in files}}
     if cmd == "library.analyze":
         return {"tracks": s.analyze(a["paths"])}
     if cmd == "set.plan":
@@ -980,6 +1056,20 @@ def handle(s: Session, cmd: str, a: dict):
         from .voice import say
 
         return say(a, cache_root())
+    if cmd == "sfx.list":
+        # The soundboard's pads: every sound file in the sounds folder.
+        from .sfx import board
+
+        return board()
+    if cmd == "sfx.decode":
+        from .sfx import decode
+
+        return decode(str(a.get("id") or ""), cache_root())
+    if cmd == "voice.list":
+        # Every online voice for the Settings menu; kept on disk, so it works offline too.
+        from .voice import voices
+
+        return voices(bool(a.get("refresh")))
     if cmd == "update.fetch":
         # The automatic update: fetch and check the newer installer (the app runs it when idle).
         from .selfupdate import fetch_installer
@@ -1017,7 +1107,7 @@ def handle(s: Session, cmd: str, a: dict):
 
 
 # Slow, but must not wait behind song analysis: an announcement is due now.
-OWN_THREAD = {"voice.say", "deck.export", "deck.import", "update.fetch"}   # long file work must not wait behind analysis
+OWN_THREAD = {"voice.say", "voice.list", "sfx.list", "sfx.decode", "deck.export", "deck.import", "update.fetch"}   # long file work must not wait behind analysis
 
 QUICK = {"ping", "player.position", "stream.stop", "stream.start", "set.state", "set.clear", "move.rate"}
 
@@ -1033,6 +1123,7 @@ def reload_engine(s: "Session", force: bool = False) -> list[str]:
     plan and rendered audio; new plans, requests and renders use the new code."""
     import importlib
 
+    reload_self(s)                        # serve.py itself first: it may bring a new reload_engine
     pkg = Path(__file__).parent
     changed = []
     for name in RELOADABLE:
@@ -1055,8 +1146,50 @@ def reload_engine(s: "Session", force: bool = False) -> list[str]:
     return changed
 
 
+def reload_self(s: "Session") -> bool:
+    """serve.py itself changed: load the new source beside the running one and move its
+    functions in, the Session's methods onto the live session's class and the module's
+    functions and constants into this module. The live session keeps every bit of its state
+    (the set, rendered decks, the player stream); a new attribute gets its default from the
+    new class's `_upgrade`. Classes other than Session, and anything mutable, stay as they are."""
+    import importlib.util
+    import types
+
+    f = Path(__file__)
+    try:
+        m = f.stat().st_mtime
+    except OSError:
+        return False
+    last = s.__dict__.setdefault("_self_mtime", m)
+    if m == last:
+        return False
+    s._self_mtime = m
+    spec = importlib.util.spec_from_file_location("mydj._serve_live", f)
+    new = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(new)          # a syntax error raises here and nothing is swapped
+    live_cls = type(s)
+    here = sys.modules[live_cls.__module__].__dict__   # the running module (__main__), not this copy
+    with s.compute:
+        for name, val in vars(new.Session).items():
+            if isinstance(val, (types.FunctionType, staticmethod, classmethod, property)):
+                setattr(live_cls, name, val)
+        for name, val in vars(new).items():
+            if name.startswith("__") or name in ("Session", "Out", "main", "_private_stdio"):
+                continue
+            if isinstance(val, types.FunctionType) and val.__module__ == new.__name__:
+                here[name] = val
+            elif name.isupper() and isinstance(val, (int, float, str, tuple, frozenset, set)):
+                here[name] = val
+        up = getattr(live_cls, "_upgrade", None)
+        if up is not None:
+            up(s)
+    s.out.event("engine_reloaded", modules=["serve"])
+    return True
+
+
 def _watch(s: "Session") -> None:
     reload_engine(s)                      # records the start state
+    s.__dict__.setdefault("_self_mtime", Path(__file__).stat().st_mtime)
     while True:
         time.sleep(3.0)
         try:
