@@ -714,6 +714,18 @@ def _echo_tail(d: Deck, start: int, y: np.ndarray) -> tuple[int, np.ndarray] | N
         n = wet.shape[1]
         wet *= np.linspace(1.0, 0.0, n) ** 2
         return start + c, wet.astype(np.float32)
+    if kind == "freeze":
+        # Reverb freeze: the last beat blooms into a long hall (two passes, about 3 s) that hangs
+        # over the next song's first bars, its low end out so the new kick stays clean.
+        f32 = src.astype(np.float32)
+        wet = _reverb(f32)
+        wet = _reverb2(wet, 0.7).astype(np.float64)
+        wet = sosfilt(butter(2, 160, "high", fs=SR, output="sos"), wet, axis=-1)[:, src.shape[1]:]
+        ref = float(np.sqrt(np.mean(src ** 2))) + 1e-9
+        pk = float(np.sqrt(np.mean(wet[:, :D] ** 2))) + 1e-9
+        wet *= 0.55 * ref / pk
+        wet *= np.linspace(1.0, 0.0, wet.shape[1]) ** 1.6
+        return start + c, wet.astype(np.float32)
     repeats, fb, f0, f_step = (8, 0.55, 300.0, 1.5) if kind == "out" else (3, 0.42, 500.0, 1.6)
     tail = np.zeros((2, D * (repeats + 1) + src.shape[1]))
     for k in range(1, repeats + 1):
@@ -977,6 +989,13 @@ def _render_platter(pl: Platter, inst_src: np.ndarray, vox_src: np.ndarray | Non
         # src carries the boom's pitch (Hz) for this kind: the song's root note, down low.
         y = impact(pl.dur, pl.gain, f_end=pl.src or 45.0, seed=int(pl.start * 1000) & 0xFFFF)
         return int(round(pl.start * SR)), y, np.zeros_like(y)
+    if pl.kind == "throw":
+        # The repeats go on the instrumental: they are an effect, not a voice that has to wait its turn.
+        y = _throw(pl, vox_src if (pl.stems == "vox" and vox_src is not None) else inst_src)
+        return int(round(pl.start * SR)), y, np.zeros_like(y)
+    if pl.kind == "reverse":
+        y = _reverse_swell(pl, inst_src + (vox_src if vox_src is not None else 0))
+        return int(round(pl.start * SR)), y, np.zeros_like(y)
     n = int(round(pl.dur * SR))
     pos, g = platter_curve(pl, n)
     idx = np.clip(pos * SR, 1, inst_src.shape[1] - 3)
@@ -1010,6 +1029,72 @@ def _render_platter(pl: Platter, inst_src: np.ndarray, vox_src: np.ndarray | Non
         inst = np.concatenate([inst, np.zeros((2, wet.shape[1] - n), np.float32)], axis=1) + wet
         vox = np.concatenate([vox, np.zeros((2, wet.shape[1] - n), np.float32)], axis=1)
     return int(round(pl.start * SR)), inst, vox
+
+
+def _reverb2(wet: np.ndarray, k: float) -> np.ndarray:
+    """A reverb's output through the hall once more (k of it) on top of itself: a longer bloom."""
+    more = _reverb((wet * k).astype(np.float32))
+    return more + np.pad(wet, ((0, 0), (0, more.shape[1] - wet.shape[1])))
+
+
+def _throw(pl: Platter, x: np.ndarray) -> np.ndarray:
+    """Echo throw: one word (amp seconds from src) thrown into a delay, the way a DJ sends the
+    last word of a line to the echo as the track leaves. The dry word is not here (the deck plays
+    it); only the repeats, one every `beat` global seconds, each quieter, thinner and further to
+    one side than the last, ping-ponging left and right. Starts at pl.start (the word's start)."""
+    i0 = int(round(pl.src * SR))
+    w = max(int(0.08 * SR), int(round(pl.amp * SR)))
+    word = x[:, max(0, i0):min(x.shape[1], i0 + w)].astype(np.float64)
+    if word.shape[1] < 64:
+        return np.zeros((2, int(pl.dur * SR)), np.float32)
+    f = min(int(0.006 * SR), word.shape[1] // 4)
+    word[:, :f] *= np.linspace(0, 1, f)
+    word[:, -4 * f:] *= np.linspace(1, 0, 4 * f)
+    mono = word.mean(axis=0)
+    D = int(round(pl.beat * SR))
+    n = max(int(round(pl.dur * SR)), D * 6 + word.shape[1])
+    out = np.zeros((2, n))
+    fb = 0.58
+    for k in range(1, 7):
+        rep = sosfilt(butter(2, min(350.0 * 1.45 ** k, 6000.0), "high", fs=SR, output="sos"), mono)
+        rep = sosfilt(butter(2, max(9000.0 / 1.25 ** k, 2500.0), "low", fs=SR, output="sos"), rep)
+        pan = 0.5 + (0.32 if k % 2 else -0.32) * min(1.0, 0.4 + 0.2 * k)
+        pos = k * D
+        if pos >= n:
+            break
+        m = min(rep.shape[0], n - pos)
+        g = pl.gain * fb ** k
+        out[0, pos:pos + m] += rep[:m] * g * np.sqrt(2 * (1 - pan))
+        out[1, pos:pos + m] += rep[:m] * g * np.sqrt(2 * pan)
+    # A little room on the repeats, so they hang in the air instead of ticking.
+    wet = sosfilt(butter(2, 400, "high", fs=SR, output="sos"), _reverb(out.astype(np.float32)).astype(np.float64), axis=-1)
+    out = np.pad(out, ((0, 0), (0, wet.shape[1] - n))) + 0.25 * wet
+    return out.astype(np.float32)
+
+
+def _reverse_swell(pl: Platter, x: np.ndarray) -> np.ndarray:
+    """Reverse reverb: the next song's first hit (src, track seconds) played backwards through a
+    reverb, so its own sound swells up out of nothing and ends exactly where the hit lands
+    (pl.start + pl.dur). Made from the song itself, not a synth sweep."""
+    n = int(round(pl.dur * SR))
+    i0 = int(round(pl.src * SR))
+    k = max(int(0.12 * SR), int(round(pl.beat * SR)))
+    seg = x[:, max(0, i0):min(x.shape[1], i0 + k)].astype(np.float32)
+    if seg.shape[1] < 64 or n < 64:
+        return np.zeros((2, max(n, 1)), np.float32)
+    seg = seg * np.hanning(2 * seg.shape[1])[seg.shape[1]:].astype(np.float32)
+    wet = _reverb(np.ascontiguousarray(seg[:, ::-1]))           # reverb of the reversed hit...
+    wet = _reverb2(wet, 0.6)                                     # ...twice over: a longer, denser bloom
+    sw = np.ascontiguousarray(wet[:, ::-1]).astype(np.float64)   # ...reversed again: it swells into the hit
+    sw = sw[:, -n:] if sw.shape[1] >= n else np.pad(sw, ((0, 0), (n - sw.shape[1], 0)))
+    sw = sosfilt(butter(2, 180, "high", fs=SR, output="sos"), sw, axis=-1)
+    sw *= np.linspace(0.0, 1.0, n) ** 1.5                        # rises fastest at the end
+    pk = float(np.sqrt(np.mean(sw[:, -max(1, n // 8):] ** 2))) + 1e-9
+    ref = float(np.sqrt(np.mean(seg.astype(np.float64) ** 2))) + 1e-9
+    sw *= pl.gain * ref / pk                                     # its loudest end sits at the hit's level times gain
+    f = int(0.004 * SR)
+    sw[:, -f:] *= np.linspace(1, 0, f)
+    return sw.astype(np.float32)
 
 
 def riser(dur: float, level: float, seed: int = 0) -> np.ndarray:

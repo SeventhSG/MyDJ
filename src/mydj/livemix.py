@@ -40,7 +40,7 @@ from .tricks import MAX_LOOP_STRETCH, MAX_VOCAL_LOOP_STRETCH, _bar_len, _loop_un
 TAIL = 0.06              # an outgoing beat cut on the drop rings on this long, fading (no hole)
 PRE = 0.03               # an incoming song starts this early, so its first kick is already rising
 MAX_HOLD = 0.04          # most a song is held off its own tempo at a transition
-LOOPS = ("loop_roll", "vocal_over_loop", "bend")   # loops are seasoning: rationed together
+LOOPS = ("loop_roll", "vocal_over_loop", "bend", "stutter_in", "gate_chop")   # loops are seasoning: rationed together
 MAX_BEND = 0.10          # most a looped bar is slowed toward the next song (subtle, pitch-fader range; big bends sound bad)
 MAX_BEND_UP = 0.0       # no speed-up bends: they sounded bad in listening tests
 # Loop passes a bend can use: (beats of A per beat of B, A beats per pass, B bars per pass).
@@ -48,18 +48,19 @@ MAX_BEND_UP = 0.0       # no speed-up bends: they sounded bad in listening tests
 # speed-up); 3:2 and 2:3 loop six or eight beats of A that already last one or three of
 # B's bars, for pairs too far apart to bend (140 into 90 BPM).
 BEND_UNITS = ((1.0, 4, 1), (1.0, 8, 2), (2.0, 8, 1), (0.5, 4, 2), (1.5, 6, 1), (2.0 / 3.0, 8, 3))
-HANDS = ("spinback", "brake", "scratch_in")                # turntable moves: rationed together
+HANDS = ("spinback", "brake", "scratch_in", "scratch_out")                # turntable moves: rationed together
 OFF_SCORE = -10.0        # a move whose base score is at or below this is switched off for the mood
 # Score change per move where the set switches genre.
 GENRE_SWITCH = {"filter_swap": 1.0, "blend": -0.5, "mashup": -5.0,
                 "lyric_loop": -1.5, "vocal_over_loop": -1.5, "loop_roll": 0.5, "roll_drop": 1.0,
                 "drums_in": 0.5, "trade": -1.0, "drum_bridge": 1.0, "acapella_drop": 1.0,
                 "ease": 0.5, "bass_swap": -1.0, "filter_out": 0.5}
-SOFT_EXITS = ("ease", "filter_out", "fade")
+SOFT_EXITS = ("ease", "filter_out", "fade", "freeze_wash")
 FRESH = 1.0             # credit for a real move not heard in the last eight handovers
 SOFT_TWICE = 2.5        # score off a soft handover right after another one
 SHOWPIECES = ("lyric_loop", "roll_drop", "bend", "vocal_over_loop", "loop_roll", "mashup", "trade", "bass_swap",
-              "drums_in", "acapella_drop", "filter_swap")
+              "drums_in", "acapella_drop", "filter_swap",
+              "drop_swap", "vocal_throw", "reverse_in", "stutter_in", "gate_chop", "scratch_out", "double_drop", "juggle", "ride")
 EXIT_STOP_DB = -26.0     # A's exit bar has a stop in it (quietest half beat, no voice): no soft exit
 DIP_DB = 4.0            # A's exit bar this much below the bar before it: no soft exit there
 MATCH_JUMP = 1.5         # A's chorus straight into B's chorus or drop, on a pair that fits
@@ -74,7 +75,10 @@ EASE_CREEP = True        # ease: B's last two lead-in beats creep in quietly und
 GENRE_OF: dict[str, str] = {}         # song path -> its genre tag, set for each plan
 VOX_WAIT_MAX = 6.0                    # longest B's voice may stay held back after B comes in (s)
 # Club tricks a soft song (a ballad, a chill track) should not get when anything smoother works.
-HARD_MOVES = ("roll_drop", "trade", "lyric_loop", "loop_roll", "echo_cut", "cut", "acapella_drop")
+HARD_MOVES = ("roll_drop", "trade", "lyric_loop", "loop_roll", "echo_cut", "cut", "acapella_drop",
+              "drop_swap", "stutter_in", "gate_chop", "scratch_out", "juggle")
+HARMONIC_W = 5.0         # running order: points per unit of djprior.harmonic_cost (probe: 1 -> 3 -> 6 took clashes 44% -> 34% -> 33%)
+LEARNED_W = 2.0          # running order: points per log-odds of "a real DJ plays this next"
 GENRE_STEP = 12.0        # running-order cost of one genre change (keeps genres together in blocks)
 BANG_DB = 4.0            # a bar this much louder than the two before it is a "bang": the song's first big hit
 
@@ -91,8 +95,10 @@ def bang(t, d: int) -> float:
     pb = float(np.mean(b[max(0, d - 2):d]))
     return max(0.0, e[d] - pe, 0.7 * (b[d] - pb))
 SYNCED = ("blend", "mashup", "filter_swap", "loop_roll", "vocal_over_loop", "lyric_loop", "scratch_in",
-          "drums_in", "trade", "drum_bridge", "bass_swap")  # on a shared beat
-BLENDS = ("blend", "mashup", "filter_swap", "drums_in", "trade", "drum_bridge", "bass_swap")   # B starts under A, drop on A's exit bar
+          "drums_in", "trade", "drum_bridge", "bass_swap",
+          "ride", "double_drop", "juggle")  # on a shared beat
+BLENDS = ("blend", "mashup", "filter_swap", "drums_in", "trade", "drum_bridge", "bass_swap",
+          "ride", "double_drop", "juggle")   # B starts under A, drop on A's exit bar
 # Smooth in, smooth out (listening, 2026-12-08: "pretty direct, rough; heavy, but with some smoothness").
 # B still lands at full level on the one; what changes is the way in and the way out:
 #   swell  beats of B's own lead-in that rise under the trick (only where the trick already runs
@@ -110,17 +116,29 @@ RISER_EVERY = 2          # at most one riser in this many transitions: a build, 
 def junction(a, b) -> dict:
     """Shared tempo for the A to B transition. ra/rb: playback rates of A and B there."""
     r, _ = tempo_relation(a, b)
-    # B always plays at its own speed (a solo song never warps; a glide while nothing else plays
-    # sounded strange, user 2026-12-08). Only A bends to B's tempo, on its way out.
+    # A bends to B's tempo on its way out. A pair further apart than A alone may go (MAX_HOLD)
+    # meets in the middle, the way DJs pitch both records (91% of the mined handovers sit within
+    # 4%): A moves half the gap, B starts half the gap off its own tempo and drifts home slowly
+    # (B_DRIFT_S) once A is gone. Ozan OK'd B moving, 2026-12-13 (a fast solo glide sounded
+    # strange on 2026-12-08, so the drift is slow).
     T = b.bpm * r
-    ra, rb = T / a.bpm, 1.0
-    locked = max(abs(ra - 1), abs(rb - 1)) <= MAX_HOLD
+    gap = T / a.bpm
+    ra, rb = gap, 1.0
+    locked = abs(ra - 1) <= MAX_HOLD
+    if not locked and abs(gap - 1) <= SPLIT_MAX:
+        ra = math.sqrt(gap)
+        rb = 1.0 / ra
+        locked = True
     if not locked:
         ra = rb = 1.0
     return {"r": r, "ra": ra, "rb": rb, "locked": locked}
 
 
 HOME_S = 8.0    # seconds the outgoing song takes to glide to the next song's tempo
+RIDE_GLIDE_S = 22.0      # longest glide, for a tempo ride
+SPLIT_MAX = 0.08         # a gap up to this is split between A and B (each moves about half)
+B_DRIFT_S = 30.0         # B drifts back to its own tempo this slowly after a split
+RIDE_MAX = 0.09          # tempo ride: most A rides its tempo toward B's for a real blend
 
 
 def tempo_map(ta, rate_in: float, rate_out: float, ramp0: float, ramp1: float,
@@ -132,14 +150,18 @@ def tempo_map(ta, rate_in: float, rate_out: float, ramp0: float, ramp1: float,
     pts = np.unique(np.concatenate([[0.0], np.asarray(ta.beats, float), [ta.duration]]))
     pts = pts[(pts >= 0) & (pts <= ta.duration)]
     mid = 0.5 * (pts[1:] + pts[:-1])
-    if ramp1 - ramp0 > 2 * HOME_S and (abs(rate_in - 1) > 1e-6 or abs(rate_out - 1) > 1e-6):
+    # A tempo ride (more than MAX_HOLD away) glides slower, the way a DJ rides the pitch fader
+    # over a few phrases: 8 s per 4%, at most RIDE_GLIDE_S.
+    home_up = B_DRIFT_S if abs(rate_in - 1) > 1e-6 else HOME_S      # B drifting home after a split
+    home_dn = min(RIDE_GLIDE_S, HOME_S * max(1.0, abs(rate_out - 1) / MAX_HOLD))
+    if ramp1 - ramp0 > home_up + home_dn and (abs(rate_in - 1) > 1e-6 or abs(rate_out - 1) > 1e-6):
         # Back to the song's own tempo soon after it lands, untouched through the middle (no
         # time-stretch there: cleaner, and most of the render time saved), and away from it
         # again only on the way into the next mix.
-        up = np.clip((mid - ramp0) / HOME_S, 0.0, 1.0)
-        down = np.clip((ramp1 - mid) / HOME_S, 0.0, 1.0)
-        rate = np.where(mid < ramp0 + HOME_S, rate_in + (1.0 - rate_in) * up,
-                        np.where(mid > ramp1 - HOME_S, rate_out + (1.0 - rate_out) * down, 1.0))
+        up = np.clip((mid - ramp0) / home_up, 0.0, 1.0)
+        down = np.clip((ramp1 - mid) / home_dn, 0.0, 1.0)
+        rate = np.where(mid < ramp0 + home_up, rate_in + (1.0 - rate_in) * up,
+                        np.where(mid > ramp1 - home_dn, rate_out + (1.0 - rate_out) * down, 1.0))
     elif ramp1 > ramp0:
         w = np.clip((mid - ramp0) / (ramp1 - ramp0), 0.0, 1.0)
         rate = rate_in + (rate_out - rate_in) * w
@@ -253,6 +275,9 @@ def plan_move(a: TrackContext, b: TrackContext, history: list[TransitionPlan], J
             pen -= mood.repeat_pen
         if tech in SOFT_EXITS:
             pen -= 1.5 * sum(u in SOFT_EXITS for u in recent)   # smooth exits share one ration
+        from .djmoves import GIMMICK_EVERY, GIMMICKS
+        if tech in GIMMICKS and any(u in GIMMICKS for u in used[-(GIMMICK_EVERY - 1):]):
+            pen -= 9.0                                          # real DJs: effects are 0.2% of handovers
         return pen
 
     def drop_bonus(d: int, label: str) -> tuple[float, str]:
@@ -308,6 +333,18 @@ def plan_move(a: TrackContext, b: TrackContext, history: list[TransitionPlan], J
             drops = solid
 
     cands: list[TransitionPlan] = []
+    # One vibe: a soft song (ballad, chill) next to a loud one is no pair for a long overlap
+    # (Ozan, 2026-12-13: bass swaps "not matching the moods", a double drop "just not a good pair").
+    from .mood import soft as _soft
+    vibe_ok = bool(_soft(ta, vmA, GENRE_OF.get(ta.path, ""))) == bool(_soft(tb, vmB, GENRE_OF.get(tb.path, "")))
+    # Tempo ride (djmoves): a pair a little too far apart to hold (MAX_HOLD) but within RIDE_MAX:
+    # A rides its tempo over to B's on its way out, and the two get a real blend.
+    ride_ra = None
+    if (not locked and not loose and fit.key_rel in ("same", "relative", "adjacent", "boost") and abs(r - 1.0) < 1e-6
+            and BASE.get("ride", OFF_SCORE) > OFF_SCORE):
+        _x = tb.bpm * r / ta.bpm
+        if MAX_HOLD < abs(_x - 1) <= RIDE_MAX:
+            ride_ra = _x
     n_fade = fit_bars(mood.fade_s, 240.0 / max(60.0, ta.bpm), most=max(1, mood.fade_bars))
     tempo_why = (f"both held at {ta.bpm * ra:.1f} BPM for the mix (A {100 * (ra - 1):+.1f}%, "
                  f"B {100 * (rb - 1):+.1f}%), each drifts back slowly while it plays alone"
@@ -371,13 +408,25 @@ def plan_move(a: TrackContext, b: TrackContext, history: list[TransitionPlan], J
         # house, afro and long pop blends run; every other blend keeps the mood's length.
         lengths = [(L0, ("blend", "mashup", "filter_swap", "drums_in", "trade", "drum_bridge")
                     + (("bass_swap",) if L0 >= 8 else ()))]
+        # A pair held back only by its keys (tempos lock): a short EQ swap, as DJs do (compat.SHORT_EQ).
+        from .compat import SHORT_EQ, SHORT_EQ_BARS, TEMPO_PERFECT as _TP
+        if fit.grade == "poor" and fit.tempo_gap <= _TP and fit.tempo_k == 1.0 and L0 > SHORT_EQ_BARS:
+            lengths.append((SHORT_EQ_BARS, SHORT_EQ))
         if fit.grade == "perfect" and BASE.get("bass_swap", OFF_SCORE) > OFF_SCORE:
             for Lx in (16, 8):
                 if Lx > L0 and Lx * _bar_len(ta, s - 1) / ra <= BASS_SWAP_MAX_S:
                     lengths.append((Lx, ("bass_swap",)))
                     break
         for L, techs in lengths:
-            if locked and not loose and s - L >= nA * min(0.4, mood.play_from - 0.05):
+            if not locked:
+                if ride_ra is None or (L, techs) != lengths[0]:
+                    continue
+                techs = ("ride",)
+                # Ride into what real DJs do most (40% of the mined handovers, about 18 s): a
+                # phrase-long bass swap, 8 bars where they fit the mood's time.
+                if L < 8 and 8 * _bar_len(ta, s - 1) <= max(blend_max_s, 18.0):
+                    L = 8
+            if not loose and s - L >= nA * min(0.4, mood.play_from - 0.05):
                 a0 = s - L
                 nb = int(round(L / r))
                 for d, lab in list(drops.items()) + [(nb, "intro")]:
@@ -462,6 +511,10 @@ def plan_move(a: TrackContext, b: TrackContext, history: list[TransitionPlan], J
                             if kd >= 3:
                                 sc -= 2.0
                         elif tech == "bass_swap":
+                            # Two basslines to swap: both songs need one there (Ozan: "songs without bass").
+                            if (not vibe_ok or float(np.min(ta.bar_bass_db[a0:s])) < -10.0
+                                    or float(np.min(np.asarray(tb.bar_bass_db)[np.clip(np.arange(b0 + L // 2, d + 2), 0, len(tb.bar_bass_db) - 1)])) < -10.0):
+                                continue
                             why.append(f"{L}-bar bass swap: B rides in under A without its bass, the basslines "
                                        "swap on the middle phrase line, then A bows out")
                             if act_a < 0.3:
@@ -480,6 +533,22 @@ def plan_move(a: TrackContext, b: TrackContext, history: list[TransitionPlan], J
                                 why.append("A is mostly instrumental here, so the two beats can ride together")
                             if kd >= 3:
                                 sc -= 2.0
+                        elif tech == "ride":
+                            if not (_regular(ta, a0, s, tol=0.01) and _regular(tb, b0, d, tol=0.01)):
+                                continue    # a ride needs tight grids on both sides, or the beats rub
+                            if float(np.min(be)) < -10.0 or float(np.min(ae)) < -10.0:
+                                continue    # a quiet bar in the blend: the ride sagged (11-14 dB in tests)
+                            if fb is not None and 1 <= d <= len(fb) and fb[d - 1] < EXIT_STOP_DB:
+                                continue    # B stops for a beat before its drop while A fades: a hole (Teen Spirit, -40 dB)
+                            sc -= 5 * abs(ride_ra - 1)
+                            why.append(f"tempo ride: A rides its tempo {100 * (ride_ra - 1):+.1f}% over to B's on its way "
+                                       f"out, then a {L}-bar blend, bass swapped on the middle bar line")
+                            if act_a < 0.3:
+                                sc += 1.0
+                            if kd >= 3:
+                                sc -= 2.0
+                            if act_b > 0.6:
+                                sc -= 2.0
                         else:
                             sc += 1.0
                             why.append("mashup: A's beat drops out and A's rapper finishes over B's beat")
@@ -496,7 +565,8 @@ def plan_move(a: TrackContext, b: TrackContext, history: list[TransitionPlan], J
                         cands.append(TransitionPlan(
                             tech, a0, b0, L, r, round(hold * 100, 1), kd, round(sc, 2), why + [tempo_why],
                             entry_label=lab, acapella=(tech == "mashup"), a_vox_end=pe, b_vox_on=von,
-                            extra={"drop": d, "bang": bang(tb, d) >= BANG_DB}))
+                            extra={"drop": d, "bang": bang(tb, d) >= BANG_DB,
+                                   **({"ride": round(ride_ra, 5)} if tech == "ride" else {})}))
 
         # ---- loops and echo: A stops at bar s.
         t_L = float(ta.downbeats[s])
@@ -513,6 +583,16 @@ def plan_move(a: TrackContext, b: TrackContext, history: list[TransitionPlan], J
             return not lead or float(np.mean(lead)) < -9.0
 
         stop_ok, a_end, a_fade = _a_stop(vmA, t_L, beatA)
+        if (locked or ride_ra) and not loose:
+            from . import djmoves
+            from .levels import inst_bars as _inst_bars
+            cands.extend(djmoves.synced_cands(dict(ride=None if locked else ride_ra, switch=switch, style_a=sa, vibe_ok=vibe_ok,
+                style_b=sb, inst=_inst_bars,
+                BASE=BASE, s=s, ta=ta, tb=tb, vmA=vmA, vmB=vmB, st_a=st_a, st_b=st_b, r=r, regular=_regular,
+                fit=fit, bar_a=bar_a, drops=drops, drop_bonus=drop_bonus, exit_sc=exit_sc, exit_why=exit_why,
+                variety=variety, hold=hold, kd=kd, a_end=a_end, a_fade=a_fade, tempo_why=tempo_why, quiet=quiet, lb=lb,
+                b_on_at=lambda dd: _b_verse_on(vmB, startsB, float(tb.downbeats[dd]),
+                                               float(tb.downbeats[dd]) + 2 * _bar_len(tb, dd), tb.duration))))
         a_steady = _regular(ta, max(0, s - 4), s)      # A's grid holds where a loop would be cut from it
         a_tight = a_steady and _regular(ta, max(0, s - 2), s, tol=0.008)   # rolls repeat a bar many times: stricter
         stutter_ok = (phrase_end_in(vmA, t_L - 2 * beatA, t_L + 0.12) is not None
@@ -667,6 +747,15 @@ def plan_move(a: TrackContext, b: TrackContext, history: list[TransitionPlan], J
                     cands.append(TransitionPlan(
                         tech, s, d, 0, r, 0.0, kd, round(sc, 2), [exit_why, what, dwhy, tempo_why],
                         entry_label=lab, a_vox_end=a_end, b_vox_on=b_on, a_vox_fade=a_fade, flavor=tech))
+            if stop_ok:
+                from . import djmoves
+                cands.extend(djmoves.solo_cands(dict(
+                    BASE=BASE, s=s, d=d, lab=lab, ta=ta, tb=tb, vmA=vmA, vmB=vmB, st_a=st_a, st_b=st_b, beatA=beatA,
+                    bar_a=bar_a, t_L=t_L, hit=bang(tb, d) >= BANG_DB, exit_sc=exit_sc, dsc=dsc, b_sc=b_sc, a_end=a_end,
+                    b_on=b_on, a_fade=a_fade, r=r, kd=kd, exit_why=exit_why, dwhy=dwhy, tempo_why=tempo_why,
+                    variety=variety, b_loud=b_loud, b_lands=b_lands, a_beat=a_beat, a_tight=a_tight, mood=mood.name,
+                    words_a=a.words, regular=_regular, locked=locked, quiet=quiet, lb=lb,
+                    a_section_end=s in a_bounds or st_a.ends_section(s))))
             # scratch_in: A's last bar has no voice; B's first word is scratched over it.
             if (BASE["scratch_in"] > OFF_SCORE and locked and not loose and a_steady and b_steady and a_quiet_bar
                     and b_stab is not None and b_stab[0] == d):
@@ -743,7 +832,7 @@ def plan_move(a: TrackContext, b: TrackContext, history: list[TransitionPlan], J
     for p in cands:
         # No soft exit out of a dip: when A's own level already falls into the exit bar (a breath
         # at a chorus end), easing it down on top leaves a hole (v14: 25 dB, Not You Too).
-        if p.technique in ("ease", "filter_out"):
+        if p.technique in ("ease", "filter_out", "freeze_wash"):
             xs = int(p.a_start_bar)
             stop = fa is not None and 1 <= xs <= len(fa) and fa[xs - 1] < EXIT_STOP_DB
             if stop or (2 <= xs <= len(ta.bar_energy_db)
@@ -791,7 +880,12 @@ def plan_move(a: TrackContext, b: TrackContext, history: list[TransitionPlan], J
         if p.b_vox_on is not None and not _near(startsB, p.b_vox_on, 0.4):
             p.score -= 3.0
             p.reasons.append("(B's rapper would come in partway through a verse)")
-    best = max(cands, key=lambda p: p.score)
+    # Real DJs (tools/mixlearn): keep the set's mix of handover kinds near what DJs of the genre
+    # use, and do not let one move win every near tie (Ozan, 2026-12-12: "it got repetitive").
+    from . import djprior
+    djprior.nudge_moves(cands, used, GENRE_OF.get(ta.path, ""), GENRE_OF.get(tb.path, ""))
+    best = djprior.pick(cands, seed=f"{ta.fingerprint}:{tb.fingerprint}:{len(history)}:{mood.name}",
+                        prev=used[-1] if used else None)
     if DEBUG_CANDS is not None:                  # tools: see what the planner weighed
         DEBUG_CANDS.append(sorted(cands, key=lambda p: -p.score))
     best.reasons.append(f"keys {ta.camelot_str} -> {tb.camelot_str}, Camelot distance {kd}")
@@ -1190,9 +1284,23 @@ def plan_order(tracks, ctx, mood_name: str = "normal", log=print, genres: list[s
             if i != j:
                 fitc[i, j] = FIT_COST[fit_match(tracks[i], tracks[j], genres[i], genres[j]).grade]
 
+    # Key and tempo always count (Ozan, 2026-12-12), plus what real DJs play next (tools/mixlearn):
+    # the learned log-odds, centred per song so only the comparison between next songs matters.
+    from . import djprior
+    djc = np.zeros((n, n))
+    sc = np.zeros((n, n))
+    for i in range(n):
+        for j in range(n):
+            if i != j:
+                djc[i, j] = HARMONIC_W * djprior.harmonic_cost(tracks[i], tracks[j])
+                sc[i, j] = djprior.order_score(tracks[i], tracks[j], energy[i], energy[j])
+    for i in range(n):
+        others = [j for j in range(n) if j != i]
+        djc[i, others] -= LEARNED_W * (sc[i, others] - sc[i, others].mean())
+
     def step(i: int, j: int) -> float:
         sw = _switch(genres, i, j)
-        c = cost[i, j] + fitc[i, j] + (GENRE_STEP * GAP_SHARE[genre_gap(*sw)] if sw else 0.0)
+        c = cost[i, j] + fitc[i, j] + djc[i, j] + (GENRE_STEP * GAP_SHARE[genre_gap(*sw)] if sw else 0.0)
         if arc == "steady":
             c += 1.5 * abs(energy[i] - energy[j])
         return c
@@ -1236,11 +1344,46 @@ def plan_order(tracks, ctx, mood_name: str = "normal", log=print, genres: list[s
             sub = plan_order([tracks[k] for k in ix], [ctx[k] for k in ix], mood_name, log=lambda *_: None)
             order += [ix[k] for k in sub]
     else:
-        from .planner import order_set
-        order = order_set(tracks)
+        order = _order_big(n, step, pos_cost)
     good = sum(q[order[k], order[k + 1]] > 0 for k in range(n - 1))
     log(f"order for mood {mood_name}: {good} of {n - 1} transitions score well, energy "
         + " ".join(f"{energy[i]:+.1f}" for i in order))
+    return order
+
+
+def _order_big(n: int, step, pos_cost, budget_s: float = 4.0) -> list[int]:
+    """Running order for a set too big for the exact search: greedy, then 2-opt on the full cost
+    (moves, fit, key and tempo, genre, the mood's energy shape), within a time budget."""
+    import time
+
+    C = np.array([[step(i, j) if i != j else 0.0 for j in range(n)] for i in range(n)])
+    P = np.array([[pos_cost(k, j) for k in range(n)] for j in range(n)])    # P[song, position]
+    ks = np.arange(n)
+
+    def total(o) -> float:
+        o = np.asarray(o)
+        return float(C[o[:-1], o[1:]].sum() + P[o, ks].sum())
+
+    first = int(np.argmin(P[:, 0]))
+    order, left = [first], set(range(n)) - {first}
+    while left:
+        k = len(order)
+        nxt = min(left, key=lambda j: C[order[-1], j] + P[j, k])
+        order.append(nxt)
+        left.remove(nxt)
+    best = total(order)
+    t0 = time.time()
+    improved = True
+    while improved and time.time() - t0 < budget_s:
+        improved = False
+        for i in range(1, n - 1):
+            for j in range(i + 1, n):
+                cand = order[:i] + order[i:j + 1][::-1] + order[j + 1:]
+                c = total(cand)
+                if c < best - 1e-9:
+                    order, best, improved = cand, c, True
+            if time.time() - t0 >= budget_s:
+                break
     return order
 
 
@@ -1326,7 +1469,9 @@ def build_live_mix(tracks, ctx, mood_name: str = "normal", reuse: dict | None = 
                                 "as B comes in" + (" on its first full bar" if d0 else " at its top")],
                                a_vox_end=last, flavor="fade")
             J[i] = {"r": 1.0, "ra": 1.0, "rb": 1.0, "locked": False}
-        if p.technique not in SYNCED or p.extra.get("under") == "a":
+        if p.extra.get("ride"):
+            J[i] = {**J[i], "ra": float(p.extra["ride"]), "rb": 1.0, "locked": True}
+        if (p.technique not in SYNCED and not p.extra.get("synced")) or p.extra.get("under") == "a":
             # Nothing plays on a shared beat: A keeps whatever tempo it is at (no drift before it
             # leaves) and B starts at its own.
             if J[i]["locked"]:
@@ -1604,6 +1749,12 @@ def attach(A, b, p: TransitionPlan, vmB, vmA, b_rate_in, b_rate_out, b_ramp, J):
         tm = float(A.to_global(a.downbeats[a0 + k_sw]))
         hb = 0.5 * span / (4 * L)
         A.in_end = float(a.downbeats[a0 + L]) + 0.01
+        if tech in ("double_drop", "juggle"):
+            from .djmoves import attach_blend
+            attach_blend(A, bd, b, p, vmA, vmB, G0, G1, tm, hb)
+            return bd, G0, G1
+        if tech == "ride":
+            tech = "bass_swap" if L >= 8 else "blend"      # A already rode to B's tempo: a plain blend now
         if tech == "drums_in":
             # B's drums alone ride under A (kick light, no voice), then everything of B lands on
             # the one while A's bass goes and A leaves over one beat.
@@ -1724,6 +1875,10 @@ def attach(A, b, p: TransitionPlan, vmB, vmA, b_rate_in, b_rate_out, b_ramp, J):
     bar_a_g = t_L - float(A.to_global(a.downbeats[s - 1]))
     A.in_end = src1 + 0.01
     beat_b_g = 60.0 / (b.bpm * b_rate_in)
+
+    from .djmoves import SOLO, attach_solo
+    if tech in SOLO:
+        return attach_solo(A, b, p, vmA, vmB, make_b, t_L, src1, bar_a_g, beat_b_g)
 
     if tech in ("cut", "echo_cut"):
         # A plays its phrase to the bar line and stops; B's drop lands exactly there, at full level

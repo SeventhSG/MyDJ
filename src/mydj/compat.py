@@ -32,18 +32,24 @@ TEMPO_PERFECT = 0.04
 TEMPO_GOOD = 0.08
 
 # Moves that layer A's and B's music (melody, chords or voice over the other's harmony).
-HARMONIC = ("blend", "mashup", "trade", "vocal_over_loop", "bass_swap", "filter_swap")
+HARMONIC = ("blend", "mashup", "trade", "vocal_over_loop", "bass_swap", "filter_swap", "double_drop")
 # Moves that need the beats to agree (B's beat under A's, or a loop retimed to B's bar).
 BEATS = ("blend", "mashup", "trade", "drums_in", "filter_swap", "bass_swap", "loop_roll", "vocal_over_loop",
-         "drum_bridge")
+         "drum_bridge", "ride", "double_drop", "juggle")
 # Showpieces: only for pairs that really fit.
 # Loops that play in A's own time, with B only dropping after them (nothing of the two songs
 # plays on top of each other): a pair a little apart in tempo can still take them.
 IN_A_TIME: tuple[str, ...] = ()   # v14 tried lyric_loop and loop_roll here: a 310 ms flam on a 9% pair
 NEAR_TEMPO = 0.15
-FANCY = ("trade", "mashup", "bass_swap", "vocal_over_loop", "lyric_loop", "loop_roll", "drums_in")
+FANCY = ("trade", "mashup", "bass_swap", "vocal_over_loop", "lyric_loop", "loop_roll", "drums_in", "double_drop", "juggle")
+# Real DJs' most common move on pairs whose keys clash (tools/mixlearn, 129 mixes: 37 to 48% of
+# them): a short EQ'd blend, about 12 s, where the basslines trade places so the two never stack.
+# MyDJ allows it on a pair whose tempos lock and whose only problem is the key, at 4 bars at most.
+SHORT_EQ = ("blend", "filter_swap")
+SHORT_EQ_BARS = 4
 # Clean handovers that work for any pair.
-SAFE = ("ease", "filter_out", "acapella_drop", "roll_drop", "fade", "bend", "cut", "echo_cut")
+SAFE = ("ease", "filter_out", "acapella_drop", "roll_drop", "fade", "bend", "cut", "echo_cut",
+        "drop_swap", "vocal_throw", "reverse_in", "stutter_in", "gate_chop", "scratch_out", "freeze_wash")
 
 
 @dataclass
@@ -117,19 +123,31 @@ def adjust(cands, m: Match, mood_name: str) -> None:
                 d += 1.5
             if t == "fade":
                 d -= 2.0
+            if t == "ease":
+                d -= 2.5          # the songs fit: let them overlap instead (Ozan: "ease aint the best")
         elif m.grade == "good":
+            if t == "ease":
+                d -= 1.5
             if t == "trade":
                 d -= 6.0          # back and forth only when everything matches
             if t in ("mashup", "bass_swap"):
                 d -= 1.5
         else:
-            if t in IN_A_TIME and m.tempo_gap <= NEAR_TEMPO:
+            key_only = m.tempo_gap <= TEMPO_PERFECT and m.tempo_k == 1.0
+            if key_only and t in SHORT_EQ and getattr(p, "length_bars", 99) <= SHORT_EQ_BARS:
+                d -= 1.0          # a short EQ swap, the way DJs get past a key clash
+                p.score += d
+                p.reasons.append(f"{m.text()}: a short {SHORT_EQ_BARS}-bar EQ swap, so the keys barely meet ({d:+.1f})")
+                continue
+            if getattr(p, "extra", {}).get("ride"):
+                d -= 0.5          # a tempo ride lines the beats up first (djmoves): small cost only
+            elif t in IN_A_TIME and m.tempo_gap <= NEAR_TEMPO:
                 d -= 1.5          # the loop runs in A's own time and B only drops after it: a
                                   # tempo a little off does not clash (v14: more showpieces)
             elif t in FANCY or t in HARMONIC:
                 d -= 6.0          # no layering, no loops over a pair that does not fit
             if t in ("ease", "filter_out"):
-                d += 1.0
+                d += 1.5 if t == "ease" else 1.0     # ease is for songs that do not match (Ozan, 2026-12-13)
             if t in ("acapella_drop", "roll_drop") and m.tempo_k != 1.0 and m.tempo_gap > 0.15:
                 d -= 1.0
         if m.key_rel == "clash" and t in HARMONIC + ("lyric_loop", "drums_in"):

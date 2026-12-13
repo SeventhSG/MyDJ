@@ -58,27 +58,35 @@ MOODS = {
         "chill",
         base={"blend": 5.5, "mashup": 3.5, "filter_swap": 3.5, "vocal_over_loop": 2.0, "loop_roll": -3.0,
               "echo_cut": LAST, "cut": LAST, "fade": -3.0, "bend": 2.0, "lyric_loop": 3.0, "roll_drop": -1.5, "drums_in": 3.0, "trade": OFF, "drum_bridge": OFF, "acapella_drop": OFF,
-              "ease": 1.5, "bass_swap": 3.5, "filter_out": 0.0,
-              "echo_out": OFF, "scratch_in": OFF, "spinback": OFF, "brake": OFF},
+              "ease": 0.5, "bass_swap": 3.5, "filter_out": 0.0,
+              "echo_out": OFF, "scratch_in": OFF, "spinback": OFF, "brake": OFF,
+              # djmoves (2026-12-13; after Ozan's listen: drop swap and reverse swell off, cuts rare, double drop up)
+              "drop_swap": OFF, "vocal_throw": -1.0, "reverse_in": OFF, "stutter_in": OFF, "gate_chop": OFF, "scratch_out": OFF, "freeze_wash": 0.5, "ride": 4.5, "double_drop": 2.0, "juggle": OFF},
         blend_bars=8, blend_max_s=20.0, play_from=0.85, exit_target=1.0, exit_slope=0.12,
         loop_ration=4.0, repeat_pen=2.0, hook_bonus=0.0, arc="steady", min_play_s=120.0, fade_bars=4, bend_bars=8,
         hooks_before_exit=99,
         fade_s=10.0, bend_s=12.0),
     "normal": Mood(
         "normal",
-        base={"blend": 4.0, "mashup": 4.0, "filter_swap": 3.5, "vocal_over_loop": 4.0, "loop_roll": -1.0,
+        base={"blend": 5.0, "mashup": 4.0, "filter_swap": 3.5, "vocal_over_loop": 4.0, "loop_roll": -1.0,
               "echo_cut": LAST, "cut": LAST, "fade": -4.0, "bend": 2.0, "lyric_loop": 5.0, "roll_drop": 0.5, "drums_in": 2.0, "trade": 0.5, "drum_bridge": OFF, "acapella_drop": 0.5,
-              "ease": 0.0, "bass_swap": 3.0, "filter_out": -1.5,   # 2026-12-12: "too much ease and filter_out"
-              "echo_out": OFF, "scratch_in": OFF, "spinback": OFF, "brake": OFF},
-        blend_bars=8, blend_max_s=16.0, play_from=0.8, exit_target=1.0, exit_slope=0.12,
-        loop_ration=2.5, repeat_pen=5.0, hook_bonus=0.0, arc="wave", min_play_s=75.0, fade_bars=2,
-        fade_s=7.0, bend_s=8.0, hooks_before_exit=2),
+              "ease": -1.5, "bass_swap": 3.0, "filter_out": -1.5,   # 2026-12-12: "too much ease and filter_out"; 12-13: "ease aint the best"
+              "echo_out": OFF, "scratch_in": OFF, "spinback": OFF, "brake": OFF,
+              # djmoves (2026-12-13; after Ozan's listen: drop swap and reverse swell off, cuts rare, double drop up)
+              "drop_swap": OFF, "vocal_throw": -0.5, "reverse_in": OFF, "stutter_in": 0.0, "gate_chop": 1.0, "scratch_out": 0.0, "freeze_wash": -3.0, "ride": 3.5, "double_drop": 5.0, "juggle": 1.5},
+        blend_bars=8, blend_max_s=16.0, play_from=0.8, exit_target=1.0, exit_slope=0.2,
+        loop_ration=2.5, repeat_pen=5.0, hook_bonus=0.0, arc="wave", min_play_s=60.0, fade_bars=2,
+        # 2026-12-13, "more transitions": real DJs play a song 88 to 102 s (median, mined mixes); MyDJ
+        # played 115 s waiting for a second chorus. Leave after the best one now.
+        fade_s=7.0, bend_s=8.0, hooks_before_exit=1),
     "hype": Mood(
         "hype",
-        base={"blend": 2.5, "mashup": 4.0, "filter_swap": 3.0, "vocal_over_loop": 4.5, "loop_roll": 1.0,
+        base={"blend": 3.5, "mashup": 4.0, "filter_swap": 3.0, "vocal_over_loop": 4.5, "loop_roll": 1.0,
               "echo_cut": LAST, "cut": LAST, "fade": -5.0, "bend": 1.5, "lyric_loop": 6.0, "roll_drop": 2.0, "drums_in": 1.0, "trade": 1.5, "drum_bridge": OFF, "acapella_drop": 2.0,
-              "ease": -0.5, "bass_swap": 1.5, "filter_out": -1.0,
-              "echo_out": OFF, "scratch_in": OFF, "spinback": OFF, "brake": OFF},
+              "ease": -2.0, "bass_swap": 1.5, "filter_out": -1.0,
+              "echo_out": OFF, "scratch_in": OFF, "spinback": OFF, "brake": OFF,
+              # djmoves (2026-12-13; after Ozan's listen: drop swap and reverse swell off, cuts rare, double drop up)
+              "drop_swap": OFF, "vocal_throw": 0.0, "reverse_in": OFF, "stutter_in": 1.0, "gate_chop": 2.5, "scratch_out": 1.0, "freeze_wash": OFF, "ride": 2.5, "double_drop": 6.0, "juggle": 3.0},
         blend_bars=4, blend_max_s=10.0, play_from=0.7, exit_target=0.95, exit_slope=0.15,
         loop_ration=0.8, repeat_pen=5.0, hook_bonus=2.5, arc="rise", min_play_s=50.0, fade_bars=2,
         fade_s=5.0, bend_s=6.0, hooks_before_exit=1),
@@ -162,7 +170,9 @@ SOFT_MAX_SUB_DB = -3.0     # trap hits with 808 sub-bass, which the drum stem mi
 SOFT_ADJ = {"roll_drop": -8.0, "trade": -6.0, "ease": 2.5, "filter_out": 1.0, "bass_swap": 1.0, "lyric_loop": -8.0, "loop_roll": -5.0,
             "vocal_over_loop": -2.0, "echo_cut": -4.0, "cut": -4.0, "mashup": -2.0,
             "blend": 2.0, "bend": 1.5, "drums_in": 1.5, "filter_swap": 1.0, "fade": 1.0,
-            "acapella_drop": -5.0, "drum_bridge": 0.5}
+            "acapella_drop": -5.0, "drum_bridge": 0.5,
+            "drop_swap": -4.0, "vocal_throw": 0.5, "reverse_in": 1.0, "stutter_in": -6.0, "gate_chop": -6.0,
+            "scratch_out": -6.0, "freeze_wash": 3.0, "ride": 2.0, "double_drop": -3.0, "juggle": -6.0}
 _DRUMS: dict[str, float | None] = {}
 
 

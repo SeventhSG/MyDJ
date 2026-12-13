@@ -164,6 +164,16 @@ export const MOVE_NAMES: Record<string, string> = {
   ease: "Ease over",
   filter_out: "Filter out",
   bass_swap: "Bass swap",
+  drop_swap: "Drop swap",
+  vocal_throw: "Echo throw",
+  reverse_in: "Reverse swell",
+  stutter_in: "Stutter in",
+  gate_chop: "Gate chop",
+  scratch_out: "Scratch out",
+  freeze_wash: "Reverb freeze",
+  ride: "Tempo ride",
+  double_drop: "Double drop",
+  juggle: "Beat juggle",
 };
 
 export function clock(s: number): string {

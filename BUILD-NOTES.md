@@ -254,7 +254,7 @@ not always free the video memory before this fix.
 
 **Measured:** move counts on 168 songs (10 playlists per mood). In Hype, for example: roll into
 drop 18, lyric loop 15, rewind 7, echo cut 5, cut 4, drums in 4, back and forth 2. The audio
-checks did not run: Claude Code stopped the render half of the evaluation because the PC was low
+checks did not run: the test runner stopped the render half of the evaluation because the PC was low
 on memory. The new moves were checked one by one with `tools/dev/diag.py` (no holes caused by the
 moves themselves). Samples: `_eval/v10/*.wav`.
 
@@ -555,3 +555,115 @@ song after full song ain't right, DJs jump when the parts match".
 - **Visuals setting (Auto, Full, Light).** Light runs the deck at half rate without the animated
   hands and spectrum. Auto switches to it when a quarter of the frames come late. With the CPU
   throttled 12 times: Full 21 fps with 55% of frames late, Light 53 fps.
+
+## 22. Learning from real DJ mixes (2026-12-12)
+
+Ozan: "it got repetitive" (the same loops and eases), and key, tempo and mood must always count
+when MyDJ orders a set. tools/mixlearn learns from real DJ mixes; src/mydj/djprior.py uses it.
+
+- **Mixes.** YouTube now refuses downloads without a signed-in session, so the sources are
+  Mixcloud (its public search API, DJs' own genre tags) and SoundCloud mixes with timestamped
+  tracklists. 166 mixes found across 15 genres, vetted by title; 129 measured (the rest were
+  region-locked or broken uploads). Each download is decoded, measured and deleted at once: only
+  numbers are kept (%LOCALAPPDATA%\MyDJ\mixlearn\mixes).
+- **What is measured.** Track boundaries (tracklists where given, otherwise a timbre and harmony
+  novelty curve), every track's played tempo (beat_this, as for songs) and key (keys.detect_key),
+  and every handover's overlap, EQ shape (bass dip, high-pass, low-pass, fade), loops and energy
+  step. 3,568 tracks, 2,932 handovers.
+- **What was learned** (src/mydj/data/dj_priors.json):
+  - Which track a DJ plays next: a logistic model on tempo gap, key relation and energy step,
+    trained on the real next track against the other tracks of the same set. On held-out mixes
+    the real next track is in its top 3 40.8% of the time, against 11.3% by chance. Tempo gap is
+    the strongest signal, then same key (+0.97); clashes count against.
+  - Per genre family: rap and folk DJs play a track about 90 s, pop 100 s, club 156 s; overlaps are
+    12 to 14 s; about half of handovers are blends, a quarter cuts or drops.
+- **Running order.** Every pair now pays for a key clash and for a tempo gap (djprior.harmonic_cost,
+  weight HARMONIC_W 5), and gains the learned "a DJ plays this next" log-odds (LEARNED_W 2). Sets
+  over 13 songs used planner.order_set (tempo and key only, no mood); they now use _order_big, a
+  greedy start and 2-opt on the full cost including the mood's energy shape.
+- **Moves.** djprior.nudge_moves lifts the kinds of handover a set is short of against what real
+  DJs of the genre use; soft exits aim at 20% at most (real club DJs exit softly a third of the
+  time, but Ozan's ears win) and are pushed down above it. djprior.pick draws among near ties
+  (within 0.6 points), seeded by the pair and its place, never the previous move by chance.
+- **Probe** (tools/mixlearn/probe.py, 12 sets of 12 and 16 songs from the library, normal and
+  hype, nothing rendered): key clashes next to each other 52.6% -> 32.7%, tempo jumps over 8%
+  55.8% -> 38.5%, different moves per set 6.9 -> 7.5, most used move 28.5% -> 25.9%, soft handovers 35.9% -> 35.3%. The best
+  order possible for key and tempo alone would be about 22% bad steps.
+- **Limits.** Tempo and key are the played ones (a DJ may pitch a track a few percent).
+  Boundaries without a tracklist are a guess. The kind of handover is read from mixed audio, so
+  loops and quick drum moves are surely undercounted. Nothing was played or listened to.
+- **Fine-tune, same evening.** tools/mixlearn/why_moves.py showed every ease, roll drop and
+  filter out win was on a "poor" pair (60% of pairs in random library sets), where only those
+  moves are allowed. The mixes say what DJs do there: a short EQ swap (about 12 s, basslines
+  trading places) is their most common move on clashing pairs, 37 to 48% by genre. So a pair held
+  back only by its keys, tempos within 4%, now gets a 4-bar blend or filter swap (compat.SHORT_EQ)
+  at -1 instead of being banned. The tempo cost in the running order is steeper (8% gap 2 points,
+  12% and over 4). Final probe: different moves per set 7.7, most used move 25.3%, soft handovers
+  34.0%, filter swaps 6 -> 14, key clashes 36.5%, tempo jumps 35.9%. Judge on 20 held-out pairs
+  (seed 11): 91.5 before, 91.7 after, same grades. Listening pack: mixes/mixlearn-2026-12-12.
+
+## 23. Ten new moves (2026-12-13)
+
+Ozan after the mix training: "it feels the same". The training only re-weighted the moves MyDJ
+already had, and on pairs too far apart in tempo (most of a mixed library) only ease, filter out
+and roll drop were allowed, so they took turns. src/mydj/djmoves.py adds ten moves, each for a
+situation the mined mixes show DJs handling differently:
+
+- No shared beat (any tempo): drop_swap (A builds into its own drop, B's drop hits instead),
+  vocal_throw (A's last word into a ping-pong echo, B lands under it), reverse_in (B's first hit
+  reversed through a reverb swells into B's drop), stutter_in (B's first beat stutters 1, 1/2, 1/4
+  at B's tempo, filter opening), gate_chop (A's last bar chopped by a 16-step gate), scratch_out
+  (A's last word scratched over its last bar), freeze_wash (A blooms into a long reverb, B rises
+  under it; chill).
+- Shared beat, same tempo only: ride (A glides up to 9% to B's tempo over up to 22 s, then a real
+  blend: pairs 4 to 9% apart used to get an ease), double_drop (both drops together, bass swapped
+  halfway), juggle (the last two bars cut between A and B beat by beat).
+- render.py: Platter kinds "throw" and "reverse", echo kind "freeze". movemodel no longer scores
+  moves it was never trained on. Scores per mood in mood.py; soft songs avoid the hard ones.
+- Checked with tools/mixlearn/move_pack.py (forces each move onto random library pairs where the
+  planner allows it, renders, runs the judge). After fixes (gate shallower and open into the drop,
+  shared-beat moves same tempo only, drop swap keeps some bass, juggle needs a beat-led B lead-in,
+  double drop keeps one voice): drop swap 97.5, echo throw 88, reverse swell 93, stutter in 95,
+  gate chop 92.5, scratch out 94, reverb freeze 93, tempo ride 93, double drop 100, beat juggle 93.
+  Pack: mixes/moves-2026-12-13. Not yet measured: how often each move wins in full sets (the
+  probe was stopped for low memory).
+
+**After Ozan's listen (same day):** drop swap "just a cut", echo throw "a cut unless perfect",
+reverse swell "sounds like a train", freeze "pretty but a cut"; stutter in fun in places (bad outro,
+cool intro); gate chop fun but a hard cut; scratch out usable; ride good when BPM and key match;
+double drop "ACTUALLY PRETTY SMOOTH" (Shimarik into Still D.R.E.). Changes: drop swap and reverse
+swell off; echo throw only on a real hit at a section end; freeze rare, chill only; stutter in only
+at a section end into a real hit, A eases out instead of stopping; gate chop becomes a gate swap
+when the beats lock (B plays in the gaps), the plain chop stays rare; ride only for keys that sit
+together, never over a quiet bar or B's pre-drop stop; double drop scores up, lands on any strong
+section of B, and a tempo ride can line one up. Judge after: stutter in 91.5, gate chop 97,
+double drop 90.5, ride 82. Pack: mixes/moves-2026-12-13b.
+
+**Listen 2 and what the mixes really say (same day):** Ozan: stutter and gate pairs "not logical",
+ride beatmatch not exact, double drop "ACTUALLY DAYUMMM", one double drop entered harsh (wants a
+0.5 to 1 s fade-in); "from all of these DJ mixes you cannot just find these transitions". The mined
+handovers agree: bass swap 40% (about 18 s), cut 23%, ease 20%, filter out 8%, drop swap 4%,
+blends 3.5%, loops or effects 0.2%; 91% within 4% tempo. So: stutter in only out of A's outro or a
+breakdown; gate chop only as the gate swap; the five effect moves share one ration (one in six
+handovers); a ride needs tight grids (1%) and ends in an 8-bar bass swap where it fits; double drop
+fades B's run-up in under A. move_pack now pairs songs the way the running order would (same
+family, best six by the order's cost, no duplicate titles). Judge: double drop 95, ride 92, gate
+swap 96. Pack: mixes/moves-2026-12-13c.
+
+**Listen 3 and the split (same day):** gate swap "holy moly", ride good, double drop 2 and 3 good,
+1 bad (Where Is My Mind's guitar section into chill hip hop). Double drop now needs a bass and a
+beat on both sides (bar_bass_db >= -10, no quiet bar), no genre switch, no loose grid: judge 98.8.
+With Ozan's OK, livemix.junction splits a gap up to SPLIT_MAX (8%) between the two songs (A moves
+sqrt of the gap, B the rest) and B drifts home over B_DRIFT_S (30 s) after A is gone; before, only
+A moved and only pairs within 4% locked. On random 4 to 8% pairs the planner's own choice scores
+96 (roll drop 5, drums in 2, ease 1 of 8); bass swap and blend forced onto such pairs score 80 and
+84 (no bass for seconds where B's lead-in is soft). Pack: mixes/moves-2026-12-13d.
+
+**Listen 4 and full sets (same day):** double drop needs one vibe (no soft song next to a loud one)
+and drops within 3 dB; bass swap needs bass on both sides and one vibe; blend base up (normal 5.0,
+hype 3.5: "blends were good everywhere"). Ease: lower base in every mood, +1.5 on pairs that do
+not match, -2.5 on perfect and -1.5 on good pairs ("ease can be in non matching songs"). Effect
+moves at most one in 12 handovers. More transitions: normal leaves after the first big chorus
+(hooks_before_exit 1), min play 60 s, exit_slope 0.12 -> 0.2. Probe, normal, 4 sets of 12/16:
+play length p50 117 -> 107 s (p25 91 -> 79; real DJs 88 to 102), 9.2 moves per set, top move
+21%, soft 27%, ease 8 of 52. Set pack: mixes/sets-2026-12-13.

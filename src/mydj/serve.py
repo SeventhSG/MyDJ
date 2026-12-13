@@ -957,7 +957,7 @@ def timeline(mix, ctx: dict | None = None, genres: dict | None = None) -> dict:
             "env": {k: [[round(float(t), 3), round(float(v), 3)] for t, v in pts] for k, pts in d.env.items()},
             "loops": [[round(lp.start, 3), round(lp.end, 3)] for lp in d.loops],
             "scratches": [[round(pl.start, 3), round(pl.end, 3), pl.kind] for pl in d.platters
-                          if pl.kind not in ("riser", "impact")],          # sounds, not hands on the record
+                          if pl.kind not in ("riser", "impact", "throw", "reverse")],   # sounds, not hands on the record
             "echo": round(d.echo[0], 3) if d.echo else None,
             "remix": [list(r) for r in getattr(d, "remix", [])],     # [hit time, kind, build start]
             "genre": tags[i][0], "vibe": tags[i][1],

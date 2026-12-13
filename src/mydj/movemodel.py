@@ -154,10 +154,13 @@ def adjust(cands, ta, tb, vmA, vmB, mood_name: str, ca=None, cb=None) -> None:
     blob = _load()
     if blob is None or len(cands) < 2:
         return
-    X = np.asarray([features(ta, tb, vmA, vmB, p, mood_name, ca, cb) for p in cands], float)
+    known = [p for p in cands if p.technique in MOVES]     # a newer move it never saw: no advice
+    if len(known) < 2:
+        return
+    X = np.asarray([features(ta, tb, vmA, vmB, p, mood_name, ca, cb) for p in known], float)
     pred = blob["model"].predict(X)
     mid = float(np.median(pred))
-    for p, y in zip(cands, pred):
+    for p, y in zip(known, pred):
         delta = float(np.clip(GAIN * (y - mid), -CAP, CAP))
         if abs(delta) >= 0.05:
             p.score += delta
