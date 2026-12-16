@@ -20,8 +20,8 @@ import numpy as np
 from .analysis import cache_dir, fingerprint
 
 SR = 11025
-HOP = 128             # about 86 points a second: thin, spiky columns like a pro deck
-N_FFT = 512           # a 46 ms window: a longer one smears every drum hit into a blob
+HOP = 128             # about 86 points a second: about one per pixel on the deck, so columns differ
+N_FFT = 512           # a 46 ms window: a longer one smooths every drum hit into a flat block
 _pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="finewave")
 _pending: set[str] = set()
 _lock = threading.Lock()
@@ -40,7 +40,7 @@ def _sweep_old_versions() -> None:
     if _swept:
         return
     _swept = True
-    for old in ("wave", "wave2", "wave3"):
+    for old in ("wave", "wave2", "wave3", "wave4", "wave5"):
         for f in cache_dir().glob(f"*.{old}.npy"):
             try:
                 f.unlink()
@@ -54,7 +54,7 @@ def _path_for(path: str) -> Path:
     p = _paths.get(key)
     if p is None:
         _sweep_old_versions()
-        p = cache_dir() / f"{fingerprint(Path(path))}.wave4.npy"
+        p = cache_dir() / f"{fingerprint(Path(path))}.wave6.npy"
         if len(_paths) > 512:
             _paths.clear()
         _paths[key] = p

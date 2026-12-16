@@ -1,4 +1,10 @@
 <script lang="ts">
+  // Height of the deck area: the layout tightens on shorter windows so it fits without scrolling.
+  let boardH = $state(0);
+  // Below this height even the tight layout would overlap, so the whole view scales down a little
+  // instead (about 0.9 on a 1366x768 laptop); under 0.72 it scrolls rather than shrink text further.
+  const FIT_H = 710;
+  const fit = $derived(boardH > 0 && boardH < FIT_H ? Math.max(0.72, boardH / FIT_H) : 1);
   import { app } from "../state.svelte";
   import { beatOffset, boardAt, clock, CONTROLS, MOVE_NAMES, tempoAt, type Side } from "../board";
   import { engine, type DeckPlan } from "../engine";
@@ -285,7 +291,7 @@
       <div class="ctlcol">
         <div class="pitch" class:active={app.aiMode && (side === "left" ? board.focus.left : board.focus.right) === "pitch"}>
           <span class="k">PITCH</span>
-          <div class="ptrack" data-ctl={`${side}-pitch`}><i class="pzero"></i><b class="pcap" style:transform={`translateY(${Math.max(-46, Math.min(46, -pct / 8 * 46))}px)`}></b></div>
+          <div class="ptrack" data-ctl={`${side}-pitch`}><i class="pzero"></i><b class="pcap" style:transform={`translateY(calc(var(--pt) * ${Math.max(-1, Math.min(1, -pct / 8))}))`}></b></div>
           <span class="mono pv">{pct >= 0 ? "+" : ""}{pct.toFixed(1)}%</span>
         </div>
         <Beats deck={d} t={T} on={s.playing && app.playing} />
@@ -298,7 +304,7 @@
       </div>
     </div>
 
-    <div class="over"><Wave deck={d} t={T} mode="overview" height={34} onseek={seek} onscrub={scrub} /></div>
+    <div class="over"><Wave deck={d} t={T} mode="overview" height={44} onseek={seek} onscrub={scrub} /></div>
   </div>
 {/snippet}
 
@@ -317,8 +323,9 @@
     </div>
   </section>
 {:else}
-  <div class="board">
-  <div class="stage" bind:this={host}>
+  <div class="board" bind:clientHeight={boardH}>
+  <div class="stage" bind:this={host} class:compact={boardH > 0 && boardH < 1000} class:tight={boardH > 0 && boardH < 720}
+       style:zoom={fit < 1 ? fit : null} style:height={fit < 1 ? `${boardH / fit}px` : null}>
   <section class="rhythm" aria-label="Aligned waveforms">
     <header>
       <span class="label">RHYTHM</span>
@@ -334,7 +341,7 @@
       {@const marks = d && handover && (handover.a === d.index || handover.b === d.index) ? handover : undefined}
       <div class="rhythm-row">
         <span class="tag mono" class:live={s.playing}>{i === 0 ? "A" : "B"}</span>
-        <div class="zoom"><Wave deck={d} t={T} mode="zoom" span={22} height={70} bassSwap={marks?.bass_swap}
+        <div class="zoom"><Wave deck={d} t={T} mode="zoom" span={22} height={boardH > 0 && boardH < 720 ? 72 : boardH > 0 && boardH < 1000 ? 84 : 100} bassSwap={marks?.bass_swap}
           mixIn={marks && d && d.index === marks.b ? Math.max(marks.start, d.start) : undefined}
           mixOut={marks && d && d.index === marks.a ? Math.min(marks.end, d.end) : undefined} onseek={seek} onscrub={scrub} /></div>
       </div>
@@ -356,6 +363,7 @@
           </div>
         {/each}
       </div>
+      <div class="mstack">
       <div class="faders">
         <Fader id="left-gain" value={board.left.values.gain} active={app.aiMode && board.focus.left === "gain"} />
         <Meter value={lvlL} label="A" />
@@ -382,6 +390,7 @@
           </select>
           <button class="mute" onclick={refreshDevices} aria-label="Look for output devices again" title="Look for output devices again"><ArrowsClockwiseIcon size={13} /></button>
         </div>
+      </div>
       </div>
       <div class="move" class:live={!!board.live}>
         {#if board.live}
@@ -481,7 +490,7 @@
         {:else}
           <p class="muted">No more transitions in this set.</p>
         {/if}
-        {#if !app.lite}<div class="specwrap"><Spectrum height={40} /></div>{/if}
+        {#if !app.lite && !(boardH > 0 && boardH < 720)}<div class="specwrap"><Spectrum height={40} /></div>{/if}
       </div>
       <div class="card"><FxPad {beat} /></div>
       <div class="card"><Launchpad {beat} deck={fxDeck} ai={aiPad} /></div>
@@ -522,9 +531,10 @@
   .empty-copy p { margin: 0; max-width: 52ch; }
   .row { display: flex; gap: 10px; margin-top: 6px; }
 
-  /* The board scrolls as a last resort on a very short window; nothing is ever drawn over anything else. */
+  /* The board fits the window: the decks take what the waves and the lower row leave, and the
+     platters scale with them. It scrolls only on a window too short for any deck (under 560px). */
   .board { flex: 1; min-height: 0; overflow-y: auto; overflow-x: hidden; }
-  .stage { position: relative; min-height: 100%; display: flex; flex-direction: column; }
+  .stage { position: relative; height: 100%; min-height: 560px; display: flex; flex-direction: column; }
   .master { width: 100%; display: grid; gap: 6px; padding: 8px; border-radius: var(--radius-sm); background: var(--well); box-shadow: inset 0 0 0 1px var(--line); }
   .mrow { display: grid; grid-template-columns: 26px 1fr 26px; gap: 6px; align-items: center; }
   .mute { width: 26px; height: 24px; border-radius: var(--radius-sm); border: 1px solid var(--line); background: var(--panel); color: var(--muted); display: grid; place-items: center; }
@@ -533,7 +543,7 @@
   .vol { width: 100%; accent-color: var(--accent); }
   .vv { font-size: 11px; text-align: right; color: color-mix(in oklab, var(--text) 80%, var(--panel)); }
   .dev { width: 100%; min-width: 0; height: 24px; font-size: 11px; border-radius: var(--radius-sm); border: 1px solid var(--line); background: var(--panel); padding: 0 4px; }
-  .deck { position: relative; flex: 1 0 auto; display: grid; grid-template-columns: 1fr auto 1fr; gap: 12px; padding: 12px 12px 0; }
+  .deck { position: relative; flex: 1 1 0; min-height: 0; display: grid; grid-template-columns: 1fr auto 1fr; gap: 12px; padding: 12px 12px 0; }
   .rhythm { display: grid; gap: 4px; padding: 10px 12px 0; }
   .rhythm header { display: flex; justify-content: space-between; align-items: center; padding: 0 6px 3px 2px; }
   .phase { font-size: 10px; color: var(--muted); margin-left: auto; margin-right: 14px; }
@@ -573,17 +583,17 @@
   .zoom, .over { background: var(--well); border-radius: var(--radius-sm); padding: 6px 8px 4px; box-shadow: inset 0 0 0 1px var(--line); }
   .over { padding: 4px 8px; }
 
-  .mid { position: relative; min-height: 235px; container-type: size; display: grid; grid-template-columns: 84px 1fr 70px; align-items: center; justify-items: center; }
+  .mid { position: relative; min-height: 0; container-type: size; display: grid; grid-template-columns: 84px 1fr 70px; align-items: center; justify-items: center; }
   .stats { display: grid; gap: 12px; justify-self: start; font-size: 12px; }
   .stats div { display: grid; gap: 3px; }
   .stats span:not(.k) { color: color-mix(in oklab, var(--text) 80%, var(--panel)); }
   .stats .lit { color: var(--accent); }
   .ctlcol { justify-self: end; display: grid; justify-items: center; gap: 14px; }
   .pitch { display: grid; justify-items: center; gap: 6px; }
-  .ptrack { position: relative; width: 22px; height: 110px; }
+  .ptrack { --pt: 46px; position: relative; width: 22px; height: calc(2 * var(--pt) + 18px); }
   .ptrack::before { content: ""; position: absolute; left: 9px; top: 0; bottom: 0; width: 4px; border-radius: 2px; background: var(--well); box-shadow: inset 0 0 0 1px var(--line); }
-  .pzero { position: absolute; left: 0; right: 0; top: 54px; height: 1px; background: var(--muted); opacity: 0.6; }
-  .pcap { position: absolute; left: 0; top: 49px; width: 22px; height: 12px; border-radius: 3px; background: var(--panel); border: 1px solid color-mix(in oklab, var(--text) 25%, var(--line)); transition: transform 120ms linear; }
+  .pzero { position: absolute; left: 0; right: 0; top: calc(var(--pt) + 8px); height: 1px; background: var(--muted); opacity: 0.6; }
+  .pcap { position: absolute; left: 0; top: calc(var(--pt) + 3px); width: 22px; height: 12px; border-radius: 3px; background: var(--panel); border: 1px solid color-mix(in oklab, var(--text) 25%, var(--line)); transition: transform 120ms linear; }
   .pitch.active .pcap { border-color: var(--accent); }
   .pv { font-size: 10px; color: color-mix(in oklab, var(--text) 80%, var(--panel)); }
   .pbtns { display: grid; gap: 8px; justify-items: center; }
@@ -625,6 +635,36 @@
   .grade { width: 22px; height: 22px; flex: none; display: grid; place-items: center; border-radius: 4px; font-size: 12px; font-weight: 600; border: 1px solid var(--line); color: var(--muted); }
   .grade.good { color: var(--accent); border-color: var(--accent); }
   .jt { min-width: 0; font-size: 11px; color: var(--muted); display: -webkit-box; -webkit-line-clamp: 2; line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+
+  /* Compact (most screens, 1080p included): the mixer lies across instead of standing up, its
+     knobs in one row per channel, so the decks and their platters take the height. */
+  .compact .rhythm { padding-top: 6px; }
+  .compact .deck { padding-top: 8px; gap: 10px; }
+  .compact .side { padding: 10px 12px; gap: 8px; }
+  .compact .mixer { width: auto; padding: 10px 12px; grid-template-columns: auto auto minmax(180px, 220px); grid-template-rows: auto 1fr; column-gap: 16px; row-gap: 6px; align-items: center; align-self: start; }
+  .compact .mtitle { grid-column: 1 / -1; }
+  .compact .chans { grid-template-columns: auto; grid-template-rows: auto auto; gap: 8px; }
+  .compact .chan { grid-auto-flow: column; gap: 4px 10px; }
+  .mstack { display: contents; }
+  .compact .mstack { display: grid; gap: 8px; justify-items: center; width: 200px; }
+  .compact .move { align-self: stretch; align-content: center; }
+  .compact .lower { padding-top: 8px; gap: 8px; }
+  .compact .ptrack { --pt: 34px; }
+  .compact .ctlcol { gap: 10px; }
+  .compact .stats { gap: 9px; }
+  /* Tight (laptops): smaller cards and readouts. */
+  .tight .card { min-height: 0; padding: 8px 12px; }
+  .tight .title { font-size: 15px; }
+  .tight .ro { padding: 3px 7px; }
+  .tight .v { font-size: 13px; }
+  .tight .play { width: 44px; height: 44px; }
+  .tight .lower { padding-bottom: 8px; }
+  .tight .ptrack { --pt: 22px; }
+  .tight .ctlcol { gap: 6px; }
+  .tight .pbtns { gap: 5px; }
+  .tight .dplay { width: 36px; height: 36px; }
+  .tight .stats { gap: 5px; font-size: 11px; }
+  .tight .stats div { gap: 1px; }
 
   .lower { flex: none; display: grid; gap: 10px; padding: 10px 12px 12px; }
   .transport { display: grid; grid-template-columns: auto 180px 1fr auto auto auto; gap: 14px; align-items: center; }

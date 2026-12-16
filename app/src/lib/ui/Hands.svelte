@@ -64,7 +64,9 @@
     const el = host.querySelector<HTMLElement>(`[data-ctl="${sel}"]`);
     if (!el) return null;                // not drawn yet: measure again next time
     const a = el.getBoundingClientRect(), b = host.getBoundingClientRect();
-    const c = { x: a.left - b.left + a.width / 2, y: a.top - b.top + a.height / 2, w: a.width };
+    // The deck view may be scaled down to fit a short window: measured in screen pixels, drawn in its own.
+    const z = host.offsetWidth ? b.width / host.offsetWidth : 1;
+    const c = { x: (a.left - b.left + a.width / 2) / z, y: (a.top - b.top + a.height / 2) / z, w: a.width / z };
     spots.set(sel, c);
     return c;
   }

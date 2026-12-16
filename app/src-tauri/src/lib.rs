@@ -21,7 +21,7 @@ const AI_COMMANDS: &[&str] = &[
     "ping",
     "library.scan",
     "library.analyze",
-    "set.plan", "set.state",
+    "set.plan", "set.state", "set.fine",
     "set.request",
     "set.append",
     "set.focus",

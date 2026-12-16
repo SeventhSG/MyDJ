@@ -86,64 +86,74 @@
     return lo;
   }
 
-  /** First index with points[i] >= x (the grid is sorted; a song can hold a thousand beats). */
-  function lowerBound(points: number[], x: number): number {
-    let lo = 0, hi = points.length;
-    while (lo < hi) { const m = (lo + hi) >> 1; if (points[m] < x) lo = m + 1; else hi = m; }
-    return lo;
+  /** The quietest stretch of a song: the lowest one-bar average of its fine wave, leaving out
+   *  the first and last few seconds (a fade in or a tail is not the song's quiet part). */
+  const quietCache = new WeakMap<number[][], number | null>();
+  function quietest(fine: number[][], bars: number[][]): number | null {
+    if (quietCache.has(fine)) return quietCache.get(fine)!;
+    let best: number | null = null;
+    if (bars.length && fine.length > 8) {
+      const s = bars[0][0], e = bars[bars.length - 1][1];
+      const barS = bars.map((b) => b[1] - b[0]).sort((a, b) => a - b)[bars.length >> 1] || 2;
+      const rate = (fine.length - 1) / Math.max(1e-3, fine[fine.length - 1][0] - fine[0][0]);
+      const n = Math.max(1, Math.round(barS * rate)), half = n >> 1;
+      const edge = Math.max(4, 0.05 * (e - s));
+      let sum = 0, low = Infinity;
+      for (let i = 0; i < fine.length; i++) {
+        sum += fine[i][1];
+        if (i >= n) sum -= fine[i - n][1];
+        if (i < n - 1) continue;
+        const tc = fine[i - half][0];
+        if (tc <= s + edge || tc >= e - edge) continue;
+        if (sum < low) { low = sum; best = tc; }
+      }
+    }
+    quietCache.set(fine, best);
+    return best;
   }
 
-  type Range = { lo: number; span: number; iLo: number; iHi: number };
-  const rangeCache = new WeakMap<number[][], Record<number, Range>>();
-  /** Each song's quietest and loudest bar per layer, measured once per plan, not per frame. */
-  function ranges(bars: number[][]): Record<number, Range> {
-    let r = rangeCache.get(bars);
-    if (r) return r;
-    const range = (k: number): Range => {
-      let lo = Infinity, hi = -Infinity, iLo = 0, iHi = 0;
-      bars.forEach((row, i) => { if (row[k] < lo) { lo = row[k]; iLo = i; } if (row[k] > hi) { hi = row[k]; iHi = i; } });
-      return { lo, span: Math.max(1e-3, hi - lo), iLo, iHi };
-    };
-    r = { 2: range(2), 3: range(3), 4: range(4) };
-    rangeCache.set(bars, r);
-    return r;
+  /** Per song, measured once: the level its loudest moments reach (top), the curve that puts its
+   *  typical moment at about a quarter of the height (most columns low, the
+   *  hits tall), and where its bass-led and bright moments start, so about a quarter of the
+   *  columns lean peach and a few teal. */
+  type Look = { top: number; gamma: number; lows: number[]; highs: number[] };
+  const looks = new WeakMap<number[][], Look>();
+  /** Where v ranks in the song (0 = least, 1 = most), ties counted at their middle, so a song
+   *  whose bass share sits at 1.0 half the time still ranks its moments sensibly. */
+  function rank(sorted: number[], v: number): number {
+    if (!sorted.length) return 0;
+    let lo = 0, hi = sorted.length;
+    while (lo < hi) { const m = (lo + hi) >> 1; if (sorted[m] < v) lo = m + 1; else hi = m; }
+    let up = lo, top = sorted.length;
+    while (up < top) { const m = (up + top) >> 1; if (sorted[m] <= v) up = m + 1; else top = m; }
+    return (lo + up) / 2 / sorted.length;
   }
-
-  /** Per song, measured once: how loud it usually is, and how bass-led and bright its loudest
-   *  moments get, so every song draws on its own scale (the reference look: mostly cream,
-   *  breathing heights, peach and teal as accents). */
-  type FineStats = { top: number; gamma: number; low0: number; low1: number; high0: number; high1: number };
-  const fineStats = new WeakMap<number[][], FineStats>();
-  function statsOf(fine: number[][]): FineStats {
-    let st = fineStats.get(fine);
-    if (st) return st;
+  function lookOf(fine: number[][]): Look {
+    let l = looks.get(fine);
+    if (l) return l;
     const amps: number[] = [], lows: number[] = [], highs: number[] = [];
-    const every = Math.max(1, Math.floor(fine.length / 2000));
+    const every = Math.max(1, Math.floor(fine.length / 3000));
     for (let i = 0; i < fine.length; i += every) {
       amps.push(fine[i][1]);
       if (fine[i][1] > 0.1) { lows.push(fine[i][2]); highs.push(fine[i][4]); }
     }
-    const q = (v: number[], f: number, fb: number) => v.length ? v.sort((x, y) => x - y)[Math.min(v.length - 1, Math.floor((v.length - 1) * f))] : fb;
+    const q = (v: number[], f: number, fb: number) =>
+      v.length ? v.sort((x, y) => x - y)[Math.min(v.length - 1, Math.floor((v.length - 1) * f))] : fb;
     const top = Math.max(0.05, q(amps, 0.995, 1));
-    const typical = Math.max(0.02, Math.min(0.97, q(amps, 0.5, 0.5) / top));
-    // The typical moment lands at about 42% of the lane; only the hits reach the edge.
-    const gamma = Math.max(0.8, Math.min(4, Math.log(0.42) / Math.log(typical)));
-    const low0 = q(lows, 0.8, 0.6), low1 = Math.max(low0 + 0.04, q(lows, 0.97, 0.8));
-    const high0 = q(highs, 0.9, 0.15), high1 = Math.max(high0 + 0.02, q(highs, 0.99, 0.3));
-    st = { top, gamma, low0, low1, high0, high1 };
-    fineStats.set(fine, st);
-    return st;
+    const typical = Math.max(0.05, Math.min(0.95, q(amps, 0.5, 0.5) / top));
+    const gamma = Math.max(1, Math.min(7, Math.log(0.26) / Math.log(typical)));
+    lows.sort((x, y) => x - y);
+    highs.sort((x, y) => x - y);
+    l = { top, gamma, lows, highs };
+    looks.set(fine, l);
+    return l;
   }
-  const smooth = (e0: number, e1: number, x: number) => {
-    const u = Math.max(0, Math.min(1, (x - e0) / (e1 - e0)));
-    return u * u * (3 - 2 * u);
-  };
 
   /** The song between t0 and t1 into g: grid, centre line, the three layers and the vocal lane.
    *  dim: drawn as already played (the overview keeps a dimmed copy). */
   function body(g: CanvasRenderingContext2D, W: number, H: number, dpr: number, t0: number, t1: number, dim: boolean) {
     const text = css("--text"), accent = css("--accent"), line = css("--line");
-    const laneH = Math.round(12 * dpr), gap = Math.round(6 * dpr);
+    const laneH = Math.round(10 * dpr), gap = Math.round(3 * dpr);
     const waveH = H - laneH - gap, mid = waveH / 2;
     const px = (x: number) => ((x - t0) / (t1 - t0)) * W;
 
@@ -153,12 +163,12 @@
       if (grid) {
         g.fillStyle = line;
         g.globalAlpha = 0.22;
-        for (let i = lowerBound(grid.beats, t0); i < grid.beats.length && grid.beats[i] <= t1; i++) {
-          g.fillRect(Math.round(px(grid.beats[i])), 0, Math.max(1, dpr / 2), waveH);
+        for (const beat of grid.beats) {
+          if (beat >= t0 && beat <= t1) g.fillRect(Math.round(px(beat)), 0, Math.max(1, dpr / 2), waveH);
         }
         g.globalAlpha = 0.65;
-        for (let i = lowerBound(grid.bars, t0); i < grid.bars.length && grid.bars[i] <= t1; i++) {
-          g.fillRect(Math.round(px(grid.bars[i])), 0, dpr, waveH);
+        for (const bar of grid.bars) {
+          if (bar >= t0 && bar <= t1) g.fillRect(Math.round(px(bar)), 0, dpr, waveH);
         }
       } else {
         const beat = deck.bar_s / 4;
@@ -190,7 +200,12 @@
     const hint = { i: i0 };
     // Each song is measured against itself: its quietest bar is the floor, its loudest the top,
     // so a breakdown reads low and the drop reads high whatever the master level.
-    const R = ranges(deck.bars);
+    const range = (k: number) => {
+      let lo = Infinity, hi = -Infinity, iLo = 0, iHi = 0;
+      deck.bars.forEach((r, i) => { if (r[k] < lo) { lo = r[k]; iLo = i; } if (r[k] > hi) { hi = r[k]; iHi = i; } });
+      return { lo, span: Math.max(1e-3, hi - lo), iLo, iHi };
+    };
+    const R: Record<number, ReturnType<typeof range>> = { 2: range(2), 3: range(3), 4: range(4) };
     const norm = (k: number, v: number) => Math.max(0, Math.min(1, (v - R[k].lo) / R[k].span));
     // Fallback colours (per-bar data, before the fine wave arrives): the same warm palette as
     // the fine wave, cream deepening slightly to peach at the loudest bars. No red.
@@ -207,44 +222,45 @@
       let lo = 0, hi = fine.length - 1;
       while (lo < hi) { const m = (lo + hi) >> 1; if (fine[m][0] < t0) lo = m + 1; else hi = m; }
       let j = lo;
-      const st = statsOf(fine);
+      const L = lookOf(fine);
+      const lv = (a: number) => Math.pow(Math.min(1, a / L.top), L.gamma);
+      const silence = lv(0.005);
       const last = fine[fine.length - 1][0];
       const dt = (t1 - t0) / W;
       g.globalAlpha = dim ? 0.45 : 1;
       for (let x = 0; x < W; x++) {
         const ta = t0 + x * dt, tb = ta + dt;
         if (tb < fine[0][0] || ta > last) continue;
-        let amp = 0, low = 0, high = 0, weight = 0;
+        // Keep short hits visible when multiple measurements fall in the same pixel.
+        let v = 0, peak = 0, low = 0, high = 0, weight = 0, n = 0;
         while (j < fine.length && fine[j][0] < tb) {
           const r = fine[j++];
-          amp = Math.max(amp, r[1]);
-          const power = r[1] * r[1];
-          low += r[2] * power;
-          high += r[4] * power;
-          weight += power;
+          const e = lv(r[1]);
+          v += e; n++;
+          peak = Math.max(peak, e);
+          low += r[2] * e;
+          high += r[4] * e;
+          weight += e;
         }
-        if (weight > 0) {
-          low /= weight;
-          high /= weight;
+        if (n > 0) {
+          v = 0.7 * peak + 0.3 * (v / n);
+          if (weight > 0) { low /= weight; high /= weight; }
         } else if (j > 0 && j < fine.length) {
           const a = fine[j - 1], b = fine[j];
           const gap = b[0] - a[0];
           if (gap <= 0 || gap > 0.12) continue;
           const f = Math.max(0, Math.min(1, ((ta + tb) / 2 - a[0]) / gap));
-          amp = a[1] + f * (b[1] - a[1]);
+          v = lv(a[1] + f * (b[1] - a[1]));
           low = a[2] + f * (b[2] - a[2]);
           high = a[4] + f * (b[4] - a[4]);
-        }
-        if (amp <= 0.005) continue;
-        // Cream base (the reference's); peach for the song's most bass-led moments, teal for its
-        // brightest, each blended in part so neither ever floods a whole section.
-        const warm = 0.78 * smooth(st.low0, st.low1, low);
-        const cool = 0.7 * smooth(st.high0, st.high1, high) * (1 - warm);
-        const r = 240 - (240 - 226) * warm - (240 - 118) * cool;
-        const gg = 224 - (224 - 146) * warm - (224 - 186) * cool;
-        const bl = 184 - (184 - 120) * warm - (184 - 176) * cool;
-        g.fillStyle = `rgb(${r | 0} ${gg | 0} ${bl | 0})`;
-        const h = Math.max(1, Math.pow(Math.min(1, amp / st.top), st.gamma) * (mid - dpr) * 0.94);
+        } else continue;
+        if (v <= silence) continue;
+        // Cream by default; peach as the bass takes over, teal on the brightest moments.
+        const sm = (e0: number, e1: number, x: number) => { const u = Math.max(0, Math.min(1, (x - e0) / (e1 - e0))); return u * u * (3 - 2 * u); };
+        const warm = 0.85 * sm(0.72, 0.92, rank(L.lows, low));
+        const cool = 0.8 * sm(0.95, 0.995, rank(L.highs, high)) * (1 - warm);
+        g.fillStyle = `rgb(${Math.round(240 - 14 * warm - 122 * cool)} ${Math.round(224 - 78 * warm - 38 * cool)} ${Math.round(184 - 64 * warm - 8 * cool)})`;
+        const h = Math.max(0.5, v * (mid - dpr));
         g.fillRect(x, mid - h, 1, h * 2);
       }
     }
@@ -269,16 +285,13 @@
     g.globalAlpha = dim ? 0.4 : 1;
     g.font = `${Math.round(9 * dpr)}px ui-monospace, monospace`;
     g.textBaseline = "top";
+    const low = fine && fine.length > 1 ? quietest(fine, deck.bars) : null;
     for (const [i, label, n] of [[R[2].iHi, "PEAK", 1], [R[2].iLo, "LOW", 0]] as [number, string, number][]) {
       const r = deck.bars[i];
-      const xm = px((r[0] + r[1]) / 2);
+      const xm = px(label === "LOW" && low !== null ? low : (r[0] + r[1]) / 2);
       if (xm < 0 || xm > W) continue;
       g.fillStyle = heat(n);
       g.fillRect(Math.round(xm), 0, Math.max(1, dpr), waveH);
-      const tw = g.measureText(label).width;
-      g.fillStyle = css("--well");
-      g.fillRect(Math.round(xm) + 2 * dpr, dpr, tw + 3 * dpr, 11 * dpr);
-      g.fillStyle = heat(n);
       g.fillText(label, Math.round(xm) + 3 * dpr, 2 * dpr);
     }
     g.globalAlpha = 1;
@@ -347,12 +360,7 @@
         const x = Math.round(px(ts));
         g.fillRect(x, 0, Math.max(1, dpr), H - 18 * dpr);
         const textWidth = g.measureText(label).width;
-        const lx = Math.min(x + 4 * dpr, W - textWidth - 2 * dpr);
-        // A small backing so the label stays readable over the wave.
-        g.fillStyle = css("--well");
-        g.fillRect(lx - 2 * dpr, dpr, textWidth + 4 * dpr, 11 * dpr);
-        g.fillStyle = css("--accent");
-        g.fillText(label, lx, 2 * dpr);
+        g.fillText(label, Math.min(x + 4 * dpr, W - textWidth), 2 * dpr);
       }
     }
 
