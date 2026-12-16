@@ -12,6 +12,8 @@ use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use serde_json::{Value, json};
 use tauri::{AppHandle, Emitter, Manager};
@@ -19,13 +21,37 @@ use tauri::{AppHandle, Emitter, Manager};
 /// The latest setup status, for a window that opens after setup has started.
 static STATUS: Mutex<Option<Value>> = Mutex::new(None);
 
+/// Set while a setup runs, so a retry never starts a second one beside it.
+static RUNNING: AtomicBool = AtomicBool::new(false);
+
 pub fn status() -> Option<Value> {
-    STATUS.lock().unwrap().clone()
+    STATUS.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// True if the last setup failed and none is running: the UI may start it again.
+pub fn can_retry() -> bool {
+    !RUNNING.load(Ordering::SeqCst)
+        && status().is_some_and(|s| s.get("stage").and_then(Value::as_str) == Some("failed"))
 }
 
 fn report(handle: &AppHandle, data: Value) {
-    *STATUS.lock().unwrap() = Some(data.clone());
+    *STATUS.lock().unwrap_or_else(|e| e.into_inner()) = Some(data.clone());
     let _ = handle.emit("ai://event", json!({ "name": "setup", "data": data }));
+}
+
+/// Copy one file, trying again for a few seconds while another program (a virus scanner, an
+/// engine left running by the old version) still holds the target open.
+fn copy_file(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut last = None;
+    for i in 0..6u64 {
+        match fs::copy(from, to) {
+            Ok(_) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(e),
+            Err(e) => last = Some(e),
+        }
+        std::thread::sleep(Duration::from_millis(250 * (i + 1)));
+    }
+    Err(last.unwrap_or_else(|| std::io::Error::other("copy failed")))
 }
 
 fn copy_dir(from: &Path, to: &Path) -> std::io::Result<()> {
@@ -38,14 +64,31 @@ fn copy_dir(from: &Path, to: &Path) -> std::io::Result<()> {
                 copy_dir(&entry.path(), &dest)?;
             }
         } else {
-            fs::copy(entry.path(), dest)?;
+            copy_file(&entry.path(), &dest)?;
         }
     }
     Ok(())
 }
 
-/// The engine's folder, set up first if this version has not been set up yet.
+/// The engine's folder, set up first if this version has not been set up yet. Any failure is
+/// reported as the "failed" stage, so the setup screen never waits on a step that has stopped
+/// (a failed unpack used to leave it on "Unpacking the engine" for good).
 pub fn ensure(handle: &AppHandle) -> Result<PathBuf, String> {
+    if RUNNING.swap(true, Ordering::SeqCst) {
+        return Err("The engine setup is already running".into());
+    }
+    let out = ensure_inner(handle);
+    if let Err(msg) = &out {
+        let shown = status().and_then(|s| s.get("stage").and_then(Value::as_str).map(String::from));
+        if shown.is_some() && shown.as_deref() != Some("failed") {
+            report(handle, json!({ "stage": "failed", "line": msg }));
+        }
+    }
+    RUNNING.store(false, Ordering::SeqCst);
+    out
+}
+
+fn ensure_inner(handle: &AppHandle) -> Result<PathBuf, String> {
     if let Ok(d) = std::env::var("MYDJ_ENGINE_DIR") {
         return Ok(PathBuf::from(d));
     }
@@ -74,10 +117,11 @@ pub fn ensure(handle: &AppHandle) -> Result<PathBuf, String> {
     report(handle, json!({ "stage": "copy", "line": "Unpacking the engine" }));
     let _ = fs::remove_file(&stamp);
     let _ = fs::remove_dir_all(root.join("src"));
-    copy_dir(&res.join("src"), &root.join("src"))
-        .map_err(|e| format!("Could not unpack the engine: {e}"))?;
+    copy_dir(&res.join("src"), &root.join("src")).map_err(|e| {
+        format!("Could not unpack the engine ({e}). Reinstalling MyDJ usually fixes this.")
+    })?;
     for f in ["pyproject.toml", "uv.lock", ".python-version"] {
-        fs::copy(res.join(f), root.join(f)).map_err(|e| format!("Could not unpack {f}: {e}"))?;
+        copy_file(&res.join(f), &root.join(f)).map_err(|e| format!("Could not unpack {f}: {e}"))?;
     }
 
     report(

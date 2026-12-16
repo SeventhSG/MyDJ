@@ -25,7 +25,7 @@ const AI_COMMANDS: &[&str] = &[
     "set.request",
     "set.append",
     "set.focus",
-    "move.rate",
+    "move.rate", "move.note", "move.noted",
     "sfx.list",
     "set.saved",
     "deck.export", "deck.import",
@@ -150,7 +150,11 @@ fn set_volume(state: State<'_, AppState>, volume: f32) {
 #[tauri::command]
 fn player_state(state: State<'_, AppState>) -> Value {
     let sh = &state.player.shared;
-    json!({ "playing": !sh.paused.load(Ordering::Relaxed), "t": sh.position() })
+    json!({
+        "playing": !sh.paused.load(Ordering::Relaxed), "t": sh.position(),
+        "speed": f32::from_bits(sh.effective_speed.load(Ordering::Relaxed)),
+        "targetSpeed": f32::from_bits(sh.fx.speed.load(Ordering::Relaxed)),
+    })
 }
 
 // Voice provider API keys live in Windows Credential Manager, never in settings files. The UI
@@ -395,6 +399,19 @@ fn engine_setup() -> Option<Value> {
     setup::status()
 }
 
+/// Start a failed engine setup again from the setup screen, without restarting the app.
+#[tauri::command]
+fn engine_setup_retry(app: tauri::AppHandle, state: State<'_, AppState>) -> bool {
+    if !setup::can_retry() || state.ai.lock().unwrap().is_some() {
+        return false;
+    }
+    let player = state.player.clone();
+    std::thread::Builder::new()
+        .name("engine-start".into())
+        .spawn(move || start_engine(app, player, 0))
+        .is_ok()
+}
+
 #[tauri::command]
 fn audio_device(state: State<'_, AppState>, id: Option<String>) {
     state.player.open(id);
@@ -542,7 +559,11 @@ pub fn run() {
                         let t = sh.position();
                         let _ = clock.emit(
                             "player://position",
-                            json!({ "t": t, "underruns": sh.underruns.load(Ordering::Relaxed) }),
+                            json!({
+                                "t": t, "underruns": sh.underruns.load(Ordering::Relaxed),
+                                "speed": f32::from_bits(sh.effective_speed.load(Ordering::Relaxed)),
+                                "targetSpeed": f32::from_bits(sh.fx.speed.load(Ordering::Relaxed)),
+                            }),
                         );
                         if tick % 15 == 0 {
                             if let Ok(ai) = st.ai() {
@@ -564,6 +585,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             ai_call,
             engine_setup,
+            engine_setup_retry,
             open_logs,
             play_from,
             stop,

@@ -83,6 +83,72 @@ export function rateAt(deck: DeckPlan | null, t: number): number {
   return r;
 }
 
+/** Tempo in set time, before the audio device's master speed is applied. */
+export function tempoAt(deck: DeckPlan, t: number): number {
+  const baseline = deck.bpm * rateAt(deck, t);
+  const beats = deck.grid?.beats;
+  if (!beats || beats.length < 2) return baseline;
+  const i = Math.max(0, Math.min(lastAtOrBefore(beats, t), beats.length - 2));
+  const bpm = 60 / (beats[i + 1] - beats[i]);
+  // An isolated missed/duplicate beat is not a tempo change.
+  return bpm >= baseline * 0.6 && bpm <= baseline * 1.6 ? bpm : baseline;
+}
+
+function lastAtOrBefore(points: number[], time: number): number {
+  let lo = 0, hi = points.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (points[mid] <= time) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo - 1;
+}
+
+/** Set-time delay to a detected beat or bar. Legacy plans use their regular grid. */
+export function timeToGrid(deck: DeckPlan, time: number, snap: "beat" | "bar", lead = 0, count = 1): number | null {
+  const points = snap === "bar" ? deck.grid?.bars : deck.grid?.beats;
+  const after = time + lead;
+  if (points?.length) {
+    const first = lastAtOrBefore(points, after - 1e-6) + 1;
+    const target = points[first + count - 1];
+    return target === undefined ? null : Math.max(0, target - time);
+  }
+  const step = snap === "bar" ? deck.bar_s : deck.bar_s / 4;
+  if (step <= 0) return null;
+  const index = Math.ceil((after - deck.phase0) / step - 1e-6) + count - 1;
+  return Math.max(0, deck.phase0 + index * step - time);
+}
+
+export function beatInBar(deck: DeckPlan, t: number): number {
+  const grid = deck.grid;
+  if (grid?.bars.length && grid.beats.length) {
+    const bar = grid.bars[lastAtOrBefore(grid.bars, t)];
+    if (bar !== undefined) {
+      const start = lastAtOrBefore(grid.beats, bar + 0.02);
+      const beat = lastAtOrBefore(grid.beats, t + 0.02);
+      if (start >= 0 && Math.abs(grid.beats[start] - bar) <= 0.02 && beat >= start) {
+        return Math.min(3, beat - start);
+      }
+    }
+  }
+  return deck.bar_s > 0 ? Math.floor((((t - deck.phase0) / (deck.bar_s / 4)) % 4 + 4) % 4) : -1;
+}
+
+/** B's nearest beat relative to A's during a comparable-tempo overlap. */
+export function beatOffset(left: DeckPlan, right: DeckPlan, t: number): number | null {
+  const a = left.grid?.beats, b = right.grid?.beats;
+  if (!a?.length || !b?.length || t < Math.max(a[0], b[0])
+    || t > Math.min(a[a.length - 1], b[b.length - 1])) return null;
+  if (Math.abs(tempoAt(left, t) / tempoAt(right, t) - 1) > 0.04) return null;
+  const nearest = (points: number[], time: number) => {
+    const i = lastAtOrBefore(points, time);
+    if (i < 0) return points[0];
+    return i + 1 < points.length && points[i + 1] - time < time - points[i] ? points[i + 1] : points[i];
+  };
+  const first = nearest(a, t);
+  return nearest(b, first) - first;
+}
+
 /**
  * What this deck's hand is doing at t, in priority order: tricks on the platter, pressing PLAY
  * as the song starts, the fader or crossfader (the incoming deck takes the crossfader during a

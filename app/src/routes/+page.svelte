@@ -122,7 +122,7 @@
 
 <div class="toasts" aria-live="polite">
   {#each app.toasts as t (t.id)}
-    <div class="toast" class:error={t.kind === "error"}>{t.text}</div>
+    <div class="toast" class:error={t.kind === "error"}>{t.text}{#if t.count > 1}<span class="n"> x{t.count}</span>{/if}</div>
   {/each}
 </div>
 
@@ -155,6 +155,7 @@
   .toasts { position: fixed; right: 18px; bottom: 18px; display: grid; gap: 8px; z-index: 30; }
   .toast { max-width: 380px; padding: 10px 14px; border-radius: var(--radius-sm); background: var(--panel); border: 1px solid var(--line); font-size: 13px; animation: tin 180ms var(--ease-out); }
   .toast.error { border-color: var(--danger); }
+  .toast .n { color: var(--muted); font-variant-numeric: tabular-nums; }
   @keyframes tin { from { opacity: 0; transform: translateY(6px); } }
 
   /* Snow: two tiled layers of dots sliding down at different speeds, transform only (the GPU

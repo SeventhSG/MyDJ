@@ -97,6 +97,25 @@ def key_relation(ta, tb) -> tuple[str, int]:
     return "clash", steps
 
 
+def key_shift_hint(outgoing, incoming) -> tuple[int, str] | None:
+    """Suggest a one-semitone shift for an otherwise incompatible pair."""
+    from .keys import camelot, camelot_distance, key_name
+
+    relation, _ = key_relation(outgoing, incoming)
+    if relation not in ("clash", "diagonal"):
+        return None
+    candidates = []
+    for semitones in (-1, 1):
+        pitch = (incoming.key_pc + semitones) % 12
+        distance = camelot_distance(outgoing.camelot, camelot(pitch, incoming.key_mode))
+        if distance <= 1:
+            candidates.append((distance, semitones, key_name(pitch, incoming.key_mode)))
+    if not candidates:
+        return None
+    _, semitones, key = min(candidates)
+    return semitones, key
+
+
 def match(ta, tb, genre_a: str = "", genre_b: str = "") -> Match:
     gap, k = tempo_gap(ta.bpm, tb.bpm)
     rel, steps = key_relation(ta, tb)

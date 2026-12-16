@@ -78,6 +78,7 @@ pub struct Shared {
     pub played: AtomicU64,  // device frames consumed since the current start
     pub start_t: AtomicU64, // f64 bits: set position (seconds) at the current start
     pub out_rate: AtomicU32,
+    pub effective_speed: AtomicU32, // f32 bits: master varispeed after the glide
     pub volume: AtomicU32, // f32 bits
     pub paused: AtomicBool,
     pub underruns: AtomicU64,
@@ -151,6 +152,7 @@ impl Player {
             played: AtomicU64::new(0),
             start_t: AtomicU64::new(0f64.to_bits()),
             out_rate: AtomicU32::new(48_000),
+            effective_speed: AtomicU32::new(1f32.to_bits()),
             volume: AtomicU32::new(0.8f32.to_bits()),
             paused: AtomicBool::new(true),
             underruns: AtomicU64::new(0),
@@ -446,6 +448,7 @@ fn open_stream(
     // set clock counts frames read from the ring, so it stays in set time at any speed.
     const GLIDE_PER_S: f64 = 0.05; // how fast the speed moves toward the target (5% per second)
     let mut spd = 1.0f64;
+    shared.effective_speed.store(1f32.to_bits(), Ordering::Relaxed);
     let mut frac = 0.0f64;
     let mut hist = [[0f32; 2]; 4];
     let glide = GLIDE_PER_S / rate.max(1) as f64;
@@ -560,6 +563,7 @@ fn open_stream(
                     done += m;
                 }
                 analyzer.publish(&sh.spectrum);
+                sh.effective_speed.store((spd as f32).to_bits(), Ordering::Relaxed);
                 if starved {
                     sh.underruns.fetch_add(1, Ordering::Relaxed);
                 }

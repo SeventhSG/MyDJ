@@ -33,8 +33,8 @@ def _scores(chroma_profile: np.ndarray) -> np.ndarray:
 def detect_key(mono: np.ndarray, sr: int) -> tuple[int, str, float]:
     """Return (pitch_class, mode, confidence). Mode is 'major' or 'minor'.
 
-    Confidence is the gap between the best and second-best key scores; below about
-    0.05 the estimate is close to a guess.
+    Confidence is the gap between the best key score and the best score of a key that would
+    clash with it (two or more Camelot steps away); see harmonic_confidence.
     """
     # 11 kHz is plenty: the chroma below reads notes from C3 up five octaves (about 4 kHz).
     # Half the rate and a coarser hop make the harmonic split about 4x faster.
@@ -52,10 +52,20 @@ def detect_key(mono: np.ndarray, sr: int) -> tuple[int, str, float]:
     if profile.sum() <= 0:
         return 0, "major", 0.0
     scores = _scores(profile)
-    order = np.argsort(scores)[::-1]
-    best = int(order[0])
-    conf = float(scores[order[0]] - scores[order[1]])
-    return best % 12, ("major" if best < 12 else "minor"), conf
+    best = int(np.argmax(scores))
+    return best % 12, ("major" if best < 12 else "minor"), harmonic_confidence(scores, best)
+
+
+def harmonic_confidence(scores: np.ndarray, best: int) -> float:
+    """How far the best key stands above the best key that would clash with it.
+
+    The runner-up is usually the relative major or minor or a fifth away: the same Camelot
+    number or a neighbour, which mixes cleanly either way. Measuring against that runner-up
+    called many clear keys a guess; for mixing, only a doubt about a clashing key matters."""
+    def cam(i: int) -> tuple[int, str]:
+        return camelot(i % 12, "major" if i < 12 else "minor")
+    rival = max((float(scores[i]) for i in range(24) if camelot_distance(cam(best), cam(i)) >= 2), default=0.0)
+    return float(scores[best]) - rival
 
 
 def key_name(pc: int, mode: str) -> str:

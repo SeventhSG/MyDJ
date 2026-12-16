@@ -4,11 +4,11 @@
   // One sound at a time: a new press replaces the one playing. The music dips about 3 dB under it
   // in the audio core. Sounds are the files in MyDJ's sounds folder.
   import { onMount } from "svelte";
-  import { engine, type Sound } from "../engine";
+  import { engine, type DeckPlan, type Sound } from "../engine";
   import { app } from "../state.svelte";
-  import { fxSpeed } from "./FxPad.svelte";
+  import { timeToGrid } from "../board";
 
-  let { beat, barS, phase0, t }: { beat: number; barS: number; phase0: number; t: number } = $props();
+  let { beat, deck }: { beat: number; deck: DeckPlan | null } = $props();
 
   type Snap = "now" | "beat" | "bar";
   const SNAPS: { id: Snap; label: string }[] = [{ id: "now", label: "NOW" }, { id: "beat", label: "BEAT" }, { id: "bar", label: "BAR" }];
@@ -53,12 +53,11 @@
   /** Real seconds to the next beat or bar line of the song that leads. A line closer than a
    *  tenth of a beat counts as now: a press that late is meant for it. */
   function delay(): number {
-    if (snap === "now" || !app.playing) return 0;
-    const sp = fxSpeed() || 1;
-    const unit = snap === "bar" ? barS : barS / 4;
-    const into = (((t - phase0) % unit) + unit) % unit;
-    const left = unit - into;
-    return (left < 0.1 * (barS / 4) ? 0 : left) / sp;
+    if (snap === "now" || !app.playing || !deck) return 0;
+    const remaining = timeToGrid(deck, app.t, snap);
+    if (remaining === null) return 0;
+    const seconds = remaining / app.outputSpeed;
+    return seconds < 0.1 * beat ? 0 : seconds;
   }
 
   async function fire(s: Sound) {

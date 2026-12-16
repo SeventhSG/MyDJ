@@ -24,6 +24,7 @@ export type DeckPlan = {
   duration?: number;
   key?: string;
   start: number;
+  musical_key?: string;
   end: number;
   env: Env;
   loops: [number, number][];
@@ -31,8 +32,11 @@ export type DeckPlan = {
   remix?: [number, string, number, string][];   // the AI's remix moments: [hit time, kind, build start, build style]
   echo: number | null;
   bars: number[][];      // [start, end, energy, bass, tonal, vocal, rate] in set time; levels 0..1
+  fine?: number[][];     // [set time, amplitude 0..1, low, mid, high share], about 43 a second; empty until measured
+  wave_key?: string;
   lines: number[][];     // vocal lines [start, end] in set time
   sections: [number, string, string][];
+  grid?: { beats: number[]; bars: number[] }; // detected beat and downbeat times mapped to the set
   bar_s: number;
   phase0: number;
   genre?: string;        // the user's tag, or the one MyDJ hears
@@ -49,6 +53,9 @@ export type TransitionPlan = {
   mood: string | null;
   switch?: [string, string] | null;
   drop?: number;
+  bass_swap?: number;
+  key_relation?: string | null;
+  key_shift_hint?: [semitones: number, resultingKey: string] | null;
   why: string[];
 };
 
@@ -93,6 +100,7 @@ export const engine = {
   ping: () => ai<{ pong: boolean }>("ping"),
   openLogs: () => invoke<void>("open_logs"),
   setupStatus: () => invoke<EngineSetup | null>("engine_setup"),
+  setupRetry: () => invoke<boolean>("engine_setup_retry"),
   scan: (folders: string[]) => ai<{ files: string[]; added?: Record<string, number | null> }>("library.scan", { folders }),
   analyze: (paths: string[]) => ai<{ tracks: Track[] }>("library.analyze", { paths }),
   plan: (paths: string[], mood: string, keepOrder: boolean, genres: Record<string, string> = {}) =>
@@ -109,14 +117,18 @@ export const engine = {
   deckImport: (file: string) =>
     ai<{ name: string; folder: string; mood: string; focus: string; songs: { path: string; title: string; genre: string }[]; relearn: number }>("deck.import", { file }),
   savedSets: () => ai<{ sets: { saved: string; mood: string; songs: { path: string; title: string }[] }[] }>("set.saved"),
-  rate: (index: number, vote: 1 | 0 | -1) =>
-    ai<{ move: string; standing: number; votes: { up: number; down: number } }>("move.rate", { index, vote }),
+  rate: (index: number, vote: 2 | 1 | 0 | -1) =>
+    ai<{ move: string; standing: number; votes: { up: number; down: number; super: number } } & Noted>("move.rate", { index, vote }),
+  // Dev builds only: a comment on one transition, and how many are noted towards a fine tune.
+  note: (index: number, text: string) => ai<Noted>("move.note", { index, text }),
+  noted: () => ai<Noted>("move.noted"),
   fx: (o: { filter?: number; echo?: boolean; echoS?: number; rollS?: number; scratchBeat?: number; scratchStyle?: number; speed?: number; eq?: [number, number, number] }) =>
     invoke<void>("fx_set", { filter: o.filter, echo: o.echo, echoS: o.echoS, rollS: o.rollS, scratchBeat: o.scratchBeat, scratchStyle: o.scratchStyle, speed: o.speed, eq: o.eq }),
   fetch: (queries: string[], to?: string) => ai<{ files: string[]; folder: string }>("fetch", { queries, to }),
   playFrom: (t: number, scratch?: boolean) => invoke<void>("play_from", { t, scratch }),
+  fine: (want: { index: number; key: string }[]) => ai<{ fine: Record<string, number[][]> }>("set.fine", { want }),
   state: () => ai<{ timeline: Timeline | null; streaming: boolean; mood: string; ready: number[] }>("set.state"),
-  playerState: () => invoke<{ playing: boolean; t: number }>("player_state"),
+  playerState: () => invoke<{ playing: boolean; t: number; speed?: number; targetSpeed?: number }>("player_state"),
   ttsKeySet: (provider: string, key: string) => invoke<void>("tts_key_set", { provider, key }),
   ttsKeyHas: (provider: string) => invoke<boolean>("tts_key_has", { provider }),
   ttsKeyClear: (provider: string) => invoke<void>("tts_key_clear", { provider }),
@@ -163,10 +175,14 @@ export function onAi(cb: (e: AiEvent) => void): Promise<UnlistenFn> {
   return listen<AiEvent>("ai://event", (e) => cb(e.payload));
 }
 
-export function onPosition(cb: (t: number, underruns: number) => void): Promise<UnlistenFn> {
-  return listen<{ t: number; underruns: number }>("player://position", (e) => cb(e.payload.t, e.payload.underruns));
+export function onPosition(cb: (t: number, underruns: number, speed: number, targetSpeed: number) => void): Promise<UnlistenFn> {
+  return listen<{ t: number; underruns: number; speed?: number; targetSpeed?: number }>("player://position", ({ payload }) => {
+    cb(payload.t, payload.underruns, payload.speed ?? 1, payload.targetSpeed ?? 1);
+  });
 }
 
 export function onPlayerError(cb: (msg: string) => void): Promise<UnlistenFn> {
   return listen<string>("player://error", (e) => cb(e.payload));
 }
+
+export type Noted = { noted: number; super: number; train_at: number };

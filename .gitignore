@@ -31,3 +31,6 @@ overnight.*
 
 # uv.exe copied in by tools/build-release.ps1
 app/src-tauri/bin/
+
+# A demo plan made from your own library (tools/make_demo.py): holds your song paths
+app/src/lib/demo/demo.local.json

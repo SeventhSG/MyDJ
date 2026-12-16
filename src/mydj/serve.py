@@ -58,11 +58,18 @@ LIVE_CAP = 2 * 1024 ** 3     # rendered decks kept on disk at most (oldest go fi
 
 def cap_cache(keep: set[Path] = frozenset(), cap: int = LIVE_CAP) -> int:
     """Delete the oldest rendered decks until the cache is under the cap. Decks in `keep` (the
-    playing set) always stay. Returns how many bytes were freed."""
+    playing set) always stay. Returns how many bytes were freed.
+
+    Only decks are counted: chunk files wait there for the player to read them, and deleting
+    one loses that stretch of audio. A deck written in the last two minutes also stays, since
+    another render thread may not have recorded it in `keep` yet."""
     files = []
-    for f in cache_root().glob("*.f32"):
+    fresh = time.time() - 120
+    for f in cache_root().glob("deck_*.f32"):
         try:
             st = f.stat()
+            if st.st_mtime > fresh:
+                continue
             files.append((st.st_mtime, st.st_size, f))
         except OSError:
             pass
@@ -889,6 +896,11 @@ def _lvl(db: float, floor: float = -30.0) -> float:
     return round(max(0.0, min(1.0, (float(db) - floor) / -floor)), 3)
 
 
+def _wave_key(d) -> str:
+    data = json.dumps([d.ta.fingerprint, d.in_start, d.in_end, d.offset, d.anchors], default=_jsonable)
+    return hashlib.sha256(data.encode()).hexdigest()[:24]
+
+
 def deck_shape(d, c) -> dict:
     """Per-bar picture of the part of a song this deck plays, in set time: loudness, bass,
     tonal content and vocals, plus the vocal lines. Drawn as the deck waveform and the vocal lane."""
@@ -921,14 +933,21 @@ def deck_shape(d, c) -> dict:
             continue
         g0 = float(d.to_global(max(t0, d.in_start)))
         sec.append([round(g0, 3), sg.level, sg.density])
-    beats = [float(x) for x in d.to_global([b for b in ta.downbeats if d.in_start <= b <= d.in_end][:2])]
-    return {"bars": bars, "lines": lines, "sections": sec,
-            "bar_s": round(beats[1] - beats[0], 4) if len(beats) == 2 else round(240.0 / ta.bpm, 4),
+    def mapped_grid(points):
+        return [round(float(t), 4) for t in d.to_global([p for p in points if d.in_start <= p <= d.in_end])]
+
+    grid = {"beats": mapped_grid(ta.beats), "bars": mapped_grid(db)}
+    beats = grid["bars"]
+    return {"bars": bars, "lines": lines, "sections": sec, "grid": grid,
+            # Median mapped bar, so one odd bar or a tempo glide at the start cannot skew it.
+            "bar_s": round(float(np.median(np.diff(beats))), 4) if len(beats) >= 2 else round(240.0 / ta.bpm, 4),
             "phase0": round(beats[0], 4) if beats else round(float(d.g_start), 4)}
 
 
 def timeline(mix, ctx: dict | None = None, genres: dict | None = None) -> dict:
     """What the UI needs to show the set and animate the hands on the board."""
+    from .compat import key_shift_hint
+
     decks = []
     tags = [("", "")] * len(mix.decks)
     try:
@@ -953,6 +972,8 @@ def timeline(mix, ctx: dict | None = None, genres: dict | None = None) -> dict:
             **shape,
             "index": i, "path": d.ta.path, "title": d.ta.title, "bpm": round(d.ta.bpm, 1),
             "duration": round(d.ta.duration, 2), "key": d.ta.camelot_str,
+            "musical_key": d.ta.key,
+            "wave_key": _wave_key(d),
             "start": round(float(d.g_start), 3), "end": round(float(d.t_last), 3),
             "env": {k: [[round(float(t), 3), round(float(v), 3)] for t, v in pts] for k, pts in d.env.items()},
             "loops": [[round(lp.start, 3), round(lp.end, 3)] for lp in d.loops],
@@ -964,7 +985,10 @@ def timeline(mix, ctx: dict | None = None, genres: dict | None = None) -> dict:
         })
     trans = [{"a": tr.a, "b": tr.b, "start": round(tr.t_start, 3), "end": round(tr.t_end, 3),
               "move": tr.plan.technique, "flavor": tr.plan.flavor, "mood": tr.plan.extra.get("mood"),
+              "key_relation": tr.plan.extra.get("key_rel"),
+              "key_shift_hint": key_shift_hint(mix.decks[tr.a].ta, mix.decks[tr.b].ta),
               "switch": tr.plan.extra.get("switch"), "drop": round(tr.plan.extra.get("t_drop", tr.t_end), 3),
+              **({"bass_swap": round(tr.plan.extra["t_bass_swap"], 4)} if "t_bass_swap" in tr.plan.extra else {}),
               "why": tr.plan.reasons} for tr in mix.transitions]
     return {"duration": round(mix.duration, 3), "decks": decks, "transitions": trans}
 
@@ -1010,6 +1034,33 @@ def handle(s: Session, cmd: str, a: dict):
                     "streaming": bool(s.streaming), "mood": s.mood, "ready": sorted(s.deck_files),
                     "judged": {str(k): {kk: v[kk] for kk in ("score", "grade", "verdict", "notes")}
                                for k, v in s.judged.items() if v}}
+    if cmd == "set.fine":
+        # Only the visible decks need detailed waveforms.
+        from . import finewave
+        out = {}
+        with s.lock:
+            decks = list(s.mix.decks) if s.mix is not None else []
+        requested = a.get("want")
+        if isinstance(requested, list):
+            targets = {}
+            for entry in requested[:3]:
+                if not isinstance(entry, dict):
+                    continue
+                i = entry.get("index")
+                if type(i) is int and 0 <= i < len(decks) and entry.get("key") == _wave_key(decks[i]):
+                    targets[i] = decks[i]
+        else:
+            have = a.get("have")
+            known = {i for i in have if type(i) is int} if isinstance(have, list) else set()
+            targets = dict([(i, d) for i, d in enumerate(decks) if i not in known][:3])
+        for i, d in targets.items():
+            try:
+                rows = finewave.for_deck(d.ta.path, d.in_start, d.in_end, d.to_global)
+            except Exception:
+                rows = []
+            if rows:
+                out[str(i)] = rows
+        return {"fine": out, "missing": len(targets) - len(out)}
     if cmd == "set.saved":
         # Sets saved on disk (saved_sets/*.json) that the app has not turned into playlists yet.
         # Each file is handed over once, then renamed to .imported.json.
@@ -1024,20 +1075,34 @@ def handle(s: Session, cmd: str, a: dict):
             except (OSError, ValueError):
                 continue
         return {"sets": sets}
-    if cmd == "move.rate":
-        # Thumbs up or down on one transition of the playing set (0 takes the vote back).
-        from .ratings import record
+    if cmd in ("move.rate", "move.note"):
+        # Thumbs up or down (2 super like, 0 takes the vote back), or a comment, on one transition
+        # of the playing set. Super likes and comments keep the transition's details for training.
+        from .ratings import note, record
 
-        vote = int(a.get("vote", 0))
         with s.lock:
             mix = s.mix
             i = int(a["index"])
             if mix is None or not 0 <= i < len(mix.transitions):
                 raise ValueError("That transition is no longer in the set")
             tr = mix.transitions[i]
-            fa, fb = mix.decks[tr.a].ta.fingerprint, mix.decks[tr.b].ta.fingerprint
+            da, db = mix.decks[tr.a], mix.decks[tr.b]
+            fa, fb = da.ta.fingerprint, db.ta.fingerprint
             move, mood = tr.plan.technique, str(tr.plan.extra.get("mood") or s.mood)
-        return record(fa, fb, move, mood, vote)
+            p = tr.plan
+            ctx = {"a_title": da.ta.title, "b_title": db.ta.title, "a_bpm": round(float(da.ta.bpm), 2),
+                   "b_bpm": round(float(db.ta.bpm), 2), "a_key": getattr(da.ta, "key", None),
+                   "b_key": getattr(db.ta, "key", None), "a_bar": p.a_start_bar, "b_bar": p.b_start_bar,
+                   "bars": p.length_bars, "tempo_ratio": p.tempo_ratio, "stretch_pct": p.stretch_pct,
+                   "key_distance": p.key_distance, "score": round(float(p.score), 2), "reasons": list(p.reasons),
+                   "extra": {k: v for k, v in p.extra.items() if isinstance(v, (str, int, float, bool))},
+                   "length_s": round(float(tr.t_end - tr.t_start), 2), "judge": s.judged.get(i)}
+        if cmd == "move.note":
+            return note(fa, fb, move, mood, str(a.get("text", "")), ctx)
+        return record(fa, fb, move, mood, int(a.get("vote", 0)), ctx)
+    if cmd == "move.noted":
+        from .ratings import noted
+        return noted()
     if cmd == "stream.start":
         s.start_stream(float(a.get("from", 0.0)))
         return {"started": True, "gen": s.stream_gen}
@@ -1107,9 +1172,10 @@ def handle(s: Session, cmd: str, a: dict):
 
 
 # Slow, but must not wait behind song analysis: an announcement is due now.
-OWN_THREAD = {"voice.say", "voice.list", "sfx.list", "sfx.decode", "deck.export", "deck.import", "update.fetch"}   # long file work must not wait behind analysis
+OWN_THREAD = {"voice.say", "voice.list", "sfx.list", "sfx.decode", "deck.export", "deck.import", "update.fetch",
+              "set.fine"}   # long file work must not wait behind analysis
 
-QUICK = {"ping", "player.position", "stream.stop", "stream.start", "set.state", "set.clear", "move.rate"}
+QUICK = {"ping", "player.position", "stream.stop", "stream.start", "set.state", "set.clear", "move.rate", "move.note", "move.noted"}
 
 
 # Modules that hold no state worth keeping: reloaded in place when their source changes, so a

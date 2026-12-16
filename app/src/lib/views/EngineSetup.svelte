@@ -3,7 +3,17 @@
   import { app } from "../state.svelte";
   import Logo from "../ui/Logo.svelte";
 
+  import { engine } from "../engine";
+
   const failed = $derived(app.engineSetup?.stage === "failed");
+  let retrying = $state(false);
+
+  async function retry() {
+    retrying = true;
+    const started = await engine.setupRetry().catch(() => false);
+    if (started) app.engineSetup = { stage: "copy", line: "Starting again" };
+    retrying = false;
+  }
 </script>
 
 <div class="scrim" role="dialog" aria-modal="true" aria-label="Setting up MyDJ">
@@ -12,7 +22,11 @@
     {#if failed}
       <h2>The setup did not finish</h2>
       <p class="muted">{app.engineSetup?.line}</p>
-      <p class="muted">Close MyDJ and open it again to pick up where it stopped.</p>
+      <p class="muted">Try again, or close MyDJ and open it again to pick up where it stopped.</p>
+      <div class="acts">
+        <button class="btn primary" onclick={retry} disabled={retrying}>{retrying ? "Starting..." : "Try again"}</button>
+        <button class="btn" onclick={() => engine.openLogs()}>Open logs</button>
+      </div>
     {:else}
       <h2>Setting up MyDJ</h2>
       <p class="muted">
@@ -28,6 +42,7 @@
 <style>
   .scrim { position: fixed; inset: 0; z-index: 40; display: grid; place-items: center; background: var(--bg); }
   .card { width: min(480px, calc(100vw - 48px)); display: grid; gap: 14px; justify-items: start; }
+  .acts { display: flex; gap: 8px; margin-top: 4px; }
   .mark { color: var(--accent); margin-bottom: 6px; }
   h2 { margin: 0; font-size: 22px; font-weight: 600; letter-spacing: -0.02em; }
   p { margin: 0; line-height: 1.5; }

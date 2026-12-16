@@ -3,6 +3,7 @@
 import { engine, onAddonCall, addons, type AddonCall, onAi, onPlayerError, onPosition, type Device, type EngineSetup, type Timeline, type Track } from "./engine";
 import { checkUpdate, type Update } from "./update";
 import { matchSongs, songId } from "./match";
+import { boardAt } from "./board";
 import { applyTheme, seasonalTheme } from "./themes";
 import { AutoSounds } from "./autosound.svelte";
 import { Announcer, type Announcement, type Intro } from "./announce.svelte";
@@ -95,7 +96,7 @@ function load(): Settings {
   }
 }
 
-export type Toast = { id: number; kind: "info" | "error"; text: string };
+export type Toast = { id: number; kind: "info" | "error"; text: string; count: number };
 
 export class App {
   view = $state<View>("deck");
@@ -122,11 +123,27 @@ export class App {
   adding = $state(0);                      // songs still being added to the playing set        // paths chosen for the set
   // Raw: replaced whole by every plan, never edited in place. A deep proxy made every waveform
   // and platter read of the per-bar data go through Svelte's tracking, 30 times a second.
-  timeline = $state.raw<Timeline | null>(null);
+  // Detailed waves by wave_key (same song, same part, same mapping): a re-plan (adding a song,
+  // a request) keeps the waves already fetched instead of flashing back to the bar overview.
+  private fineCache = new Map<string, number[][]>();
+  private tl = $state.raw<Timeline | null>(null);
+  get timeline(): Timeline | null { return this.tl; }
+  set timeline(v: Timeline | null) {
+    this.tl = v && this.fineCache.size && v.decks.some((d) => !d.fine?.length && d.wave_key && this.fineCache.has(d.wave_key))
+      ? { ...v, decks: v.decks.map((d) => (!d.fine?.length && d.wave_key && this.fineCache.has(d.wave_key) ? { ...d, fine: this.fineCache.get(d.wave_key) } : d)) }
+      : v;
+  }
+  private rememberFine(key: string, fine: number[][]) {
+    this.fineCache.delete(key);
+    this.fineCache.set(key, fine);
+    while (this.fineCache.size > 8) this.fineCache.delete(this.fineCache.keys().next().value!);
+  }
   preparing = $state(false);
   playing = $state(false);
   t = $state(0);
   underruns = $state(0);
+  outputSpeed = $state(1);
+  targetOutputSpeed = $state(1);
   devices = $state<Device[]>([]);
   ready = $state<number[]>([]);
   // The judge's verdict on each rendered transition (by index), as the engine hears it.
@@ -178,7 +195,7 @@ export class App {
     this.settings = load();
     applyTheme(this.themeNow());
     await onAi((e) => this.onEngine(e.name, e.data));
-    await onPosition((t, u) => {
+    await onPosition((t, u, speed, targetSpeed) => {
       this.underruns = u;
       // Right after a jump the audio core may still report the old spot for a moment: ignore it,
       // or the playhead snaps back to where you jumped from.
@@ -188,6 +205,8 @@ export class App {
       if (this.lite && now - this.lastT < 62 && Math.abs(t - this.t) < 1) return;
       this.lastT = now;
       this.t = t;
+      this.outputSpeed = speed;
+      this.targetOutputSpeed = targetSpeed;
     });
     await onPlayerError((m) => this.toast(m, "error"));
     this.watchFrames();
@@ -217,6 +236,39 @@ export class App {
     };
     window.addEventListener("focus", fresh);
     setInterval(fresh, 120_000);
+    // Keep detail for the two visible decks. The bar overview is available as soon as the set is planned.
+    let fineBusy = false;
+    setInterval(async () => {
+      let tl = this.timeline;
+      if (!tl || fineBusy) return;
+      // A deck that scrolls back into view takes its wave from the cache without asking the engine.
+      if (tl.decks.some((d) => !d.fine?.length && d.wave_key && this.fineCache.has(d.wave_key))) {
+        this.timeline = tl;
+        tl = this.timeline!;
+      }
+      const { left, right } = boardAt(tl, this.t);
+      const visible = [left.deck, right.deck];
+      const want = visible.flatMap((deck) => deck?.wave_key && !deck.fine?.length
+        ? [{ index: deck.index, key: deck.wave_key }] : []);
+      if (!want.length) return;
+      fineBusy = true;
+      try {
+        const r = await engine.fine(want);
+        if (this.timeline !== tl || !Object.keys(r.fine).length) return;
+        this.timeline = { ...tl, decks: tl.decks.map((d) => {
+          const fine = r.fine[String(d.index)];
+          if (fine && d.wave_key) this.rememberFine(d.wave_key, fine);
+          if (fine) return { ...d, fine };
+          // Only the cached waves (the 8 most recent) stay on the decks, so a long party set
+          // does not keep a megabyte of samples for every song it has passed.
+          return d.fine && (!d.wave_key || !this.fineCache.has(d.wave_key)) ? { ...d, fine: undefined } : d;
+        }) };
+      } catch {
+        // Engine busy or restarting: try again on the next tick.
+      } finally {
+        fineBusy = false;
+      }
+    }, 2_000);
   }
 
   /** After a reload, pick up the set the engine and the audio core are already playing. */
@@ -493,6 +545,8 @@ export class App {
       this.judged = (st as { judged?: Record<number, Verdict> }).judged ?? {};
       this.selected = st.timeline.decks.map((d) => d.path);
       this.t = ps.t;
+      this.outputSpeed = ps.speed ?? 1;
+      this.targetOutputSpeed = ps.targetSpeed ?? 1;
       this.playing = st.streaming && ps.playing;
       this.aiMode = true;
       this.learn();
@@ -538,8 +592,12 @@ export class App {
   }
 
   toast(text: string, kind: Toast["kind"] = "info") {
+    // A repeated message joins the toast already showing it (with a count) instead of stacking,
+    // and at most three show at once, so a burst of errors never covers the deck.
+    const same = this.toasts.find((t) => t.text === text && t.kind === kind);
     const id = ++this.toastId;
-    this.toasts = [...this.toasts, { id, kind, text }];
+    const rest = this.toasts.filter((t) => t !== same);
+    this.toasts = [...rest, { id, kind, text, count: (same?.count ?? 0) + 1 }].slice(-3);
     setTimeout(() => (this.toasts = this.toasts.filter((t) => t.id !== id)), kind === "error" ? 7000 : 3500);
   }
 
@@ -597,6 +655,10 @@ export class App {
     } else if (name === "engine_exit" || name === "engine_error") {
       this.engineUp = false;
       this.engineError = data?.message ?? "The AI engine stopped";
+      // An error while the setup screen is up ends the setup: show it there with a way out,
+      // instead of leaving the screen on its last step.
+      if (name === "engine_error" && this.engineSetup && this.engineSetup.stage !== "failed")
+        this.engineSetup = { stage: "failed", line: this.engineError };
     }
   }
 

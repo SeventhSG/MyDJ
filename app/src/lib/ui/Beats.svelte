@@ -1,7 +1,10 @@
 <script lang="ts">
   // Where the deck is in its bar: four steps, the current beat lit.
-  let { phase0 = 0, barS = 2, t = 0, on = false }: { phase0?: number; barS?: number; t?: number; on?: boolean } = $props();
-  const beat = $derived(on && barS > 0 ? Math.floor((((t - phase0) / (barS / 4)) % 4 + 4) % 4) : -1);
+  import { beatInBar } from "../board";
+  import type { DeckPlan } from "../engine";
+
+  let { deck, t = 0, on = false }: { deck: DeckPlan | null; t?: number; on?: boolean } = $props();
+  const beat = $derived(on && deck ? beatInBar(deck, t) : -1);
 </script>
 
 <div class="beats" aria-hidden="true">

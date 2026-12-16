@@ -1,6 +1,6 @@
 <script lang="ts">
   import { app } from "../state.svelte";
-  import { boardAt, clock, CONTROLS, MOVE_NAMES, type Side } from "../board";
+  import { beatOffset, boardAt, clock, CONTROLS, MOVE_NAMES, tempoAt, type Side } from "../board";
   import { engine, type DeckPlan } from "../engine";
   import Knob from "../ui/Knob.svelte";
   import Fader from "../ui/Fader.svelte";
@@ -8,6 +8,7 @@
   import Platter from "../ui/Platter.svelte";
   import Hands from "../ui/Hands.svelte";
   import Wave from "../ui/Wave.svelte";
+  import KeyWheel from "../ui/KeyWheel.svelte";
   import Meter from "../ui/Meter.svelte";
   import Beats from "../ui/Beats.svelte";
   import SetStrip from "../ui/SetStrip.svelte";
@@ -21,6 +22,8 @@
   import FloppyDiskIcon from "phosphor-svelte/lib/FloppyDiskIcon";
   import ExportIcon from "phosphor-svelte/lib/ExportIcon";
   import ThumbsUpIcon from "phosphor-svelte/lib/ThumbsUpIcon";
+  import StarIcon from "phosphor-svelte/lib/StarIcon";
+  import ChatTextIcon from "phosphor-svelte/lib/ChatTextIcon";
   import ThumbsDownIcon from "phosphor-svelte/lib/ThumbsDownIcon";
   import FxPad from "../ui/FxPad.svelte";
   import Soundboard from "../ui/Soundboard.svelte";
@@ -38,6 +41,9 @@
   let scrubT = $state<number | null>(null);
   const T = $derived(scrubT ?? app.t);
   const board = $derived(boardAt(app.timeline, T));
+  const handover = $derived(board.live ?? board.next);
+  const phase = $derived(board.live && board.left.deck && board.right.deck
+    ? beatOffset(board.left.deck, board.right.deck, T) : null);
   const tl = $derived(app.timeline);
   const nowDeck = $derived.by(() => {
     if (!tl) return null;
@@ -72,14 +78,44 @@
     return k < 0 ? null : { i: k, x: tl.transitions[k] };
   });
   const voteKey = (x: { a: number; b: number; move: string }) => `${tl?.decks[x.a]?.path}|${tl?.decks[x.b]?.path}|${x.move}`;
-  let votes = $state<Record<string, 1 | -1>>({});
+  let votes = $state<Record<string, 2 | 1 | -1>>({});
   let rateErr = $state("");
+  // Dev builds only: super like and comments, saved with the transition's details for a fine tune.
+  const DEV = import.meta.env.DEV;
+  let noted = $state<{ noted: number; train_at: number } | null>(null);
+  let commenting = $state(false);
+  let comment = $state("");
+  // Circle of fifths in Camelot numbers: each step round the wheel gets its own hue,
+  // neighbours (same number, or one step either way) are the keys that mix cleanly.
+  function camelotParts(k?: string | null) { const m = k?.match(/^(\d{1,2})([AB])$/); return m ? { n: +m[1], l: m[2] } : null; }
+  function keyHue(k: string) { const c = camelotParts(k); return c ? `hsl(${((c.n - 1) * 30) % 360} 70% ${c.l === "B" ? 62 : 48}%)` : "transparent"; }
+  function keyTip(k?: string | null) {
+    const c = camelotParts(k); if (!c) return "Key";
+    const w = (n: number) => ((n + 11) % 12) + 1;
+    return `Mixes cleanly with ${w(c.n - 1)}${c.l}, ${w(c.n + 1)}${c.l}, ${c.n}${c.l === "A" ? "B" : "A"}. Energy boost: ${w(c.n + 2)}${c.l}`;
+  }
+  let commentFor = $state<{ i: number; key: string } | null>(null);
+  let commented = $state<Record<string, true>>({});
+  if (DEV) engine.noted().then((n) => (noted = n)).catch(() => {});
+  async function sendComment() {
+    const target = commentFor;
+    if (!target || !comment.trim()) return;
+    const key = target.key;
+    try {
+      noted = await engine.note(target.i, comment.trim());
+      commented[key] = true;
+      comment = "";
+      commenting = false;
+    } catch {
+      rateErr = "Could not save that comment";
+    }
+  }
   function saveSet() {
     const p = app.saveSet();
     if (p) app.toast(`Saved "${p.name}" with ${p.songs.length} songs. Rename it in the library.`);
   }
 
-  async function rate(v: 1 | -1) {
+  async function rate(v: 2 | 1 | -1) {
     if (!rateable) return;
     const key = voteKey(rateable.x);
     const prev = votes[key];
@@ -87,7 +123,8 @@
     if (next === 0) delete votes[key]; else votes[key] = next;
     rateErr = "";
     try {
-      await engine.rate(rateable.i, next);
+      const r = await engine.rate(rateable.i, next);
+      if (DEV) noted = r;
     } catch {
       if (prev) votes[key] = prev; else delete votes[key];
       rateErr = "Could not save that vote";
@@ -123,11 +160,13 @@
   }
   const scrub = (t: number | null) => (scrubT = t);
 
-  // The beat of the song that leads right now, at the speed it plays: FX follow it.
+  // Performance pads follow the real playhead even while a waveform is being scrubbed.
+  const fxDeck = $derived.by(() => {
+    const { left: l, right: r } = scrubT === null ? board : boardAt(tl, app.t);
+    return (l.playing && (!r.playing || l.values.gain >= r.values.gain) ? l : r.playing ? r : l).deck;
+  });
   const beat = $derived.by(() => {
-    const l = board.left, r = board.right;
-    const s = l.playing && (!r.playing || l.values.gain >= r.values.gain) ? l : r.playing ? r : l;
-    return s.deck ? 60 / (s.deck.bpm * (s.rate || 1)) : 0.5;
+    return fxDeck ? 60 / (tempoAt(fxDeck, app.t) * app.outputSpeed) : 0.5;
   });
 
   // Reset asks once, inline: a second press within 4 s clears the decks.
@@ -204,6 +243,10 @@
   {@const d = s.deck}
   {@const letter = side === "left" ? "A" : "B"}
   {@const pct = (s.rate - 1) * 100}
+  {@const setBpm = d ? (s.playing ? tempoAt(d, T) : d.bpm) : 0}
+  {@const audibleBpm = s.playing ? setBpm * app.outputSpeed : setBpm}
+  {@const plannedBpm = s.playing && d ? tempoAt(d, Math.min(d.end, T + 1.5)) * app.targetOutputSpeed : setBpm}
+  {@const bpmChange = plannedBpm - audibleBpm}
   <div class="side" class:on={s.playing}>
     <header class="dhead">
       <span class="tag mono">{letter}</span>
@@ -217,13 +260,19 @@
         </div>
       </div>
       <div class="readout">
-        <div class="ro"><span class="k">BPM</span><span class="v mono">{d ? d.bpm.toFixed(1) : "--.-"}</span></div>
-        <div class="ro"><span class="k">KEY</span><span class="v mono">{d?.key ?? "--"}</span></div>
+        <div class="ro tempo" title={d ? `Source ${d.bpm.toFixed(1)} BPM` : undefined}>
+          <span class="k">{s.scratching ? "SCRATCH" : s.looping ? "LOOP BPM" : "BPM"}</span>
+          <span class="v mono">{d && !s.scratching ? audibleBpm.toFixed(1) : "--.-"}</span>
+          {#if app.playing && s.playing && !s.scratching && !s.looping && Math.abs(bpmChange) >= 0.3}
+            <span class="bpm-next mono" title="Near-term tempo">
+              {bpmChange > 0 ? "↑" : "↓"} {plannedBpm.toFixed(1)}
+            </span>
+          {/if}
+        </div>
+        <div class="ro" title={keyTip(d?.key)}><span class="k">KEY</span><span class="v mono">{#if d?.key}<i class="kdot" style:background={keyHue(d.key)}></i>{/if}{d?.key ?? "--"}</span></div>
         <div class="ro wide"><span class="k">REMAIN</span><span class="v mono">{d ? `-${clock(s.playing ? s.remaining : d.end - d.start)}` : "-:--"}</span></div>
       </div>
     </header>
-
-    <div class="zoom"><Wave deck={d} t={T} mode="zoom" span={22} height={92} onseek={seek} onscrub={scrub} /></div>
 
     <div class="mid">
       <div class="stats mono">
@@ -239,7 +288,7 @@
           <div class="ptrack" data-ctl={`${side}-pitch`}><i class="pzero"></i><b class="pcap" style:transform={`translateY(${Math.max(-46, Math.min(46, -pct / 8 * 46))}px)`}></b></div>
           <span class="mono pv">{pct >= 0 ? "+" : ""}{pct.toFixed(1)}%</span>
         </div>
-        <Beats phase0={d?.phase0 ?? 0} barS={d?.bar_s ?? 2} t={T} on={s.playing && app.playing} />
+        <Beats deck={d} t={T} on={s.playing && app.playing} />
         <div class="pbtns">
           <button class="cue mono" data-ctl={`${side}-cue`} disabled={!d} onclick={() => d && seek(d.start)} title="Jump to the start of this song">CUE</button>
           <button class="dplay" data-ctl={`${side}-play`} class:lit={s.playing && app.playing} class:press={s.pressing} disabled={!d} onclick={() => app.togglePause()} aria-label="Play or pause">
@@ -270,6 +319,27 @@
 {:else}
   <div class="board">
   <div class="stage" bind:this={host}>
+  <section class="rhythm" aria-label="Aligned waveforms">
+    <header>
+      <span class="label">RHYTHM</span>
+      {#if phase !== null}
+        <span class="phase mono" title="Beat phase from the detected grids">
+          {Math.abs(phase) < 0.02 ? "Beats aligned" : `B ${Math.round(Math.abs(phase) * 1000)} ms ${phase > 0 ? "late" : "early"}`}
+        </span>
+      {/if}
+      <KeyWheel left={board.left.deck} right={board.right.deck} transition={handover} />
+    </header>
+    {#each [board.left, board.right] as s, i}
+      {@const d = s.deck}
+      {@const marks = d && handover && (handover.a === d.index || handover.b === d.index) ? handover : undefined}
+      <div class="rhythm-row">
+        <span class="tag mono" class:live={s.playing}>{i === 0 ? "A" : "B"}</span>
+        <div class="zoom"><Wave deck={d} t={T} mode="zoom" span={22} height={70} bassSwap={marks?.bass_swap}
+          mixIn={marks && d && d.index === marks.b ? Math.max(marks.start, d.start) : undefined}
+          mixOut={marks && d && d.index === marks.a ? Math.min(marks.end, d.end) : undefined} onseek={seek} onscrub={scrub} /></div>
+      </div>
+    {/each}
+  </section>
   <section class="deck">
     {@render deck(board.left, "left")}
 
@@ -330,9 +400,25 @@
           {@const mine = votes[voteKey(rateable.x)]}
           <div class="rate">
             <span class="rq">{rateErr || (mine ? "Noted, thanks" : `Rate the ${(MOVE_NAMES[rateable.x.move] ?? rateable.x.move).toLowerCase()}`)}</span>
+            {#if DEV}
+              <button class="thumb" class:on={mine === 2} onclick={() => rate(2)} aria-pressed={mine === 2} aria-label="Super like this transition" title="Super like: loved this one"><StarIcon size={15} weight={mine === 2 ? "fill" : "regular"} /></button>
+            {/if}
             <button class="thumb" class:on={mine === 1} onclick={() => rate(1)} aria-pressed={mine === 1} aria-label="Thumbs up on this transition" title="Good mix: do more like this"><ThumbsUpIcon size={15} weight={mine === 1 ? "fill" : "regular"} /></button>
             <button class="thumb" class:on={mine === -1} onclick={() => rate(-1)} aria-pressed={mine === -1} aria-label="Thumbs down on this transition" title="Bad mix: do less like this"><ThumbsDownIcon size={15} weight={mine === -1 ? "fill" : "regular"} /></button>
+            {#if DEV}
+              <button class="thumb" class:on={commenting || commented[voteKey(rateable.x)]} onclick={() => { commenting = !commenting; commentFor = commenting && rateable ? { i: rateable.i, key: voteKey(rateable.x) } : null; }} aria-pressed={commenting} aria-label="Comment on this transition" title="Leave a comment"><ChatTextIcon size={15} weight={commented[voteKey(rateable.x)] ? "fill" : "regular"} /></button>
+            {/if}
           </div>
+          {#if DEV && commenting}
+            <form class="note" onsubmit={(e) => { e.preventDefault(); sendComment(); }}>
+              <!-- svelte-ignore a11y_autofocus -->
+              <input bind:value={comment} maxlength="1000" placeholder="What made it work, or not?" aria-label="Comment on this transition" autofocus onkeydown={(e) => { if (e.key === "Escape") commenting = false; e.stopPropagation(); }} />
+              <button type="submit" disabled={!comment.trim()}>Save</button>
+            </form>
+          {/if}
+          {#if DEV && noted}
+            <div class="noted mono" title="Votes and comments so far. At {noted.train_at} there is enough to fine tune on.">{Math.min(noted.noted, noted.train_at)}/{noted.train_at} noted{noted.noted >= noted.train_at ? ", ready to train" : ""}</div>
+          {/if}
           {@const jv = app.judged[rateable.i]}
           {#if jv}
             <div class="judge" title={jv.notes.length ? jv.notes.join(". ") : jv.verdict}>
@@ -382,17 +468,24 @@
     <div class="info">
       <div class="card why">
         <div class="label">WHY THIS MOVE</div>
-        {#if board.live ?? board.next}
-          {@const x = (board.live ?? board.next)!}
-          <p>{x.why.slice(0, 3).join(". ")}{x.why.length ? "." : ""}</p>
+        {#if handover}
+          <div>
+            <p>{handover.why.slice(0, 3).map((w) => w.charAt(0).toUpperCase() + w.slice(1).replace(/\.$/, "")).join(". ")}{handover.why.length ? "." : ""}</p>
+            {#if handover.bass_swap !== undefined}
+              <button class="bass-cue mono" onclick={() => seek(handover.bass_swap!)}
+                title="Seek to the marker where the outgoing lows cut and the incoming lows open">
+                Bass swap at {clock(handover.bass_swap)}
+              </button>
+            {/if}
+          </div>
         {:else}
           <p class="muted">No more transitions in this set.</p>
         {/if}
         {#if !app.lite}<div class="specwrap"><Spectrum height={40} /></div>{/if}
       </div>
       <div class="card"><FxPad {beat} /></div>
-      <div class="card"><Launchpad {beat} barS={nowDeck?.bar_s ?? 2} phase0={nowDeck?.phase0 ?? 0} t={T} ai={aiPad} /></div>
-      <div class="card"><Soundboard {beat} barS={nowDeck?.bar_s ?? 2} phase0={nowDeck?.phase0 ?? 0} t={T} /></div>
+      <div class="card"><Launchpad {beat} deck={fxDeck} ai={aiPad} /></div>
+      <div class="card"><Soundboard {beat} deck={fxDeck} /></div>
       <div class="card queue">
         <div class="qhead">
           <div class="label">UP NEXT</div>
@@ -441,10 +534,15 @@
   .vv { font-size: 11px; text-align: right; color: color-mix(in oklab, var(--text) 80%, var(--panel)); }
   .dev { width: 100%; min-width: 0; height: 24px; font-size: 11px; border-radius: var(--radius-sm); border: 1px solid var(--line); background: var(--panel); padding: 0 4px; }
   .deck { position: relative; flex: 1 0 auto; display: grid; grid-template-columns: 1fr auto 1fr; gap: 12px; padding: 12px 12px 0; }
+  .rhythm { display: grid; gap: 4px; padding: 10px 12px 0; }
+  .rhythm header { display: flex; justify-content: space-between; align-items: center; padding: 0 6px 3px 2px; }
+  .phase { font-size: 10px; color: var(--muted); margin-left: auto; margin-right: 14px; }
+  .rhythm-row { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: 8px; }
+  .rhythm-row .tag.live { color: var(--accent); border-color: var(--accent); }
 
   .side {
     position: relative; min-width: 0; min-height: 0;
-    display: grid; grid-template-rows: auto auto 1fr auto; gap: 10px; padding: 14px;
+    display: grid; grid-template-rows: auto 1fr auto; gap: 10px; padding: 14px;
     background:
       radial-gradient(circle, color-mix(in oklab, var(--text) 7%, transparent) 1px, transparent 1.5px) 0 0 / 16px 16px,
       var(--panel);
@@ -465,6 +563,9 @@
   .readout { display: flex; gap: 6px; }
   .ro { display: grid; gap: 1px; padding: 5px 9px; border-radius: var(--radius-sm); background: var(--well); box-shadow: inset 0 0 0 1px var(--line); min-width: 58px; }
   .ro.wide { min-width: 70px; }
+  .tempo { min-width: 68px; align-content: start; }
+  .bpm-next { font-size: 9px; color: var(--accent); white-space: nowrap; }
+  .kdot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; margin-right: 5px; vertical-align: 1px; }
   .k { font: 500 9px/1 var(--mono); letter-spacing: 0.1em; color: var(--muted); }
   .v { font-size: 15px; font-weight: 500; }
   .side.on .ro.wide .v { color: var(--accent); }
@@ -472,7 +573,7 @@
   .zoom, .over { background: var(--well); border-radius: var(--radius-sm); padding: 6px 8px 4px; box-shadow: inset 0 0 0 1px var(--line); }
   .over { padding: 4px 8px; }
 
-  .mid { position: relative; min-height: 270px; container-type: size; display: grid; grid-template-columns: 84px 1fr 70px; align-items: center; justify-items: center; }
+  .mid { position: relative; min-height: 235px; container-type: size; display: grid; grid-template-columns: 84px 1fr 70px; align-items: center; justify-items: center; }
   .stats { display: grid; gap: 12px; justify-self: start; font-size: 12px; }
   .stats div { display: grid; gap: 3px; }
   .stats span:not(.k) { color: color-mix(in oklab, var(--text) 80%, var(--panel)); }
@@ -493,7 +594,7 @@
   .dplay.press { transform: scale(0.9); box-shadow: 0 0 0 6px color-mix(in oklab, var(--accent) 25%, transparent); }
 
   .mixer {
-    width: 244px; padding: 12px 14px; display: grid; justify-items: center; grid-template-rows: auto auto auto auto auto 1fr; gap: 9px; align-items: start;
+    width: 244px; padding: 12px 14px; display: grid; grid-template-columns: minmax(0, 1fr); justify-items: center; grid-template-rows: auto auto auto auto auto 1fr; gap: 9px; align-items: start;
     background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius);
   }
   .mtitle { font-size: 10px; letter-spacing: 0.2em; color: var(--muted); }
@@ -501,23 +602,29 @@
   .chan { display: grid; justify-items: center; gap: 6px; }
   .faders { display: flex; gap: 10px; align-items: end; }
   .move { align-self: end; }
-  .move { width: 100%; text-align: center; display: grid; gap: 4px; padding: 10px; border-radius: var(--radius-sm); background: var(--well); box-shadow: inset 0 0 0 1px var(--line); }
+  .move { width: 100%; min-width: 0; text-align: center; display: grid; gap: 4px; padding: 10px; border-radius: var(--radius-sm); background: var(--well); box-shadow: inset 0 0 0 1px var(--line); }
   .move.live { box-shadow: inset 0 0 0 1px var(--accent); }
   .mname { font-size: 15px; font-weight: 600; }
   .cd { font-size: 13px; color: var(--accent); }
   .mbar { height: 3px; border-radius: 2px; background: var(--panel); overflow: hidden; margin-top: 4px; }
   .mbar div { height: 100%; background: var(--accent); transform-origin: left; }
-  .rate { display: flex; align-items: center; gap: 6px; margin-top: 6px; padding-top: 8px; border-top: 1px solid var(--line); }
+  .rate { display: flex; align-items: center; gap: 4px; min-width: 0; margin-top: 6px; padding-top: 8px; border-top: 1px solid var(--line); }
   .rq { flex: 1; text-align: left; font-size: 11px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .thumb { width: 30px; height: 30px; border-radius: var(--radius-sm); border: 1px solid var(--line); background: var(--panel); color: var(--muted); display: grid; place-items: center; transition: color 120ms var(--ease-out), border-color 120ms var(--ease-out), transform 90ms var(--ease-out); }
+  .thumb { flex: none; width: 28px; height: 28px; border-radius: var(--radius-sm); border: 1px solid var(--line); background: var(--panel); color: var(--muted); display: grid; place-items: center; transition: color 120ms var(--ease-out), border-color 120ms var(--ease-out), transform 90ms var(--ease-out); }
   .thumb:hover { color: var(--text); border-color: var(--muted); }
   .thumb:active { transform: scale(0.94); }
   .thumb.on { color: var(--accent); border-color: var(--accent); }
+  .note { display: flex; gap: 6px; margin-top: 6px; min-width: 0; }
+  .note input { flex: 1; width: 0; min-width: 0; height: 28px; padding: 0 8px; border-radius: var(--radius-sm); border: 1px solid var(--line); background: var(--panel); color: var(--text); font-size: 12px; }
+  .note input:focus { outline: none; border-color: var(--accent); }
+  .note button { flex: none; height: 28px; padding: 0 10px; border-radius: var(--radius-sm); border: 1px solid var(--accent); background: transparent; color: var(--accent); font-size: 12px; }
+  .note button:disabled { opacity: 0.4; border-color: var(--line); color: var(--muted); }
+  .noted { margin-top: 4px; font-size: 10px; color: var(--muted); text-align: right; }
   .label { font: 500 10px/1.2 var(--mono); letter-spacing: 0.1em; color: var(--muted); }
-  .judge { display: flex; align-items: center; gap: 8px; text-align: left; }
+  .judge { display: flex; align-items: center; gap: 8px; text-align: left; min-width: 0; }
   .grade { width: 22px; height: 22px; flex: none; display: grid; place-items: center; border-radius: 4px; font-size: 12px; font-weight: 600; border: 1px solid var(--line); color: var(--muted); }
   .grade.good { color: var(--accent); border-color: var(--accent); }
-  .jt { font-size: 11px; color: var(--muted); display: -webkit-box; -webkit-line-clamp: 2; line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+  .jt { min-width: 0; font-size: 11px; color: var(--muted); display: -webkit-box; -webkit-line-clamp: 2; line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
 
   .lower { flex: none; display: grid; gap: 10px; padding: 10px 12px 12px; }
   .transport { display: grid; grid-template-columns: auto 180px 1fr auto auto auto; gap: 14px; align-items: center; }
@@ -541,6 +648,8 @@
   .card p { margin: 6px 0 0; font-size: 13px; }
   .why { display: grid; grid-template-rows: auto 1fr auto; }
   .why p { display: -webkit-box; -webkit-line-clamp: 3; line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
+  .bass-cue { color: var(--accent); background: transparent; border: 0; padding: 5px 0; cursor: pointer; }
+  .bass-cue:hover, .bass-cue:focus-visible { text-decoration: underline; }
   .specwrap { margin-top: 8px; }
   .qhead { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 4px; }
   .focus { height: 26px; max-width: 60%; padding: 0 6px; border-radius: var(--radius-sm); border: 1px solid var(--line); background: var(--well); color: var(--muted); font-size: 11px; transition: border-color 120ms var(--ease-out), color 120ms var(--ease-out); }

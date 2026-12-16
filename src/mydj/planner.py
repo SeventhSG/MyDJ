@@ -177,7 +177,9 @@ def pair_cost(a: TrackAnalysis, b: TrackAnalysis) -> float:
     _, stretch = tempo_relation(a, b)
     kd = camelot_distance(a.camelot, b.camelot)
     tempo_cost = stretch * 100 if stretch <= MAX_STRETCH else 20 + stretch * 100
-    return tempo_cost + 2.0 * max(0, kd - 1)
+    # Circle of fifths: 0-1 steps mix cleanly, 2 is workable, 3+ clashes. A clash used to
+    # cost about as much as a 6% stretch, so tempo always won; now it costs far more.
+    return tempo_cost + 2.0 * max(0, kd - 1) + 6.0 * max(0, kd - 2)
 
 
 def order_set(tracks: list[TrackAnalysis], start: int | None = None) -> list[int]:

@@ -17,9 +17,7 @@
   import { engine } from "../engine";
   import { app } from "../state.svelte";
 
-  let { beat: songBeat }: { beat: number } = $props();
-  // A beat in real seconds: the song's beat at the set's speed.
-  const beat = $derived(songBeat / speed);
+  let { beat }: { beat: number } = $props();
 
   let filter = $state(0);
   let echo = $state(false);

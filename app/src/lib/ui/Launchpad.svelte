@@ -3,11 +3,12 @@
   // Top row stutters (held), then throws and sweeps (tapped), builds that land on the next bar
   // line, and hand moves. Keys 1-4, Q-R, A-F and Z-V play the rows. Everything runs on the live
   // FX in the player (slip mode: the set keeps running underneath).
-  import { engine } from "../engine";
+  import { engine, type DeckPlan } from "../engine";
   import { app } from "../state.svelte";
+  import { timeToGrid } from "../board";
   import { fxSpeed } from "./FxPad.svelte";
 
-  let { beat, barS, phase0, t, ai = null }: { beat: number; barS: number; phase0: number; t: number; ai?: string | null } = $props();
+  let { beat, deck, ai = null }: { beat: number; deck: DeckPlan | null; ai?: string | null } = $props();
 
   type Pad = { id: string; label: string; key: string; kind: "hold" | "tap"; tip: string };
   const PADS: Pad[] = [
@@ -46,12 +47,10 @@
     timers.add(h);
   }
   /** Real seconds to the next bar line (or the one after, when that is under a beat away). */
-  function toBar(bars = 1): number {
-    const sp = fxSpeed() || 1;
-    const into = (((t - phase0) % barS) + barS) % barS;
-    let left = barS - into;
-    if (left < 0.25 * barS) left += barS;
-    return (left + (bars - 1) * barS) / sp;
+  function toBar(bars = 1, lead = beat): number {
+    const speed = app.outputSpeed;
+    const remaining = deck && timeToGrid(deck, app.t, "bar", lead * speed, bars);
+    return remaining === null ? Math.max(lead, 4 * bars * beat) : remaining / speed;
   }
   /** Ramp the filter from a to b over secs, then hold; returns when done. */
   function ramp(a: number, b: number, secs: number, done?: () => void) {
@@ -80,8 +79,13 @@
         send({ echo: true, echoS: b * 0.75 });
         later(b * 1000, () => { send({ echo: false }); off("throw"); });
         break;
-      case "up": ramp(0, 0.85, 2 * b, () => later(Math.max(0, toBar() * 1000 - 2 * b * 1000), () => { send({ filter: 0 }); off("up"); })); break;
-      case "down": ramp(0, -0.85, 2 * b, () => later(Math.max(0, toBar() * 1000 - 2 * b * 1000), () => { send({ filter: 0 }); off("down"); })); break;
+      case "up": case "down": {
+        const rampTime = 2 * b;
+        const stopAt = performance.now() + toBar(1, rampTime) * 1000;
+        ramp(0, p.id === "up" ? 0.85 : -0.85, rampTime, () =>
+          later(Math.max(0, stopAt - performance.now()), () => { send({ filter: 0 }); off(p.id); }));
+        break;
+      }
       case "wash": {
         const T = toBar();
         send({ echo: true, echoS: b * 0.75 });

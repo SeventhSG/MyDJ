@@ -1,8 +1,13 @@
 """Thumbs up and thumbs down on transitions, and what the planner learns from them.
 
 Votes are stored one per line in %LOCALAPPDATA%/MyDJ/ratings.jsonl:
-    {"t": unix time, "a": fingerprint, "b": fingerprint, "move": technique, "mood": name, "vote": 1 | -1 | 0}
+    {"t": unix time, "a": fingerprint, "b": fingerprint, "move": technique, "mood": name, "vote": 2 | 1 | -1 | 0}
 A later vote on the same pair, move and mood replaces the earlier one; 0 takes a vote back.
+2 is a super like (dev builds): it counts double.
+
+Super likes and comments also go to %LOCALAPPDATA%/MyDJ/feedback.jsonl with the transition's
+details (titles, move, plan, judge verdict), the training set for a later fine tune:
+    {"t", "a", "b", "move", "mood", "vote" or "note", "ctx": {...}}
 
 The planner reads two things from them:
 - a move's standing: every vote on that move counts (full weight in the same mood, half in another,
@@ -22,6 +27,9 @@ from pathlib import Path
 MOVE_CAP = 2.5          # most a move's standing can add or take away
 PAIR_DOWN = -8.0        # this pair with this move was voted down: almost never again
 PAIR_UP = 3.0
+PAIR_SUPER = 5.0        # this pair with this move was super liked: do it again
+SUPER = 2
+TRAIN_AT = 100          # noted transitions before a fine tune is worth it
 HALF_LIFE_D = 4.0       # days for an old vote to count half
 
 _lock = threading.Lock()
@@ -31,6 +39,51 @@ _memo: tuple[float, dict] | None = None
 def ratings_path() -> Path:
     base = os.environ.get("LOCALAPPDATA") or str(Path.home() / ".cache")
     return Path(base) / "MyDJ" / "ratings.jsonl"
+
+
+def feedback_path() -> Path:
+    return ratings_path().with_name("feedback.jsonl")
+
+
+def _append(f: Path, row: dict) -> None:
+    f.parent.mkdir(parents=True, exist_ok=True)
+    line = json.dumps(row, default=str, ensure_ascii=False)
+    with _lock, f.open("a", encoding="utf-8") as fh:
+        fh.write(line + "\n")
+
+
+def _noted_keys() -> set:
+    """(a, b, move) of every transition with a comment."""
+    keys = set()
+    try:
+        with feedback_path().open(encoding="utf-8") as fh:
+            for line in fh:
+                try:
+                    r = json.loads(line)
+                    if r.get("note"):
+                        keys.add((str(r["a"]), str(r["b"]), str(r["move"])))
+                except (ValueError, KeyError, TypeError):
+                    continue
+    except OSError:
+        pass
+    return keys
+
+
+def noted() -> dict:
+    """How many transitions carry a vote or a comment, and how many until a fine tune."""
+    keys = {(a, b, mv) for (a, b, mv, _md) in _load()} | _noted_keys()
+    supers = sum(1 for (v, _t) in _load().values() if v == SUPER)
+    return {"noted": len(keys), "super": supers, "train_at": TRAIN_AT}
+
+
+def note(a: str, b: str, move: str, mood: str, text: str, ctx: dict | None = None) -> dict:
+    """Store a comment on one transition."""
+    text = (text or "").strip()[:1000]
+    if not text:
+        raise ValueError("The comment is empty")
+    _append(feedback_path(), {"t": round(time.time()), "a": a, "b": b, "move": move, "mood": mood,
+                              "note": text, "ctx": ctx or {}})
+    return noted()
 
 
 def _load() -> dict:
@@ -56,7 +109,7 @@ def _load() -> dict:
                     continue                      # a damaged line is skipped, not fatal
                 if v == 0:
                     votes.pop(key, None)
-                elif v in (1, -1):
+                elif v in (SUPER, 1, -1):
                     votes[key] = (v, t)
     except OSError:
         return {}
@@ -64,25 +117,25 @@ def _load() -> dict:
     return votes
 
 
-def record(a: str, b: str, move: str, mood: str, vote: int) -> dict:
-    """Store a vote (1, -1, or 0 to take it back). Returns the move's new standing."""
-    if vote not in (1, 0, -1):
-        raise ValueError("vote must be 1, 0 or -1")
-    f = ratings_path()
-    f.parent.mkdir(parents=True, exist_ok=True)
-    line = json.dumps({"t": round(time.time()), "a": a, "b": b, "move": move, "mood": mood, "vote": vote})
-    with _lock, f.open("a", encoding="utf-8") as fh:
-        fh.write(line + "\n")
-    return {"move": move, "standing": round(move_bias(move, mood), 2), "votes": count(move)}
+def record(a: str, b: str, move: str, mood: str, vote: int, ctx: dict | None = None) -> dict:
+    """Store a vote (2 super like, 1, -1, or 0 to take it back). Returns the move's new standing."""
+    if vote not in (SUPER, 1, 0, -1):
+        raise ValueError("vote must be 2, 1, 0 or -1")
+    _append(ratings_path(), {"t": round(time.time()), "a": a, "b": b, "move": move, "mood": mood, "vote": vote})
+    if vote == SUPER:
+        _append(feedback_path(), {"t": round(time.time()), "a": a, "b": b, "move": move, "mood": mood,
+                                  "vote": vote, "ctx": ctx or {}})
+    return {"move": move, "standing": round(move_bias(move, mood), 2), "votes": count(move), **noted()}
 
 
 def count(move: str) -> dict:
-    up = down = 0
+    up = down = sup = 0
     for (_, _, mv, _), (v, _t) in _load().items():
         if mv == move:
             up += v > 0
             down += v < 0
-    return {"up": up, "down": down}
+            sup += v == SUPER
+    return {"up": up, "down": down, "super": sup}
 
 
 def move_bias(move: str, mood: str) -> float:
@@ -112,8 +165,10 @@ def adjust(cands, a_fp: str, b_fp: str, mood: str) -> None:
     for p in cands:
         mb = move_bias(p.technique, mood)
         pv = pair_vote(a_fp, b_fp, p.technique)
-        p.score += mb + (PAIR_DOWN if pv < 0 else PAIR_UP if pv > 0 else 0.0)
-        if pv < 0:
+        p.score += mb + (PAIR_DOWN if pv < 0 else PAIR_SUPER if pv == SUPER else PAIR_UP if pv > 0 else 0.0)
+        if pv == SUPER:
+            p.reasons.append("you super liked this exact mix before")
+        elif pv < 0:
             p.reasons.append("you gave this exact mix a thumbs down before")
         elif pv > 0:
             p.reasons.append("you gave this exact mix a thumbs up before")

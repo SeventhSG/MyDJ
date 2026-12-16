@@ -3,7 +3,13 @@
 
 import { mockIPC } from "@tauri-apps/api/mocks";
 import { emit } from "@tauri-apps/api/event";
-import demo from "./demo.json";
+import bundled from "./demo.json";
+
+// A plan made from your own library (tools/make_demo.py) wins over the bundled one. It holds your
+// song paths, so it is git-ignored and never leaves this machine.
+const local = Object.values(import.meta.glob("./demo.local.json", { eager: true, import: "default" }))[0] as
+  (typeof bundled & { fine?: Record<string, number[][]> }) | undefined;
+const demo = local ?? bundled;
 
 export function installDemo() {
   const saved = JSON.parse(localStorage.getItem("mydj.settings") ?? "{}");
@@ -24,6 +30,15 @@ export function installDemo() {
       if (c === "library.analyze") return { tracks };
       if (c === "set.plan" || c === "set.request") return tl;
       if (c === "fetch") return { files: [] };
+      if (c === "set.fine") {
+        const fine: Record<string, number[][]> = {};
+        for (const w of (args.args?.want ?? []) as { index: number; key: string }[]) {
+          const d = (tl.decks as { path: string; wave_key?: string }[])[w.index];
+          const rows = d && local?.fine?.[`${d.path}|${w.key}`];
+          if (rows?.length) fine[String(w.index)] = rows;
+        }
+        return { fine };
+      }
       if (c === "sfx.list") return { folder: "C:/Users/demo/AppData/Local/MyDJ/sounds", sounds: [
         ["Air horn", "horn"], ["Dub siren", "siren"], ["Sub drop boom", "boom"], ["Reverse cymbal", "sweep"],
         ["Crowd cheer", "crowd"], ["Laser", "laser"], ["Record scratch", "scratch"], ["Hey shout", "crowd"],
