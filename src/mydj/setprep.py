@@ -1,0 +1,146 @@
+"""Low-cost selection for the opening songs and successive queue batches."""
+from . import djprior, genre
+from .mood import MOODS, arc_target, track_energy
+
+# Set programming: a DJ plays a style in a run and changes it rarely, on a song that bridges.
+# Leaving a genre while it still has songs waiting costs more than any energy or tempo miss, so
+# runs only break for a far better match. A change goes to a neighbouring style (rap to pop)
+# before a far one (rock to rap), and a far one only when nothing closer is left.
+GENRE_STAY = 30.0
+GENRE_STEP = {-1: 4.0, 0: 0.0, 1: 10.0, 2: 28.0}
+# Beatmixing holds within about 4% (Rock The Dancefloor); past that the tempo resets audibly.
+TEMPO_FREE = 0.04
+TEMPO_COST = 400.0
+# 2026-12-18 hip hop set: 72 into 143 BPM and keys 5 to 7 apart sounded "unrelated".
+HALF_DOUBLE = 15.0   # a half or double time pair
+MATCH = 8.0          # weight of the key and tempo match (djprior.harmonic_cost, 0 to about 6.5)
+
+
+def take(paths, contexts, tags, mood, count, previous=None, position=0, total=None):
+    from .ratings import listener_profile, order_bias
+    from .compat import tempo_gap
+    from .ordermodel import predict_row
+
+    songs = list(paths)
+    if previous:
+        songs.append(previous)
+    tracks = [contexts[p].ta for p in songs]
+    genres = genre.fill(tracks, [contexts[p] for p in songs], [tags.get(p, "") for p in songs])
+    energy = track_energy(tracks)
+    arc = "wave" if mood == "auto" else MOODS[mood].arc
+    profile = listener_profile("normal" if mood == "auto" else mood)
+    last = len(paths) if previous else None
+    indices = list(range(len(paths)))
+    left = {}
+    for j in indices:
+        left[genres[j].lower()] = left.get(genres[j].lower(), 0) + 1
+    result = []
+    while indices and len(result) < count:
+        fraction = (position + len(result)) / max(1, (total or len(paths)) - 1)
+        target = arc_target(fraction, arc)
+
+        def cost(j):
+            penalty = 2.5 * (energy[j] - target) ** 2
+            if last is None:
+                return penalty
+            a, b = tracks[last], tracks[j]
+            gap, ratio = tempo_gap(a.bpm, b.bpm)
+            same = genres[last].lower() == genres[j].lower()
+            style = 0.0 if same else (GENRE_STEP[genre.genre_gap(genres[last], genres[j])]
+                                      + (GENRE_STAY if left.get(genres[last].lower(), 0) else 0.0))
+            # Continue penalizing large resets after harmonic_cost saturates.
+            return (penalty + MATCH * djprior.harmonic_cost(a, b)
+                    + TEMPO_COST * max(0, gap - TEMPO_FREE) + (HALF_DOUBLE if ratio != 1 else 0)
+                    + style
+                    - 2 * djprior.order_score(a, b, energy[last], energy[j])
+                    - order_bias(a.fingerprint, b.fingerprint, mood, gap, profile=profile))
+
+        nearby = sorted(indices, key=cost)[:8]
+        if last is not None and mood in ("normal", "auto"):
+            prob = predict_row(contexts[songs[last]], genres[last],
+                               [(contexts[songs[j]], genres[j]) for j in nearby])
+            if prob is not None:
+                nearby = [j for _, j in sorted((cost(j) - 8 * p, j) for j, p in zip(nearby, prob))]
+        last = nearby[0]
+        indices.remove(last)
+        left[genres[last].lower()] -= 1
+        result.append(last)
+    if previous is None and count >= len(paths) > 3:
+        result = _polish(result, tracks, genres, energy, arc, mood, profile, position, total or len(paths))
+    return [paths[j] for j in result]
+
+
+def _polish(order, tracks, genres, energy, arc, mood, profile, position, total, budget_s=1.0):
+    """Greedy picks strand awkward songs at the end. Move single songs and runs of up to three
+    to where the whole set scores better: genre changes, tempo resets, key clashes, the
+    listener's votes and the energy curve, all counted over the full order."""
+    import time
+
+    import numpy as np
+
+    from .compat import tempo_gap
+    from .ratings import order_bias
+
+    n = len(order)
+    C = np.zeros((n, n))
+    for i in range(n):
+        for j in range(n):
+            if i == j:
+                continue
+            a, b = tracks[i], tracks[j]
+            gap, ratio = tempo_gap(a.bpm, b.bpm)
+            style = 0.0 if genres[i].lower() == genres[j].lower() else GENRE_STAY + GENRE_STEP[genre.genre_gap(genres[i], genres[j])]
+            C[i, j] = (MATCH * djprior.harmonic_cost(a, b) + TEMPO_COST * max(0, gap - TEMPO_FREE) + (HALF_DOUBLE if ratio != 1 else 0)
+                       + style - 2 * djprior.order_score(a, b, energy[i], energy[j])
+                       - order_bias(a.fingerprint, b.fingerprint, mood, gap, profile=profile))
+    T = np.array([arc_target((position + k) / max(1, total - 1), arc) for k in range(n)])
+    E = np.asarray(energy, float)
+
+    def score(o):
+        o = np.asarray(o)
+        return float(C[o[:-1], o[1:]].sum() + 2.5 * ((E[o] - T) ** 2).sum())
+
+    best, best_s = list(order), score(order)
+    deadline = time.perf_counter() + budget_s
+    improved = True
+    while improved and time.perf_counter() < deadline:
+        improved = False
+        for size in (1, 2, 3):
+            for i in range(n - size + 1):
+                seg, rest = best[i:i + size], best[:i] + best[i + size:]
+                for k in range(len(rest) + 1):
+                    if k == i:
+                        continue
+                    cand = rest[:k] + seg + rest[k:]
+                    sc = score(cand)
+                    if sc < best_s - 1e-6:
+                        best, best_s, improved = cand, sc, True
+                        break
+                if time.perf_counter() > deadline:
+                    return best
+    return best
+
+
+def transcriptions(session, paths):
+    """Run one local stem per idle step. No model downloads or network fallback."""
+    from .words import MODEL, transcribe
+    model = None
+    for path in paths:
+        ctx = session.ctx.get(path)
+        if ctx is None or ctx.words is not None:
+            continue
+        if model is None:
+            try:
+                from faster_whisper import WhisperModel
+                model = WhisperModel(MODEL, device="cpu", compute_type="int8",
+                                     local_files_only=True, cpu_threads=2)
+            except (ImportError, OSError, ValueError, RuntimeError):
+                session.out.event("progress", task="lyrics_unavailable")
+                return
+        try:
+            words = transcribe(ctx.ta, model)
+            with session.compute:
+                ctx.words = words
+        except Exception as exc:
+            session.out.event("progress", task="lyrics_failed", error=type(exc).__name__)
+        yield path

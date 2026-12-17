@@ -1,4 +1,5 @@
 <script lang="ts">
+  import Creativity from "../ui/Creativity.svelte";
   // The questions MyDJ asks before it takes over: the room, the order, the songs. Then it preps.
   import { app, type Mood } from "../state.svelte";
   import XIcon from "phosphor-svelte/lib/XIcon";
@@ -33,8 +34,8 @@
 <div class="scrim" onclick={() => !app.preparing && (app.setupOpen = false)}>
   <div class="dlg" role="dialog" tabindex="-1" aria-modal="true" aria-label="AI mode setup" onclick={(e) => e.stopPropagation()}>
     <header>
-      <div class="persona"><span class="av"><Logo size={18} /></span><div><div class="name">MyDJ</div><div class="muted small">your DJ tonight</div></div></div>
-      <div class="steps mono">{#each [0, 1, 2] as i}<span class:on={step >= i}></span>{/each}</div>
+      <div class="persona"><span class="av"><Logo size={16} /></span><div class="name">Set up the AI DJ</div></div>
+      <div class="steps"><span class="silk">Step {Math.min(step, 2) + 1} of 3</span>{#each [0, 1, 2] as i}<i class:on={step >= i}></i>{/each}</div>
       {#if !app.preparing}<button class="x" aria-label="Close" onclick={() => (app.setupOpen = false)}><XIcon size={16} /></button>{/if}
     </header>
 
@@ -58,6 +59,7 @@
           <span class="on-name">Keep my order</span><span class="muted small">Plays them as picked and finds the best transition for each pair.</span>
         </button>
       </div>
+      <Creativity />
       <footer><button class="btn ghost" onclick={() => (step = 0)}>Back</button><button class="btn primary" onclick={() => (step = 2)}>Next</button></footer>
     {:else if step === 2}
       <h2 class="q">Ready to prep {songs.length} songs?</h2>
@@ -65,7 +67,7 @@
         <p class="muted">There are not enough songs yet. Add a music folder in the library first.</p>
         <footer><button class="btn ghost" onclick={() => (step = 1)}>Back</button><button class="btn primary" onclick={() => { app.setupOpen = false; app.view = "library"; }}>Open library</button></footer>
       {:else}
-        <p class="muted">MyDJ listens to every song first: beats, keys, where the vocals sit, where each verse ends. New songs take about half a minute each, songs it has heard before are instant. Requests during the set slot in after the next song.</p>
+        <p class="muted">MyDJ plans your whole set, then renders upcoming songs while you listen. New songs need time for beat and vocal analysis.</p>
         <footer><button class="btn ghost" onclick={() => (step = 1)}>Back</button><button class="btn primary" onclick={go}>Prep the set</button></footer>
       {/if}
     {:else}
@@ -82,29 +84,33 @@
 </div>
 
 <style>
-  .scrim { position: fixed; inset: 0; z-index: 20; display: grid; place-items: center; background: color-mix(in oklab, var(--bg) 70%, transparent); backdrop-filter: blur(6px); animation: fade 160ms var(--ease-out); }
-  .dlg { width: min(640px, calc(100vw - 48px)); background: var(--panel); border: 1px solid var(--line); border-radius: 14px; padding: 22px; display: grid; gap: 18px; animation: rise 220ms var(--ease-out); }
-  header { display: flex; align-items: center; gap: 16px; }
+  .scrim { position: fixed; inset: 0; z-index: 20; display: grid; place-items: center; background: color-mix(in oklab, #000 62%, transparent); animation: fade 160ms var(--ease-out); }
+  .dlg { width: min(640px, calc(100vw - 48px)); background: var(--panel); border: 1px solid var(--line-hi); border-radius: 10px; padding: 0 24px 20px; display: grid; gap: 20px; box-shadow: 0 24px 64px #000a; animation: rise 220ms var(--ease-out); }
+  header { display: flex; align-items: center; gap: 16px; height: 52px; margin: 0 -24px; padding: 0 12px 0 20px; border-bottom: 1px solid var(--line); }
   .persona { display: flex; gap: 10px; align-items: center; flex: 1; }
-  .av { width: 34px; height: 34px; border-radius: 50%; display: grid; place-items: center; background: var(--well); color: var(--accent); border: 1px solid var(--line); }
-  .name { font-weight: 600; }
-  .steps { display: flex; gap: 4px; }
-  .steps span { width: 18px; height: 3px; border-radius: 2px; background: var(--line); }
-  .steps span.on { background: var(--accent); }
-  .x { border: none; background: none; color: var(--muted); padding: 6px; border-radius: 6px; }
-  .q { margin: 0; font-size: 20px; font-weight: 600; letter-spacing: -0.02em; }
-  .opts { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
-  .opt { display: grid; gap: 4px; text-align: left; padding: 14px; border-radius: var(--radius); border: 1px solid var(--line); background: var(--well); transition: border-color 120ms var(--ease-out); }
-  .opt:hover { border-color: color-mix(in oklab, var(--text) 25%, var(--line)); }
-  .opt.on { border-color: var(--accent); background: color-mix(in oklab, var(--accent) 8%, var(--well)); }
+  .av { width: 28px; height: 28px; border-radius: var(--radius-sm); display: grid; place-items: center; background: var(--well); color: var(--accent); box-shadow: inset 0 0 0 1px var(--line); }
+  .name { font-weight: 600; font-size: 14px; }
+  .steps { display: flex; gap: 4px; align-items: center; }
+  .steps .silk { margin-right: 8px; }
+  .steps i { width: 16px; height: 3px; border-radius: 2px; background: var(--line-hi); }
+  .steps i.on { background: var(--accent); }
+  .x { border: 1px solid transparent; background: none; color: var(--muted); width: 28px; height: 28px; display: grid; place-items: center; border-radius: var(--radius-sm); }
+  .x:hover { color: var(--text); background: var(--raise); border-color: var(--line); }
+  .q { margin: 0; font-size: 22px; font-weight: 600; letter-spacing: -0.01em; }
+  .opts { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  .opt { position: relative; display: grid; gap: 4px; text-align: left; padding: 14px 14px 14px 40px; border-radius: var(--radius); border: 1px solid var(--line); background: var(--well); transition: border-color 120ms var(--ease-out), background 120ms var(--ease-out); }
+  .opt::before { content: ""; position: absolute; left: 14px; top: 16px; width: 14px; height: 14px; border-radius: 50%; box-shadow: inset 0 0 0 1px var(--line-hi); background: var(--panel); }
+  .opt:hover { border-color: var(--line-hi); }
+  .opt.on { border-color: color-mix(in oklab, var(--accent) 55%, var(--line)); background: var(--raise); }
+  .opt.on::before { box-shadow: inset 0 0 0 4px var(--accent); background: var(--accent-ink); }
   .on-name { font-weight: 600; }
   .small { font-size: 12px; }
-  p { margin: 0; }
-  footer { display: flex; justify-content: space-between; }
+  p { margin: 0; line-height: 1.55; }
+  footer { display: flex; justify-content: space-between; padding-top: 16px; margin: 0 -24px; padding-left: 24px; padding-right: 24px; border-top: 1px solid var(--line); }
   .pbar { height: 4px; border-radius: 2px; background: var(--well); overflow: hidden; }
   .pbar div { height: 100%; background: var(--accent); transform-origin: left; transition: transform 300ms var(--ease-out); }
   .pbar.busy div { width: 30%; animation: slide 1.2s ease-in-out infinite; }
   @keyframes slide { from { transform: translateX(-100%); } to { transform: translateX(340%); } }
   @keyframes fade { from { opacity: 0; } }
-  @keyframes rise { from { opacity: 0; transform: translateY(8px) scale(0.99); } }
+  @keyframes rise { from { opacity: 0; transform: translateY(8px); } }
 </style>

@@ -174,13 +174,17 @@
 <section class="ann">
   <div class="head">
     <h1 class="h1">Announcements</h1>
-    <p class="muted">Spoken over the music, with the music turned down under the voice.
-      Voice: <span class="v">{voice}</span>
-      <button class="link" onclick={() => (app.view = "settings")}>Change</button></p>
+    <p class="muted">Spoken over the music, with the music turned down under the voice.</p>
+    <button class="voice" onclick={() => (app.view = "settings")} title="Change the voice in Settings">
+      <span class="silk">Voice</span><span class="v">{voice}</span><span class="chg">Change</span>
+    </button>
   </div>
 
   <div class="cols">
-    <div class="compose">
+    <div class="stack">
+    <div class="panel compose">
+      <div class="phead"><span class="ptitle">{editing ? "Edit announcement" : "New announcement"}</span></div>
+      <div class="pbody form">
       <label class="field">
         <span class="label">What to say</span>
         <textarea bind:this={area} class="input ta" rows="3" maxlength="400" bind:value={text}
@@ -227,15 +231,18 @@
         {#if editing}<button class="btn ghost" onclick={reset}>Cancel</button>{/if}
       </div>
       {#if error}<p class="small err">{error}</p>{/if}
+      </div>
+    </div>
 
-      <div class="intro">
-        <div class="ih">
-          <h2 class="h2">Song intros</h2>
-          <label class="switch">
+      <div class="panel intro">
+        <div class="phead">
+          <span class="ptitle">Song intros</span>
+          <label class="switch ih">
             <input type="checkbox" checked={app.settings.intro.on} onchange={(e) => setIntro({ on: (e.currentTarget as HTMLInputElement).checked })} />
-            <span class="knob"></span><span>{app.settings.intro.on ? "On" : "Off"}</span>
+            <span class="tg"></span><span>{app.settings.intro.on ? "On" : "Off"}</span>
           </label>
         </div>
+        <div class="pbody form">
         <p class="small muted">MyDJ names the next song as it comes in.</p>
         <div class="inline">
           <input class="input grow" maxlength="200" value={app.settings.intro.text} aria-label="Song intro text"
@@ -245,11 +252,14 @@
             {#each [1, 2, 3, 4, 5, 8] as n}<option value={n}>{n === 1 ? "Every song" : `Every ${n} songs`}</option>{/each}
           </select>
         </div>
+        </div>
       </div>
     </div>
 
-    <div class="side">
-      <h2 class="h2">Scheduled</h2>
+    <div class="stack">
+    <div class="panel">
+      <div class="phead"><span class="ptitle">Scheduled</span><span class="pmeta">{list.length || ""}</span></div>
+      <div class="pbody">
       {#if list.length === 0}
         <p class="empty muted">Nothing scheduled. Write something, pick when, and press Schedule.</p>
       {:else}
@@ -264,7 +274,7 @@
               <div class="acts">
                 <label class="switch sm" title={a.on ? "On" : "Off"}>
                   <input type="checkbox" checked={a.on} onchange={() => toggle(a)} aria-label="On" />
-                  <span class="knob"></span>
+                  <span class="tg"></span>
                 </label>
                 <button class="icon" onclick={() => sayNow(a.text)} disabled={busy} aria-label="Say it now" title="Say it now"><PlayIcon size={15} /></button>
                 <button class="icon" onclick={() => edit(a)} aria-label="Edit" title="Edit"><PencilSimpleIcon size={15} /></button>
@@ -275,7 +285,11 @@
         </ul>
       {/if}
 
-      <h2 class="h2 said">Said this session</h2>
+      </div>
+    </div>
+    <div class="panel">
+      <div class="phead"><span class="ptitle">Said this session</span><span class="pmeta">{app.announcer.log.length || ""}</span></div>
+      <div class="pbody">
       {#if app.announcer.log.length === 0}
         <p class="empty muted">Nothing said yet.</p>
       {:else}
@@ -289,63 +303,57 @@
           {/each}
         </ul>
       {/if}
+      </div>
+    </div>
     </div>
   </div>
 </section>
 
 <style>
-  .ann { flex: 1; overflow: auto; padding: 24px 32px 40px; display: grid; align-content: start; gap: 20px; max-width: 1180px; }
-  .head p { margin: 6px 0 0; font-size: 13px; }
-  .v { color: var(--text); }
-  .link { border: none; background: none; padding: 0 0 0 6px; color: var(--accent); font-size: 13px; }
-  .link:hover { text-decoration: underline; }
-  .cols { display: grid; grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr); gap: 40px; align-items: start; }
+  .ann { flex: 1; min-height: 0; overflow: auto; padding: 24px 32px 48px; display: grid; align-content: start; gap: 20px; }
+  .head { display: grid; grid-template-columns: minmax(0, 1fr) auto; grid-template-rows: auto auto; column-gap: 24px; align-items: end; max-width: 1240px; }
+  .head p { margin: 6px 0 0; grid-column: 1; }
+  .voice { grid-column: 2; grid-row: 1 / 3; align-self: end; display: flex; align-items: center; gap: 10px; height: 32px; padding: 0 12px; border-radius: var(--radius-sm); border: 1px solid var(--line-hi); background: var(--raise); font-size: 13px; }
+  .voice .v { color: var(--text); }
+  .voice .chg { color: var(--muted); font-size: 12px; }
+  .voice:hover .chg { color: var(--text); }
+  .cols { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); gap: 16px; align-items: start; max-width: 1240px; }
   @media (max-width: 1050px) { .cols { grid-template-columns: 1fr; } }
-  .compose, .side { display: grid; gap: 14px; align-content: start; }
+  .stack { display: grid; gap: 16px; align-content: start; min-width: 0; }
+  .form { display: grid; gap: 14px; }
   .field { display: grid; gap: 6px; }
-  .ta { height: auto; padding: 10px 12px; resize: vertical; min-height: 84px; line-height: 1.45; font: inherit; }
+  .ta { min-height: 96px; font: inherit; }
   .tokens { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
-  .chip { border: 1px solid var(--line); background: var(--panel); border-radius: var(--pill); padding: 3px 10px; font-size: 12px; }
-  .chip:hover { border-color: var(--accent); }
-  .chip.ny { margin-left: 8px; color: var(--accent); border-color: color-mix(in oklab, var(--accent) 45%, var(--line)); }
+  .tokens .label { margin-right: 4px; }
+  button.chip { border: 0; height: 24px; cursor: pointer; transition: color 120ms var(--ease-out), box-shadow 120ms var(--ease-out); }
+  button.chip:hover { color: var(--text); box-shadow: inset 0 0 0 1px var(--line-hi); }
+  .chip.ny { margin-left: 8px; color: var(--accent); box-shadow: inset 0 0 0 1px color-mix(in oklab, var(--accent) 45%, var(--line)); }
   .count { margin-left: auto; font-size: 11px; }
-  .seg { display: inline-flex; flex-wrap: wrap; border: 1px solid var(--line); border-radius: var(--pill); padding: 3px; width: max-content; max-width: 100%; }
-  .seg button { border: none; background: none; padding: 6px 12px; border-radius: var(--pill); color: var(--muted); font-size: 13px; }
-  .seg button.on { background: var(--accent); color: var(--accent-ink); }
-  .inline { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 13px; }
-  .num { width: 70px; }
+  .seg { flex-wrap: wrap; width: max-content; max-width: 100%; }
+  .inline { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 13px; color: var(--text-2); }
+  .num { width: 72px; }
   .grow { flex: 1; min-width: 200px; }
-  .check { display: inline-flex; gap: 6px; align-items: center; }
-  .check input { accent-color: var(--accent); }
-  .row { display: flex; gap: 8px; flex-wrap: wrap; }
-  .intro { margin-top: 10px; padding-top: 18px; border-top: 1px solid var(--line); display: grid; gap: 10px; }
-  .ih { display: flex; align-items: center; justify-content: space-between; }
+  .check { display: inline-flex; gap: 8px; align-items: center; }
+  .row { display: flex; gap: 8px; flex-wrap: wrap; padding-top: 2px; }
+  .ih { margin-left: auto; font-size: 12px; }
   .small { font-size: 12px; margin: 0; }
   .err { color: var(--danger); }
-  .empty { margin: 0; font-size: 13px; padding: 14px 0; }
-  .items, .log { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
-  .item { display: flex; gap: 12px; align-items: center; padding: 10px 12px; border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--panel); }
+  .empty { margin: 0; font-size: 12px; }
+  .items, .log { list-style: none; margin: 0; padding: 0; display: grid; }
+  .item { display: flex; gap: 12px; align-items: center; padding: 10px 0; border-bottom: 1px solid var(--line); }
+  .item:first-child { padding-top: 0; }
+  .item:last-child { border-bottom: 0; padding-bottom: 0; }
   .item.off .text { color: var(--muted); }
-  .item.editing { border-color: var(--accent); }
-  .body { flex: 1; min-width: 0; display: grid; gap: 3px; }
-  .text { margin: 0; font-size: 13px; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; line-clamp: 2; -webkit-box-orient: vertical; }
+  .item.editing { box-shadow: inset 2px 0 0 var(--accent); padding-left: 10px; }
+  .body { flex: 1; min-width: 0; display: grid; gap: 4px; }
+  .text { margin: 0; font-size: 13px; color: var(--text); overflow-wrap: anywhere; }
   .sep { margin-right: 4px; }
   .acts { display: flex; align-items: center; gap: 2px; flex: none; }
-  .icon { border: none; background: none; width: 30px; height: 30px; display: grid; place-items: center; border-radius: var(--radius-sm); color: var(--muted); }
-  .icon:hover { color: var(--text); background: var(--well); }
-  .icon:disabled { opacity: 0.4; }
-  .said { margin-top: 14px; }
-  .log li { display: grid; grid-template-columns: 52px 1fr auto; gap: 10px; font-size: 12px; padding: 4px 0; }
-  .lt { min-width: 0; }
+  .acts .switch { margin-right: 6px; }
+  .icon { width: 28px; height: 28px; display: grid; place-items: center; border: 1px solid transparent; border-radius: var(--radius-sm); background: none; color: var(--muted); }
+  .icon:hover:not(:disabled) { color: var(--text); background: var(--raise); border-color: var(--line); }
+  .log li { display: grid; grid-template-columns: 48px minmax(0, 1fr) auto; gap: 12px; padding: 6px 0; font-size: 12px; border-bottom: 1px solid var(--line); }
+  .log li:last-child { border-bottom: 0; }
+  .lt { color: var(--text-2); overflow-wrap: anywhere; }
   .src { font-size: 11px; }
-  .switch { display: inline-flex; align-items: center; gap: 10px; cursor: pointer; width: max-content; font-size: 13px; }
-  .switch input { position: absolute; opacity: 0; }
-  .switch .knob { width: 38px; height: 22px; border-radius: var(--pill); background: var(--well); border: 1px solid var(--line); position: relative; transition: background 140ms var(--ease-out); }
-  .switch .knob::after { content: ""; position: absolute; top: 2px; left: 2px; width: 16px; height: 16px; border-radius: 50%; background: var(--muted); transition: transform 140ms var(--ease-out), background 140ms var(--ease-out); }
-  .switch input:checked + .knob { background: var(--accent); border-color: transparent; }
-  .switch input:checked + .knob::after { transform: translateX(16px); background: var(--accent-ink); }
-  .switch input:focus-visible + .knob { outline: 2px solid var(--accent); outline-offset: 2px; }
-  .switch.sm .knob { width: 30px; height: 18px; }
-  .switch.sm .knob::after { width: 12px; height: 12px; }
-  .switch.sm input:checked + .knob::after { transform: translateX(12px); }
 </style>

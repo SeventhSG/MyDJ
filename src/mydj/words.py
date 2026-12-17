@@ -129,7 +129,12 @@ def transcribe(ta, model=None) -> list[Word]:
         from faster_whisper import WhisperModel
 
         model = WhisperModel(MODEL, device="cpu", compute_type="int8")
-    segments, _ = model.transcribe(str(vocals_path(ta.path)), word_timestamps=True, multilingual=True,
+    import soundfile as sf
+    from scipy.signal import resample_poly
+
+    samples, sr = sf.read(str(vocals_path(ta.path)), dtype="float32", always_2d=True)
+    mono = resample_poly(samples.mean(axis=1), 16000, sr)
+    segments, _ = model.transcribe(mono, word_timestamps=True, multilingual=True,
                                    vad_filter=True, beam_size=5, condition_on_previous_text=False)
     words = []
     for seg in segments:

@@ -13,7 +13,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/images/live.gif" width="900" alt="MyDJ playing a lyric loop: A's last line loops over B's beat, then gets scratched into B">
+  <img src="docs/images/live.gif" width="900" alt="MyDJ at the decks: two platters, the mixer, both waveforms, the next move and why, with the AI's hands on the controls">
 </p>
 
 Pick songs from your own library, tell MyDJ what the room is like, and it plays a continuous set.
@@ -31,16 +31,26 @@ a singer mid-word.
   a verse.
 - **Real DJ moves, not crossfades.** Lyric loops scratched into the next drop, roll into drop,
   bends, mashups, a vocal over the next beat, drums first intros, acapella drops, bass swaps,
-  filter swaps and builds, and a back and forth trade for pairs that match perfectly. Soft songs
+  filter swaps and builds, a back and forth trade, and a beat juggle that swaps only the beats
+  while the first singer rides on. The showy ones only go to pairs that truly sync. Soft songs
   only get the gentle moves: an ease, a filter out, a long blend.
+- **Lands on a line, not in the middle of one.** The next song comes in where its singer or
+  rapper starts a line, never halfway through a bar of words.
 - **Matches tempo and key.** It grades every pair (tempo within a few percent, keys the same,
   relative or next door on the Camelot wheel) and only lets the showy moves loose on pairs that
-  fit. Genres are recognised by ear, and a focus picker steers the rest of the set to a vibe or
-  a genre.
+  fit. Genres are recognised by ear (melodic rap included) and the order keeps each genre
+  together instead of jumping between worlds. A focus picker steers the rest of the set to a
+  vibe or a genre.
 - **Vocal aware.** It separates the voice from the beat, so the next song's vocals come in on a
   line, never on top of the last one.
 - **Learns.** Thumbs up or down on any transition. Behind that sits a model trained on thousands
   of judged transitions that picks the move each pair of songs suits best.
+- **Starts in seconds.** A big playlist starts after the first few transitions are planned; the
+  whole queue shows right away and the rest is planned in order while the set plays.
+- **Your own sounds, in key.** Drop a pack of keyed risers and booms (one file per root note,
+  the note at the end of the name, like `Riser C.wav` or `Boom F#_Gb.wav`) into
+  `%LOCALAPPDATA%\MyDJ\sounds\fx` and MyDJ plays the one in the song's key, with the riser
+  peaking on the drop. A soundboard and a pad of live FX sit next to the decks.
 - **Live controls.** Requests slot in after the next song. An FX pad has filter, echo, rolls,
   scratches, builds and a speed control that slows the whole mix down.
 - **Take a set anywhere.** Export the deck or any playlist as one `.mydjdeck` file: the songs
@@ -60,7 +70,7 @@ a singer mid-word.
 ## A look inside
 
 <p align="center">
-  <img src="docs/images/deck.png" width="900" alt="The decks during a mashup: two platters, the mixer, the set strip, why this move, live FX and pads">
+  <img src="docs/images/deck.png" width="900" alt="The decks mid set: the set strip, both waveforms, platters with the AI's hands, the mixer, the next move with a rating, live FX, pads, sounds and the queue">
 </p>
 
 <table>
@@ -69,7 +79,7 @@ a singer mid-word.
     <td width="50%"><img src="docs/images/mood.png" alt="Prepping a set: what is the room like right now?"></td>
   </tr>
   <tr>
-    <td align="center"><sub>Playlists work like folders. Give one a genre and MyDJ knows when the mood switches.</sub></td>
+    <td align="center"><sub>A library like a DJ browser: playlists as folders, genre, BPM and key for every song.</sub></td>
     <td align="center"><sub>Tell it the room, and it plans the order and every transition before the first beat.</sub></td>
   </tr>
 </table>

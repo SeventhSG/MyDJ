@@ -29,9 +29,12 @@ import re
 import numpy as np
 
 GENRE_VERSION = 1
-# Rap vs singing: chroma peakiness of the vocal stem. Calibrated on the library (2026-12-11):
-# rap songs sit at 0.20 to 0.31, sung pop and pop folk at 0.33 and up.
-RAP_PEAK = 0.32
+# Rap vs singing: chroma peakiness of the vocal stem and syllables per sung second. Refit
+# 2026-12-18 on 88 songs by known rappers and 28 by known singers: melodic rap (Lil Baby, Don
+# Toliver, Travis Scott) sits up to 0.35, so 0.32 called a third of the rap Pop. 0.355 and 3.3
+# catch 67 of 88 rappers (was 56) and take 2 of 28 singers (was 1).
+RAP_PEAK = 0.355
+RAP_ONSETS = 3.3
 
 GENRES = ("Bulgarian rap", "Pop folk", "Turkish rap", "Turkish pop", "Greek", "Hip hop", "Dance", "Rock",
           "Chill", "Pop")
@@ -186,7 +189,7 @@ def style(ta, vm, measure: bool = True) -> str:
     peak = d.get("vox_peak", 0.5)
     sub = sub_share(ta)
     fb = fold_bpm(ta.bpm)
-    rap = act >= 0.45 and ons >= 3.2 and peak < RAP_PEAK
+    rap = act >= 0.45 and ons >= RAP_ONSETS and peak < RAP_PEAK
     if rap:
         return "rap"
     kick = d.get("kick_on_beat", 1.0)

@@ -30,6 +30,20 @@
     { id: "kill", label: "CLEAR", key: "v", kind: "tap", tip: "Every pad effect off" },
   ];
 
+  // The pad that matches what the AI is doing on its own, so its hand has a real pad to play.
+  const aiId = $derived.by(() => {
+    if (!ai) return null;
+    if (ai.includes("BUILD")) return "b1";
+    if (ai === "FAKE DROP" || ai === "DRUM BREAK") return "break";
+    if (ai === "DROP") return "kill";
+    if (ai === "RUN IT BACK") return "tape";
+    if (ai === "BEAT ROLL") return "s4";
+    if (ai === "BEAT OUT" || ai === "BASS DOWN") return "down";
+    if (ai === "BASS UP") return "up";
+    return null;
+  });
+  const sentence = (x: string) => x.charAt(0) + x.slice(1).toLowerCase();
+
   let lit = $state<Record<string, boolean>>({});
   let err = false;
   const timers = new Set<ReturnType<typeof setTimeout>>();
@@ -153,12 +167,12 @@
 
 <div class="lp">
   <div class="head">
-    <span class="label">PADS</span>
-    <span class="mono ai" class:on={!!ai} data-ctl="pads">{ai ? `AI: ${ai}` : "KEYS 1-4 Q-R A-F Z-V"}</span>
+    <span class="label">Pads</span>
+    <span class="ai" class:on={!!ai} data-ctl="pads">{ai ? `AI: ${sentence(ai)}` : "Keys 1-4, Q-R, A-F, Z-V"}</span>
   </div>
   <div class="grid">
     {#each PADS as p (p.id)}
-      <button class="pad mono" class:on={lit[p.id]} class:hold={p.kind === "hold"} title={`${p.tip} (${p.key.toUpperCase()})`}
+      <button class="pad mono" class:on={lit[p.id]} class:aion={aiId === p.id} data-ctl={aiId === p.id ? "ai-pad" : undefined} class:hold={p.kind === "hold"} title={`${p.tip} (${p.key.toUpperCase()})`}
         onpointerdown={(e) => { (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId); down(p); }}
         onpointerup={() => up(p)} onpointercancel={() => up(p)}>
         <span>{p.label}</span><i>{p.key.toUpperCase()}</i>
@@ -170,19 +184,20 @@
 <style>
   .lp { display: grid; gap: 6px; }
   .head { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
-  .label { font: 500 10px/1.2 var(--mono); letter-spacing: 0.1em; color: var(--muted); }
-  .ai { font-size: 9px; letter-spacing: 0.08em; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .ai.on { color: var(--accent); }
+  .label { font-size: 12px; font-weight: 500; color: var(--muted); }
+  .ai { font-size: 11px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .ai.on { color: var(--text-2); }
   .grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 4px; }
   .pad {
     position: relative; height: 22px; border-radius: 4px; border: 1px solid var(--line);
-    background: var(--well); color: color-mix(in oklab, var(--text) 78%, var(--panel));
+    background: var(--raise); color: var(--text-2);
     font-size: 9px; letter-spacing: 0.05em; touch-action: none; user-select: none;
     display: grid; place-items: center; padding: 0 4px;
   }
-  .pad.hold { box-shadow: inset 0 -2px 0 color-mix(in oklab, var(--accent) 30%, transparent); }
+  .pad.hold { box-shadow: inset 0 -2px 0 var(--line-hi); }
+  .pad.aion { border-color: color-mix(in oklab, var(--accent) 60%, var(--line)); color: var(--text); }
   .pad i { position: absolute; right: 3px; top: 2px; font-style: normal; font-size: 7px; opacity: 0.45; }
-  .pad:hover { border-color: var(--muted); }
+  .pad:hover { border-color: var(--line-hi); color: var(--text); }
   .pad.on { background: var(--accent); color: var(--accent-ink); border-color: transparent; }
   .pad.on i { opacity: 0.7; }
 </style>

@@ -150,9 +150,16 @@ class Session:
         self._appender: threading.Thread | None = None
         self._fp_memo: dict[tuple, str] = {}     # (path, size, mtime) -> audio fingerprint
         self._learn_q: list[str] = []            # library songs to learn while the app is idle
+        self._warm_paths: tuple[str, ...] = ()
+        self._warming = None
         self._learn_wake = threading.Event()
         self._learner: threading.Thread | None = None
-        self._plans: dict = {}                   # planned moves of the playing set, reused on replans
+        self.creativity = 50
+        self._lyrics = None
+        self._optimize = False
+        self._fixed: set[str] = set()            # queued songs whose place the set plan already chose
+        self._recovered = set()
+        self._plans: dict = {}                 # planned moves of the playing set, reused on replans
         self.genres: dict[str, str] = {}         # path -> genre, from the library's playlists
         self.focus: dict | None = None           # the deck's mood/genre focus: kind, value, mood, from (path)
         self._watch_mtimes: dict[str, float] = {}
@@ -199,6 +206,10 @@ class Session:
         """Queue library songs to analyse in the background, so a set made from them later
         preps in seconds. Runs only while nothing plays or renders, one song at a time."""
         with self.lock:
+            from .setprep import transcriptions
+            self._warm_paths = tuple(dict.fromkeys(paths))
+            self._lyrics = transcriptions(self, self._warm_paths)
+            self._warming = None
             known = set(self._learn_q)
             self._learn_q += [p for p in paths if p not in self.ctx and p not in known]
             if self._learner is None or not self._learner.is_alive():
@@ -278,6 +289,30 @@ class Session:
     def _idle(self) -> bool:
         return not self.streaming and not self.in_progress
 
+    def _warm_step(self):
+        from . import livemix
+        from .ordercache import warm_pairs
+
+        if not hasattr(livemix, "order_score"):
+            return False     # pair warming belongs to the tuned planner; the 0.5.1 one does not use it
+
+        with self.lock:
+            if self._warming is None:
+                paths = [p for p in self._warm_paths if p in self.ctx]
+                self._warm_paths = ()
+                self._warming = warm_pairs([self.ctx[p] for p in paths], self._genres(paths))
+            work = self._warming
+        try:
+            return next(work)
+        except StopIteration:
+            pass
+        except Exception:
+            traceback.print_exc(file=sys.stderr)
+        with self.lock:
+            if self._warming is work:
+                self._warming = None
+        return False
+
     def _learn_loop(self) -> None:
         from .analysis import analyze_file
         from .planner_vocal import load_context
@@ -288,12 +323,29 @@ class Session:
             with self.lock:
                 self._learn_q = [p for p in self._learn_q if p not in self.ctx]
                 p = self._learn_q[0] if self._learn_q else None
-            if p is None:
-                self._learn_wake.clear()
+                lyrics = self._lyrics if not (p or self._warm_paths or self._warming) else None
+                wait = p is None and not (self._warm_paths or self._warming or lyrics)
+                if wait:
+                    self._learn_wake.clear()
+            if wait:
                 self._learn_wake.wait(60)
                 continue
-            if not self._idle() or not self.compute.acquire(blocking=False):
+            if lyrics and self._idle() and not self.compute.locked():
+                if next(lyrics, None) is None:
+                    with self.lock:
+                        if self._lyrics is lyrics:
+                            self._lyrics = None
+                continue
+            if lyrics or not self._idle() or not self.compute.acquire(blocking=False):
                 time.sleep(2)                    # the user comes first
+                continue
+            if p is None:
+                try:
+                    worked = self._warm_step()
+                finally:
+                    self.compute.release()
+                if worked:
+                    time.sleep(0.1)
                 continue
             self._prefetch_next(p)
             try:
@@ -318,10 +370,11 @@ class Session:
     def _moods(self, order: list[str]) -> list[str | None] | None:
         """Mood per transition: the focus's mood from the song where the focus began, the set's before."""
         f = self.focus
-        if not f or not f.get("mood") or f.get("from") not in order:
-            return None
-        k = order.index(f["from"])
-        return [None if i < k else f["mood"] for i in range(max(0, len(order) - 1))]
+        k = order.index(f["from"]) if f and f.get("mood") and f.get("from") in order else len(order)
+        keep = {(a, b): tr.plan.extra.get("mood") for a, b, tr in
+                zip(self.order, self.order[1:], self.mix.transitions)} if self.mix else {}
+        return [keep.get((a, b)) if i < k else f["mood"]
+                for i, (a, b) in enumerate(zip(order, order[1:]))]
 
     FOCUS_MOOD = {"sad": "chill", "chill": "chill", "groove": "normal", "hype": "hype"}
 
@@ -371,7 +424,7 @@ class Session:
                 with self.compute:
                     idx = plan_order([self.tracks[p] for p in fit], [self.ctx[p] for p in fit],
                                      self.FOCUS_MOOD.get(value, mood) if kind == "vibe" else mood,
-                                     log=lambda *_: None, genres=self._genres(fit))
+                                     log=lambda *_: None, genres=self._genres(fit), parallel=True)
                 fit = [fit[i] for i in idx]
             with self.lock:
                 self.focus = {"kind": kind, "value": value, "from": head[-1],
@@ -380,50 +433,94 @@ class Session:
         tracks, ctx = [self.tracks[p] for p in order], [self.ctx[p] for p in order]
         with self.compute:
             mix = build_live_mix(tracks, ctx, mood, reuse=self._plans, genres=self._genres(order),
-                                 moods=self._moods(order))
+                                 moods=self._moods(order), creativity=self.creativity, **self._whole(order))
         with self.lock:
             self.order = order
             self._adopt(mix)
         cur = max([i for i, d in enumerate(self.mix.decks) if d.g_start <= self.play_t] or [0])
         self.prerender(cur, 3)
-        return {**timeline(self.mix, self.ctx, self.genres),
+        return {**self._tl(self.mix),
                 "focus": {"kind": kind, "value": value, "next": len(fit), "later": len(rest)}}
 
-    def plan(self, paths: list[str], mood: str, keep_order: bool, genres: dict | None = None) -> dict:
+    def plan(self, paths: list[str], mood: str, keep_order: bool, genres: dict | None = None,
+             creativity: int = 50) -> dict:
         from .livemix import build_live_mix, plan_order
 
-        # Learn just enough to start (songs already learned count); the rest joins the set in
-        # the background while it plays, so a big playlist never blocks the start.
-        START_WITH = 4
-        pending = [p for p in paths if p not in self.ctx]
-        ready_n = len(paths) - len(pending)
-        self.analyze(pending[:max(0, min(START_WITH, len(paths)) - ready_n)])
-        later = [p for p in paths if p not in self.ctx]
-        paths = [p for p in paths if p in self.ctx]
+        from .setprep import take
+        from .mood import MOODS
+        if type(creativity) is not int or not 0 <= creativity <= 100:
+            raise ValueError("Creativity must be an integer from 0 to 100.")
+        if mood != "auto" and mood not in MOODS:
+            raise ValueError("Unknown mood")
+        paths = list(dict.fromkeys(paths))
+        tags = dict(genres or {})
+        # Commit the whole timeline once. Render workers can then run ahead without
+        # an append replacing the decks under an active render.
+        missing = [p for p in paths if p not in self.ctx]
+        if missing:
+            self.analyze(missing)
+        failed = [p for p in paths if p not in self.ctx]
+        if failed:
+            raise ValueError(f"Could not analyze {len(failed)} selected songs, starting with {Path(failed[0]).name}.")
         if len(paths) < 2:
-            self.analyze(later[:2])
-            later = [p for p in later if p not in self.ctx]
-            paths = [p for p in paths if p in self.ctx] + [p for p in self.ctx if p in later]
-            if len(paths) < 2:
-                raise ValueError("A set needs at least two songs that analysed cleanly.")
-        if genres is not None:
-            self.genres = {str(k): str(v) for k, v in genres.items() if v}
+            raise ValueError("A set needs at least two songs.")
+        fast = len(paths) > 5
+        if fast and not keep_order:
+            paths = take(paths, self.ctx, tags, mood, len(paths))
+        self.genres = tags
         with self.compute:
             tracks = [self.tracks[p] for p in paths]
             ctx = [self.ctx[p] for p in paths]
-            if not keep_order:
-                idx = plan_order(tracks, ctx, mood, log=lambda *_: None, genres=self._genres(paths))
+            if not keep_order and not fast:
+                idx = plan_order(tracks, ctx, mood, log=lambda *_: None, genres=self._genres(paths), parallel=True)
                 tracks, ctx, paths = [tracks[i] for i in idx], [ctx[i] for i in idx], [paths[i] for i in idx]
-            self._plans = {}
-            self.focus = None
-            mix = build_live_mix(tracks, ctx, mood, reuse=self._plans, genres=self._genres(paths))
+            # The whole order is chosen now. Only the opening songs get their moves before the set
+            # can start; the rest keep their places and are planned in the background, in order.
+            head = paths[:self.HORIZON]
+            plans = {}
+            mix = build_live_mix(tracks[:len(head)], ctx[:len(head)], mood, reuse=plans,
+                                 genres=self._genres(head), creativity=creativity, set_length=len(paths), pool=tracks)
         with self.lock:
-            self.order, self.mood = paths, mood
+            self._plans, self.focus, self.creativity = plans, None, creativity
+            self._append_q = paths[len(head):]
+            self._fixed = set(self._append_q)
+            self._optimize = not keep_order
+            self._recovered = set()
+            self.play_t = 0.0
+            self.order, self.mood = head, mood
             self._adopt(mix)
-        self.prerender(0, 2)
-        if later:
-            self.append_later(later)
-        return {**timeline(self.mix, self.ctx, self.genres), "pending": len(later)}
+            if self._append_q and (self._appender is None or not self._appender.is_alive()):
+                self._appender = threading.Thread(target=self._append_loop, daemon=True, name="append")
+                self._appender.start()
+            pending = len(self._append_q)
+            tl = self._tl(mix)
+        self.prerender()
+        return {**tl, "pending": pending}
+
+    HORIZON = 6       # songs planned before a set can start; the rest join in the background
+    CHUNK = 8         # queued songs planned per background step
+
+    def _whole(self, order: list[str]) -> dict:
+        """The set a replan belongs to: the songs placed so far plus the queued ones, so energy
+        and the arc position match the whole set however much of it is planned yet."""
+        pool = [self.tracks[p] for p in dict.fromkeys(order + list(self._append_q)) if p in self.tracks]
+        return {"pool": pool, "set_length": len(pool)}
+
+    def _tl(self, mix) -> dict:
+        """The timeline plus the songs still waiting for their moves, so the queue shows whole."""
+        return {**timeline(mix, self.ctx, self.genres), "queue": self._queue_info()}
+
+    def _queue_info(self) -> list[dict]:
+        """Songs waiting to join the set, in the order they will play. Call with the lock held."""
+        out = []
+        placed = set(self.order)
+        for p in self._append_q:
+            if p in placed:
+                continue
+            ta = self.tracks.get(p)
+            out.append({"path": p, "title": ta.title if ta else Path(p).stem,
+                        "bpm": round(ta.bpm, 1) if ta else None, "key": ta.camelot_str if ta else None})
+        return out
 
     def append_later(self, paths: list[str]) -> int:
         """Queue songs for the end of the playing set; each is learned, then added on its own,
@@ -447,31 +544,60 @@ class Session:
             with self.lock:
                 if not self._append_q or self.mix is None:
                     self._append_q.clear()
+                    self._appender = None
                     return
-                path = self._append_q[0]
+                from .setprep import take
+                plans = self._plans
+                ready = [p for p in self._append_q if p in self.ctx and p not in self.order]
+                run = []                       # the set plan already placed these: keep that order
+                for p in self._append_q:
+                    if p not in self._fixed or p not in self.ctx or len(run) >= self.CHUNK:
+                        break
+                    if p not in self.order:
+                        run.append(p)
+                if run:
+                    batch = run
+                elif ready and self._optimize:
+                    batch = take(ready, self.ctx, self.genres, self.mood, 5, previous=self.order[-1],
+                                 position=len(self.order), total=len(self.order) + len(self._append_q))
+                else:
+                    batch = [self._append_q[0]]
+                path = batch[0]
             try:
                 if path not in self.ctx:
                     self.analyze([path])
                 if path in self.ctx:
                     with self.lock:
-                        order = [p for p in self.order if p != path] + [path]
+                        if plans is not self._plans or self.mix is None:
+                            continue
+                        before = self.mix
+                        order = self.order + [p for p in batch if p not in self.order]
                         tracks, ctx, mood = [self.tracks[p] for p in order], [self.ctx[p] for p in order], self.mood
                     with self.compute:
-                        mix = build_live_mix(tracks, ctx, mood, reuse=self._plans, genres=self._genres(order),
-                                             moods=self._moods(order))
+                        mix = build_live_mix(tracks, ctx, mood, reuse=plans, genres=self._genres(order),
+                                             moods=self._moods(order), creativity=self.creativity, **self._whole(order))
                     with self.lock:
+                        if self.mix is not before:
+                            batch = []
+                            continue
                         self.order = order
                         self._adopt(mix)
-                        tl = timeline(self.mix, self.ctx, self.genres)
+                        tl = self._tl(self.mix)
                         cur = max([i for i, d in enumerate(self.mix.decks) if d.g_start <= self.play_t] or [0])
                     self.prerender(cur, 3)
                     self.out.event("timeline", **tl)
-            except Exception as e:  # noqa: BLE001 - one bad file must not stop the rest
-                self.out.event("progress", task="append_failed", path=path, error=str(e))
+            except Exception as e:  # retry a failed batch one song at a time
+                if len(batch) > 1:
+                    with self.lock:
+                        self._optimize = False
+                        self._fixed = set()
+                    batch = []
+                else:
+                    self.out.event("progress", task="append_failed", path=path, error=str(e))
             finally:
                 with self.lock:
-                    if path in self._append_q:
-                        self._append_q.remove(path)
+                    if plans is self._plans:
+                        self._append_q = [p for p in self._append_q if p not in batch]
                     left = len(self._append_q)
             self.out.event("progress", task="append", left=left)
 
@@ -496,7 +622,7 @@ class Session:
                 nxt += 1
             if path in self.order[: nxt + 1]:
                 # Already playing or coming up next: nothing to move.
-                return {**timeline(self.mix, self.ctx, self.genres), "request": {"after": self.order.index(path) - cur}}
+                return {**self._tl(self.mix), "request": {"after": self.order.index(path) - cur}}
             order = [p for p in self.order if p != path]
             at = min(nxt + 1, len(order))
             # Its slot starts when the song now at that slot starts; push it back a song at a
@@ -510,13 +636,13 @@ class Session:
             mood = self.mood
         with self.compute:
             mix = build_live_mix(tracks, ctx, mood, reuse=self._plans, genres=self._genres(order),
-                                 moods=self._moods(order))
+                                 moods=self._moods(order), creativity=self.creativity, **self._whole(order))
         with self.lock:
             self.order = order
             self._adopt(mix)
         cur = max([i for i, d in enumerate(self.mix.decks) if d.g_start <= self.play_t] or [0])
         self.prerender(cur, 3)
-        return {**timeline(self.mix, self.ctx, self.genres), "request": {"after": after}}
+        return {**self._tl(self.mix), "request": {"after": after}}
 
     def clear(self) -> None:
         """Take everything off the decks: stop the music, forget the set and the songs waiting to
@@ -527,6 +653,7 @@ class Session:
             self.order = []
             self.deck_files = {}
             self._append_q.clear()
+            self._fixed = set()
             self._plans = {}
             self._bg_failed = {}
             self.play_t = 0.0
@@ -556,6 +683,13 @@ class Session:
     def _upgrade(self) -> None:
         """Attributes added since this session started (serve.py swapped in live): defaults."""
         self.__dict__.setdefault("verdicts", {})
+        self.__dict__.setdefault("creativity", 50)
+        self.__dict__.setdefault("_lyrics", None)
+        self.__dict__.setdefault("_optimize", False)
+        self.__dict__.setdefault("_fixed", set())
+        self.__dict__.setdefault("_recovered", set())
+        self.__dict__.setdefault("_warm_paths", ())
+        self.__dict__.setdefault("_warming", None)
 
     # ---- the judge
 
@@ -603,27 +737,36 @@ class Session:
         with JUDGE_SLOTS:
             self._judge_one_now(mix, k, metas)
 
-    def _judge_one_now(self, mix, k: int, metas: dict) -> None:
-        from .judge import judge, record
+    @staticmethod
+    def _score(mix, k, metas):
+        from .judge import judge
+        from .movequality import judge_plan
         from .render import SR
+        tr = mix.transitions[k]
+        w0, w1 = max(0.0, tr.t_start - 12.0), tr.t_end + 20.0
+        a0, a1 = int(w0 * SR), int(w1 * SR)
+        ys = []
+        for d in (tr.a, tr.b):
+            f, s0, n = metas[d]
+            y = np.zeros((2, a1 - a0), np.float32)
+            lo, hi = max(a0, s0), min(a1, s0 + n)
+            if hi > lo:
+                mm = np.memmap(f, dtype=np.float32, mode="r", shape=(n, 2))
+                y[:, lo - a0:hi - a0] = mm[lo - s0:hi - s0].T
+                del mm
+            ys.append(y)
+        p = tr.plan
+        v = judge(ys[0], ys[1], w0, tr.t_start, tr.t_end, tech=p.technique, t_drop=p.extra.get("t_drop"),
+                  key_distance=p.key_distance)
+        return judge_plan(v, p)
+
+    def _judge_one_now(self, mix, k: int, metas: dict) -> None:
+        from .judge import record
 
         try:
             tr = mix.transitions[k]
-            w0, w1 = max(0.0, tr.t_start - 12.0), tr.t_end + 20.0
-            a0, a1 = int(w0 * SR), int(w1 * SR)
-            ys = []
-            for d in (tr.a, tr.b):
-                f, s0, n = metas[d]
-                y = np.zeros((2, a1 - a0), np.float32)
-                lo, hi = max(a0, s0), min(a1, s0 + n)
-                if hi > lo:
-                    mm = np.memmap(f, dtype=np.float32, mode="r", shape=(n, 2))
-                    y[:, lo - a0:hi - a0] = mm[lo - s0:hi - s0].T
-                    del mm
-                ys.append(y)
             p = tr.plan
-            v = judge(ys[0], ys[1], w0, tr.t_start, tr.t_end, tech=p.technique, t_drop=p.extra.get("t_drop"),
-                      key_distance=p.key_distance)
+            v = self._score(mix, k, metas)
             with self.lock:
                 self.verdicts[self._tr_id(mix, k)] = v
                 if self.mix is not mix:
@@ -635,12 +778,86 @@ class Session:
                     if k < 0:
                         return
                 self.judged[k] = v
+                judged_mix = self.mix
             self.out.event("judged", index=k, move=p.technique, score=v["score"], grade=v["grade"],
                            verdict=v["verdict"], notes=v["notes"][:3])
             A, B = mix.decks[tr.a].ta, mix.decks[tr.b].ta
             record(A.fingerprint, B.fingerprint, p.technique, p.extra.get("mood", self.mood), v, source="live")
+            if v["score"] < 65 and p.extra.get("alternatives") and not p.extra.get("manual_choice"):
+                self._recover(judged_mix, k, v["score"])
         except Exception as e:  # noqa: BLE001 - a verdict is a nice extra, never a reason to stop
             print(f"judge {k} failed: {e}", file=sys.stderr)
+
+    def _recover(self, mix, k, score):
+        with self.lock:
+            if not mix or self.mix is not mix or k >= len(mix.transitions):
+                return
+            pair = tuple(self.order[k:k + 2])
+            if pair in self._recovered or mix.transitions[k].plan.extra.get("manual_choice"):
+                return
+            self._recovered.add(pair)
+        for move in mix.transitions[k].plan.extra.get("alternatives", ()):
+            try:
+                if self.change_move(k, move, mix, score):
+                    return
+            except ValueError:
+                continue
+
+    def change_move(self, k, move, original, old_score=None):
+        """Keep the live plan until a replacement is ready and still has enough lead."""
+        from .livemix import build_live_mix
+        with self.lock:
+            if original is None or self.mix is not original or type(k) is not int or not 0 <= k < len(original.transitions):
+                raise ValueError("The queue changed. Choose a move again.")
+            tr = original.transitions[k]
+            if not isinstance(move, str) or move not in tr.plan.extra.get("alternatives", ()):
+                raise ValueError("That move is unavailable.")
+            order, plans = list(self.order), self._plans.copy()
+            mood, moods = self.mood, self._moods(order)
+            tags, creativity = self._genres(order), self.creativity
+        with self.compute:
+            candidate = build_live_mix([self.tracks[p] for p in order], [self.ctx[p] for p in order],
+                                       mood, plans, tags, moods, creativity, (k, move), **self._whole(order))
+        def safe():
+            if self.mix is not original:
+                return False
+            if not self.streaming and self.play_t <= 0:
+                return True
+            limit = max(self.play_t + self.REQUEST_LEAD_S, self.next_chunk_t + 2)
+            for a, b in zip(original.decks, candidate.decks):
+                start = min([a.g_start, b.g_start] + [x.start for x in (*a.loops, *b.loops)])
+                if start < limit and (a.g_start != b.g_start or _deck_key(a) != _deck_key(b)):
+                    return False
+            return True
+
+        with self.lock:
+            if not safe():
+                return False
+        if old_score is not None:
+            metas = {}
+            for i in (tr.a, tr.b):
+                d = candidate.decks[i]
+                with self.lock:
+                    lk = self.deck_locks.setdefault(i, threading.Lock())
+                with lk:
+                    metas[i] = _deck_meta(self._prepare_file(i, d, trial=True), d)
+            verdict = self._score(candidate, k, metas)
+            if verdict["score"] < max(70, old_score + 8):
+                return False
+        else:
+            candidate.transitions[k].plan.extra["manual_choice"] = True
+        with self.lock:
+            if not safe():
+                return False
+            if old_score is not None:
+                candidate.transitions[k].plan.extra.pop("manual_choice", None)
+                candidate.transitions[k].plan.reasons.insert(0, "A higher-scoring replacement for a weak transition")
+            self._plans.update(plans)
+            self._adopt(candidate)
+            self.out.event("timeline", **self._tl(candidate))
+            self.out.event("progress", task="rendered", ready=sorted(self.deck_files))
+        self.prerender()
+        return True
 
     # ---- rendering
 
@@ -697,15 +914,23 @@ class Session:
         self._judge_ready(i)
 
     def _render_deck(self, i: int) -> None:
-        from .render import SR, Mix, iter_parts
-
         with self.lock:
             if i in self.deck_files or self.mix is None or i >= len(self.mix.decks):
                 return
             d = self.mix.decks[i]
+        f = self._prepare_file(i, d)
+        with self.lock:
+            if self.mix is not None and i < len(self.mix.decks) and self.mix.decks[i] is d:
+                self.deck_files[i] = _deck_meta(f, d)
+            keep = {v[0] for v in self.deck_files.values()}
+        cap_cache(keep)
+
+    def _prepare_file(self, i, d, trial=False):
+        from .render import SR, Mix, iter_parts
         f = deck_file(d)
-        if not f.exists():
-            self.out.event("progress", task="render", deck=i, title=d.ta.title)
+        if not f.exists() or not f.with_suffix(".json").exists():
+            if not trial:
+                self.out.event("progress", task="render", deck=i, title=d.ta.title)
             with self.render_slots:
                 parts = list(iter_parts(Mix([d], []), progress=lambda *_: None))
             spans = [(p.start, p.start + p.instrumental.shape[1]) for p in parts]
@@ -724,11 +949,7 @@ class Session:
             tmp.replace(f)
             g0 = int(round(float(d.g_start) * SR))
             f.with_suffix(".json").write_text(json.dumps({"start_rel": s0 - g0, "frames": len(y)}), encoding="utf-8")
-        with self.lock:
-            if self.mix is not None and i < len(self.mix.decks) and self.mix.decks[i] is d:
-                self.deck_files[i] = _deck_meta(f, d)
-            keep = {v[0] for v in self.deck_files.values()}
-        cap_cache(keep)
+        return f
 
     def chunk(self, t0: float, t1: float) -> np.ndarray:
         """Master audio for [t0, t1), limited, from the cached decks."""
@@ -740,7 +961,7 @@ class Session:
             metas = dict(self.deck_files)
             decks = list(self.mix.decks)
         for i, d in enumerate(decks):
-            if d.t_last + 1 < t0 - WARMUP_S or d.g_start - 1 > t1:
+            if not _in_window(d, t0, t1):
                 continue
             if i not in metas:
                 raise RuntimeError(f"deck {i} not rendered")
@@ -773,7 +994,7 @@ class Session:
             self.stream_gen += 1
 
     def _decks_needed(self, t0: float, t1: float) -> list[int]:
-        return [i for i, d in enumerate(self.mix.decks) if not (d.t_last + 1 < t0 - WARMUP_S or d.g_start - 1 > t1)]
+        return [i for i, d in enumerate(self.mix.decks) if _in_window(d, t0, t1)]
 
     def _stream(self, gen: int) -> None:
         from .render import SR
@@ -810,6 +1031,15 @@ class Session:
                     self.next_chunk_t = t1
         except Exception as e:  # noqa: BLE001
             self.out.event("error", where="stream", message=str(e), trace=traceback.format_exc(limit=4))
+
+
+def _in_window(d, t0: float, t1: float) -> bool:
+    """Previews can sound before the deck takes over the transport."""
+    if d.t_last + 1 < t0 - WARMUP_S:
+        return False
+    if d.g_start - 1 <= t1:
+        return True
+    return any(x.start <= t1 and x.end >= t0 - WARMUP_S for x in (*d.loops, *d.platters))
 
 
 def _deck_key(d) -> dict:
@@ -989,6 +1219,7 @@ def timeline(mix, ctx: dict | None = None, genres: dict | None = None) -> dict:
               "key_shift_hint": key_shift_hint(mix.decks[tr.a].ta, mix.decks[tr.b].ta),
               "switch": tr.plan.extra.get("switch"), "drop": round(tr.plan.extra.get("t_drop", tr.t_end), 3),
               **({"bass_swap": round(tr.plan.extra["t_bass_swap"], 4)} if "t_bass_swap" in tr.plan.extra else {}),
+              "alternatives": tr.plan.extra.get("alternatives", []),
               "why": tr.plan.reasons} for tr in mix.transitions]
     return {"duration": round(mix.duration, 3), "decks": decks, "transitions": trans}
 
@@ -1012,7 +1243,18 @@ def handle(s: Session, cmd: str, a: dict):
     if cmd == "library.analyze":
         return {"tracks": s.analyze(a["paths"])}
     if cmd == "set.plan":
-        return s.plan(a["paths"], a.get("mood", "normal"), bool(a.get("keep_order", False)), a.get("genres"))
+        return s.plan(a["paths"], a.get("mood", "normal"), bool(a.get("keep_order", False)), a.get("genres"), a.get("creativity", 50))
+    if cmd == "set.move":
+        with s.lock:
+            original = s.mix
+            k = a.get("index")
+            if (not original or type(k) is not int or not 0 <= k < len(original.transitions)
+                    or original.transitions[k].plan.technique != a.get("current")
+                    or s.order[k:k + 2] != a.get("paths")):
+                raise ValueError("The queue changed. Choose a move again.")
+        if not s.change_move(k, a.get("move"), original):
+            raise ValueError("This mix is already buffered. Choose a later transition.")
+        return {"changed": True}
     if cmd == "set.append":
         s.genres.update({str(k): str(v) for k, v in (a.get("genres") or {}).items() if v})
         return {"queued": s.append_later(a["paths"])}
@@ -1030,7 +1272,7 @@ def handle(s: Session, cmd: str, a: dict):
     if cmd == "set.state":
         # Lets a reloaded UI pick up the set that is already playing.
         with s.lock:
-            return {"timeline": timeline(s.mix, s.ctx, s.genres) if s.mix is not None else None,
+            return {"timeline": s._tl(s.mix) if s.mix is not None else None,
                     "streaming": bool(s.streaming), "mood": s.mood, "ready": sorted(s.deck_files),
                     "judged": {str(k): {kk: v[kk] for kk in ("score", "grade", "verdict", "notes")}
                                for k, v in s.judged.items() if v}}
@@ -1075,6 +1317,17 @@ def handle(s: Session, cmd: str, a: dict):
             except (OSError, ValueError):
                 continue
         return {"sets": sets}
+    if cmd == "move.skip":
+        from .ratings import record_skip
+        with s.lock:
+            i = a.get("index")
+            if s.mix and type(i) is int and 0 <= i < len(s.mix.transitions):
+                tr = s.mix.transitions[i]
+                if (tr.plan.technique == a.get("move") and s.order[i:i + 2] == a.get("paths")
+                        and tr.t_start - 1 <= s.play_t <= tr.t_end + 1):
+                    record_skip(s.mix.decks[i].ta.fingerprint, s.mix.decks[i + 1].ta.fingerprint,
+                                tr.plan.technique, tr.plan.extra.get("mood", s.mood))
+        return {}
     if cmd in ("move.rate", "move.note"):
         # Thumbs up or down (2 super like, 0 takes the vote back), or a comment, on one transition
         # of the playing set. Super likes and comments keep the transition's details for training.
@@ -1175,13 +1428,13 @@ def handle(s: Session, cmd: str, a: dict):
 OWN_THREAD = {"voice.say", "voice.list", "sfx.list", "sfx.decode", "deck.export", "deck.import", "update.fetch",
               "set.fine"}   # long file work must not wait behind analysis
 
-QUICK = {"ping", "player.position", "stream.stop", "stream.start", "set.state", "set.clear", "move.rate", "move.note", "move.noted"}
+QUICK = {"ping", "player.position", "stream.stop", "stream.start", "set.state", "set.clear", "move.skip", "move.rate", "move.note", "move.noted"}
 
 
 # Modules that hold no state worth keeping: reloaded in place when their source changes, so a
 # fix to the mixing engine applies without restarting the app. Order matters (dependencies first).
 RELOADABLE = ("keys", "planner", "mood", "words", "tricks", "planner_vocal", "smooth", "render", "ratings", "judge",
-              "remix", "movemodel", "livemix")
+              "remix", "setprep", "movequality", "vocalreply", "movemodel", "ordercache", "ordermodel", "orderworkers", "livemix")
 
 
 def reload_engine(s: "Session", force: bool = False) -> list[str]:

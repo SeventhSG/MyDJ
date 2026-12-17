@@ -54,6 +54,9 @@ class Loop:
     # end. The passes play back to back and the speed moves smoothly between the two, so
     # each pattern entry is one pass at the speed it has there.
     bend: tuple[float, float] | None = None
+    # (seconds, starting level): the loop rises from that level over its first seconds, where
+    # the outgoing deck's own tail still rings (two downbeats at once read as a volume jump).
+    fade_in: tuple[float, float] | None = None
     seam: float | None = None        # set when rendered: how alike the loop's two seams are (0..1)
     # Release: the loop does not stop dead when its pattern ends. Its last half pass rings on as
     # a reverb wash at this level (0 = off), high-passed so the next song's kick stays clean.
@@ -875,6 +878,13 @@ def _render_loop(lp: Loop, inst_src: np.ndarray, vox_src: np.ndarray | None):
         inst = np.concatenate([inst, np.zeros((2, grow), np.float32)], axis=1)
         vox = np.concatenate([vox, np.zeros((2, grow), np.float32)], axis=1)
         inst[:, total - k:] += wet
+    if lp.fade_in:
+        secs, lvl = lp.fade_in
+        n = min(inst.shape[1], int(secs * SR))
+        if n > 1:
+            ramp = np.linspace(lvl, 1.0, n, dtype=np.float32)
+            inst[:, :n] *= ramp
+            vox[:, :n] *= ramp
     return int(round(lp.start * SR)), inst, vox
 
 
@@ -982,12 +992,16 @@ def _vinyl_tone(x: np.ndarray, speed: np.ndarray, sr: float) -> np.ndarray:
 
 def _render_platter(pl: Platter, inst_src: np.ndarray, vox_src: np.ndarray | None):
     """Returns (global start sample, instrumental, vocals) for one platter move."""
-    if pl.kind == "riser":
-        y = riser(pl.dur, pl.gain, seed=int(pl.start * 1000) & 0xFFFF)
-        return int(round(pl.start * SR)), y, np.zeros_like(y)
-    if pl.kind == "impact":
-        # src carries the boom's pitch (Hz) for this kind: the song's root note, down low.
-        y = impact(pl.dur, pl.gain, f_end=pl.src or 45.0, seed=int(pl.start * 1000) & 0xFFFF)
+    if pl.kind in ("riser", "impact"):
+        # src carries the song's root note (Hz) for these kinds. A keyed sample from the user's
+        # own pack replaces the synth sound when one is installed (fxpack), at its loudness.
+        from . import fxpack
+
+        seed = int(pl.start * 1000) & 0xFFFF
+        y = (riser(pl.dur, pl.gain, seed=seed) if pl.kind == "riser"
+             else impact(pl.dur, pl.gain, f_end=pl.src or 45.0, seed=seed))
+        keyed = fxpack.render(pl.kind, pl.dur, pl.src, y, SR) if pl.src else None
+        y = keyed if keyed is not None else y
         return int(round(pl.start * SR)), y, np.zeros_like(y)
     if pl.kind == "throw":
         # The repeats go on the instrumental: they are an effect, not a voice that has to wait its turn.

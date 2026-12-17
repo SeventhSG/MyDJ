@@ -106,12 +106,13 @@
 
 <div class="fx">
   <div class="head">
-    <span class="label">LIVE FX</span>
+    <span class="label">Live FX</span>
     <span class="mono muted bpm">{beat > 0 ? `${(60 / beat).toFixed(0)} BPM` : "-"}</span>
   </div>
 
+  <div class="fsl">
   <div class="frow">
-    <span class="k mono">FILTER</span>
+    <span class="silk">Filter</span>
     <input class="slider" type="range" min="-1" max="1" step="0.01" value={filter} aria-label="Filter: left is low-pass, right is high-pass"
       oninput={(e) => setFilter(+(e.currentTarget as HTMLInputElement).value)}
       ondblclick={() => setFilter(0)} />
@@ -119,13 +120,14 @@
   </div>
 
   <div class="frow">
-    <span class="k mono">SPEED</span>
+    <span class="silk">Speed</span>
     <input class="slider" type="range" min="0.75" max="1.15" step="0.01" value={speed}
       aria-label="Speed of the whole set. It glides there; slower than 1x adds reverb. Double-click for 1x."
       title="The whole set glides to this speed, pitch and tempo together. Slower than 1x adds reverb. Double-click for 1x."
       oninput={(e) => setSpeed(+(e.currentTarget as HTMLInputElement).value)}
       ondblclick={() => setSpeed(1)} />
     <span class="v mono" class:lit={speed !== 1}>{speedLabel}</span>
+  </div>
   </div>
 
   <div class="eq" role="group" aria-label="Master EQ">
@@ -162,36 +164,38 @@
 </div>
 
 <style>
-  .fx { display: grid; gap: 10px; }
+  .fx { display: grid; gap: 8px; min-width: 0; }
+  .fsl { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
   .head { display: flex; justify-content: space-between; align-items: baseline; }
-  .label { font: 500 10px/1.2 var(--mono); letter-spacing: 0.1em; color: var(--muted); }
+  .label { font-size: 12px; font-weight: 500; color: var(--muted); }
   .bpm { font-size: 11px; }
-  .frow { display: grid; grid-template-columns: 52px 1fr 64px; gap: 10px; align-items: center; }
-  .k { font-size: 9px; letter-spacing: 0.1em; color: var(--muted); }
+  .frow { display: grid; grid-template-columns: auto minmax(0, 1fr) 36px; gap: 8px; align-items: center; }
   .v { font-size: 10px; color: var(--muted); text-align: right; }
-  .v.lit { color: var(--accent); }
-  .slider { width: 100%; accent-color: var(--accent); }
-  .eq { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
-  .band { display: grid; grid-template-columns: auto 1fr; grid-template-rows: auto auto; column-gap: 6px; align-items: center; }
-  .band .v { grid-column: 1 / -1; text-align: left; font-size: 9px; }
+  .v.lit { color: var(--text); }
+  .slider { width: 100%; min-width: 0; }
+  .eq { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+  .band { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; column-gap: 6px; align-items: center; min-width: 0; }
+  .band .v { font-size: 9px; }
   .kill {
     font-size: 9px; letter-spacing: 0.08em; padding: 3px 5px; border-radius: 3px;
-    border: 1px solid var(--line); background: var(--well); color: var(--muted);
+    border: 1px solid var(--line); background: var(--raise); color: var(--muted);
   }
-  .kill:hover { border-color: var(--muted); }
-  .kill.off { background: var(--accent); color: var(--accent-ink); border-color: transparent; }
-  .pads { display: grid; grid-template-columns: repeat(5, 1fr) auto; gap: 6px; }
+  .kill:hover { border-color: var(--line-hi); color: var(--text); }
+  .kill.off { color: var(--danger); border-color: color-mix(in oklab, var(--danger) 50%, var(--line)); }
+  /* Wraps onto a second row in a narrow card instead of running out of it. */
+  .pads { display: flex; flex-wrap: wrap; gap: 6px; }
+  .pads > .pad { flex: 1 1 36px; min-width: 36px; padding: 0 4px; }
   .pad {
-    height: 34px; border-radius: var(--radius-sm); border: 1px solid var(--line); background: var(--well);
-    font: 500 10px/1 var(--mono); letter-spacing: 0.06em; color: color-mix(in oklab, var(--text) 80%, var(--panel));
+    height: 30px; border-radius: var(--radius-sm); border: 1px solid var(--line); background: var(--raise);
+    font: 500 10px/1 var(--mono); letter-spacing: 0.04em; color: var(--text-2);
     transition: background 90ms var(--ease-out), border-color 90ms var(--ease-out); touch-action: none; user-select: none;
   }
-  .pad:hover { border-color: var(--muted); }
+  .pad:hover { border-color: var(--line-hi); color: var(--text); }
   .pad:active { transform: translateY(1px); }
   .pad.on { background: var(--accent); color: var(--accent-ink); border-color: transparent; }
-  .scr { display: flex; gap: 6px; }
+  .scr { display: flex; gap: 6px; flex: 1 1 auto; }
   .pad.wide { padding: 0 12px; }
   .seg { display: flex; border: 1px solid var(--line); border-radius: var(--radius-sm); overflow: hidden; }
-  .seg button { border: none; background: var(--well); color: var(--muted); font: 500 9px/1 var(--mono); letter-spacing: 0.06em; padding: 0 8px; }
-  .seg button.on { color: var(--text); background: color-mix(in oklab, var(--accent) 18%, var(--well)); }
+  .seg button { border: none; background: var(--raise); color: var(--muted); font: 500 9px/1 var(--mono); letter-spacing: 0.06em; padding: 0 8px; }
+  .seg button.on { color: var(--text); background: var(--line-hi); }
 </style>

@@ -5,10 +5,10 @@
   import type { Timeline } from "../engine";
   import { envAt } from "../board";
 
-  let { tl, t, ready = [], onseek }: { tl: Timeline; t: number; ready?: number[]; onseek?: (t: number) => void } = $props();
+  let { tl, t, ready = [], onseek, height = 64 }: { tl: Timeline; t: number; ready?: number[]; onseek?: (t: number) => void; height?: number } = $props();
   let canvas = $state<HTMLCanvasElement>();
   let width = $state(0);
-  const H = 64;
+  const H = $derived(height);
 
   const css = color;
 
@@ -97,11 +97,11 @@
 </script>
 
 <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
-<div class="strip" bind:clientWidth={width} onclick={click} title="Jump to a point in the set">
+<div class="strip" style:height={`${H}px`} bind:clientWidth={width} onclick={click} title="Jump to a point in the set">
   <canvas bind:this={canvas} style:height={`${H}px`}></canvas>
 </div>
 
 <style>
-  .strip { position: relative; height: 64px; background: var(--well); border-radius: var(--radius-sm); overflow: hidden; cursor: pointer; box-shadow: inset 0 0 0 1px var(--line); }
+  .strip { position: relative; height: auto; background: var(--well); border-radius: var(--radius-sm); overflow: hidden; cursor: pointer; box-shadow: inset 0 0 0 1px var(--line); }
   canvas { position: absolute; left: 0; top: 0; width: 100%; display: block; }
 </style>

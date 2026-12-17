@@ -60,7 +60,8 @@
 
 <style>
   .keys { position: relative; }
-  summary { cursor: pointer; color: var(--text); font-size: 11px; }
+  summary { cursor: pointer; color: var(--muted); font: 600 9px/1 var(--sans); letter-spacing: 0.1em; text-transform: uppercase; padding: 4px 0; }
+  summary:hover, details[open] summary { color: var(--text); }
   summary:focus-visible { outline: 1px solid var(--accent); outline-offset: 3px; }
   .popover {
     position: absolute; z-index: 4; right: 0; top: calc(100% + 10px);

@@ -44,6 +44,7 @@ export type DeckPlan = {
 };
 
 export type TransitionPlan = {
+  alternatives?: string[];
   a: number;
   b: number;
   start: number;
@@ -59,7 +60,9 @@ export type TransitionPlan = {
   why: string[];
 };
 
-export type Timeline = { duration: number; decks: DeckPlan[]; transitions: TransitionPlan[] };
+/** A song placed in the set whose moves are still being planned. */
+export type QueuedSong = { path: string; title: string; bpm: number | null; key: string | null };
+export type Timeline = { duration: number; decks: DeckPlan[]; transitions: TransitionPlan[]; queue?: QueuedSong[] };
 
 export type Device = { id: string; name: string; default: boolean };
 
@@ -103,8 +106,11 @@ export const engine = {
   setupRetry: () => invoke<boolean>("engine_setup_retry"),
   scan: (folders: string[]) => ai<{ files: string[]; added?: Record<string, number | null> }>("library.scan", { folders }),
   analyze: (paths: string[]) => ai<{ tracks: Track[] }>("library.analyze", { paths }),
-  plan: (paths: string[], mood: string, keepOrder: boolean, genres: Record<string, string> = {}) =>
-    ai<Timeline>("set.plan", { paths, mood, keep_order: keepOrder, genres }),
+  plan: (paths: string[], mood: string, keepOrder: boolean, genres: Record<string, string> = {}, creativity = 50) =>
+    ai<Timeline>("set.plan", { paths, mood, keep_order: keepOrder, genres, creativity }),
+  chooseMove: (index: number, current: string, move: string, paths: string[]) =>
+    ai("set.move", { index, current, move, paths }),
+  skipMove: (index: number, move: string, paths: string[]) => ai("move.skip", { index, move, paths }),
   append: (paths: string[], genres: Record<string, string> = {}) => ai<{ queued: number }>("set.append", { paths, genres }),
   request: (path: string, genre = "") => ai<Timeline & { request?: { after: number } }>("set.request", { path, genre }),
   clear: () => ai<{ cleared: boolean }>("set.clear"),

@@ -1,32 +1,40 @@
-@import "@fontsource-variable/geist";
+@import "@fontsource-variable/sora";
 @import "@fontsource-variable/geist-mono";
 
+/* MyDJ: the booth at night. Graphite like the anodised face of a club mixer, printed silkscreen
+   labels, recessed LCD readouts, and one accent that means "live". The colour lives in the
+   waveforms and the record label, never in the chrome. */
 :root {
-  --bg: #0d0e10;
-  --panel: #15171a;
-  --well: #0a0b0d;
-  --line: #24272c;
-  --text: #e9e7e2;
-  --muted: #8b8e94;
+  --bg: #0b0c0d;
+  --panel: #131416;
+  --raise: #1a1c1f;        /* caps, keys, buttons sitting on a panel */
+  --well: #08090a;         /* screens and slots cut into a panel */
+  --line: #222429;
+  --line-hi: #2e3137;
+  --text: #e8e6e1;
+  --text-2: #b4b2ad;
+  --muted: #7d8086;
   --accent: #ff6a2b;
   --accent-ink: #160803;
   --danger: #ff5a5a;
 
-  --radius: 10px;          /* panels */
-  --radius-sm: 6px;        /* inputs, rows */
-  --pill: 999px;           /* toggles and chips */
+  --radius: 8px;           /* panels */
+  --radius-sm: 4px;        /* inputs, rows, caps */
+  --pill: 999px;
   --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
-  --sans: "Geist Variable", system-ui, sans-serif;
+
+  /* Sora: geometric and wide-set, modern with a futuristic edge; Geist Mono for every figure. */
+  --sans: "Sora Variable", system-ui, sans-serif;
   --mono: "Geist Mono Variable", ui-monospace, monospace;
 
   color-scheme: dark;
   font-family: var(--sans);
-  font-size: 14px;
-  line-height: 1.45;
+  font-size: 12.5px;
+  line-height: 1.5;
   color: var(--text);
   background: var(--bg);
   -webkit-font-smoothing: antialiased;
-  font-feature-settings: "ss01", "cv11";
+  font-variant-numeric: tabular-nums;
 }
 
 /* Holiday decoration colours. Only for ornaments (lights, the record label, the mittens, confetti),
@@ -42,38 +50,151 @@
 
 * { box-sizing: border-box; }
 html, body { margin: 0; height: 100%; overflow: hidden; background: var(--bg); }
-button, input, select { font: inherit; color: inherit; }
+/* A desktop app, not a page: nothing selects on a drag, no rubber-band, no browser cursor tells. */
+body { user-select: none; -webkit-user-select: none; overscroll-behavior: none; cursor: default; }
+input, textarea, [contenteditable], .selectable { user-select: text; -webkit-user-select: text; }
+img, svg, canvas { -webkit-user-drag: none; }
+button, input, select, textarea { font: inherit; color: inherit; }
 button { cursor: pointer; }
+button:disabled { cursor: default; }
 ::selection { background: color-mix(in oklab, var(--accent) 35%, transparent); }
+:focus-visible { outline: 2px solid color-mix(in oklab, var(--accent) 80%, transparent); outline-offset: 2px; }
 
 .mono { font-family: var(--mono); font-variant-numeric: tabular-nums; letter-spacing: -0.01em; }
 .muted { color: var(--muted); }
 
-/* Buttons: one shape system. Rows and inputs 6px, panels 10px, toggles pill. */
+/* Type roles. Titles are narrow and firm, labels are silkscreen, values are mono. */
+.h1 { font-size: 22px; font-weight: 600; letter-spacing: -0.02em; line-height: 1.15; margin: 0; }
+.h2 { font-size: 14px; font-weight: 600; letter-spacing: -0.01em; margin: 0; }
+.label { font-size: 12px; font-weight: 500; color: var(--muted); }
+/* Silkscreen: the printed labels on hardware. Uppercase like the real thing, narrow, a little open. */
+.silk { font: 600 9px/1 var(--sans); letter-spacing: 0.1em; text-transform: uppercase; color: var(--muted); }
+
+/* Panels: the one container. A head strip with a title and its tools, then the body. */
+.panel { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); min-width: 0; }
+.phead { display: flex; align-items: center; gap: 8px; height: 36px; padding: 0 8px 0 12px; border-bottom: 1px solid var(--line); min-width: 0; }
+.phead .ptitle { font-size: 12px; font-weight: 600; color: var(--text-2); white-space: nowrap; }
+.phead .pmeta { margin-left: auto; font-size: 11px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.pbody { padding: 12px; }
+
+/* Buttons: one shape system. 32 tall, 4px corners, a raised cap on the panel. */
 .btn {
-  display: inline-flex; align-items: center; gap: 8px;
-  height: 34px; padding: 0 14px; border-radius: var(--radius-sm);
-  border: 1px solid var(--line); background: var(--panel);
-  transition: border-color 120ms var(--ease-out), background 120ms var(--ease-out);
-  white-space: nowrap;
+  display: inline-flex; align-items: center; justify-content: center; gap: 8px;
+  height: 32px; padding: 0 12px; border-radius: var(--radius-sm);
+  border: 1px solid var(--line-hi); background: var(--raise); color: var(--text-2);
+  font-size: 12.5px; font-weight: 500; white-space: nowrap;
+  transition: color 120ms var(--ease-out), border-color 120ms var(--ease-out), background 120ms var(--ease-out), transform 90ms var(--ease-out);
 }
-.btn:hover { border-color: color-mix(in oklab, var(--text) 30%, var(--line)); }
-.btn:active { transform: translateY(1px); }
+.btn:hover:not(:disabled) { color: var(--text); border-color: color-mix(in oklab, var(--line-hi) 60%, var(--text)); }
+.btn:active:not(:disabled) { transform: translateY(1px); }
+.btn:disabled { opacity: 0.45; }
 .btn.primary { background: var(--accent); color: var(--accent-ink); border-color: transparent; font-weight: 600; }
-.btn.primary:hover { background: color-mix(in oklab, var(--accent) 88%, var(--text)); }
-.btn:disabled { opacity: 0.45; cursor: default; transform: none; }
-.btn.ghost { background: transparent; }
-
-.input {
-  height: 34px; padding: 0 12px; border-radius: var(--radius-sm);
-  border: 1px solid var(--line); background: var(--well); outline: none;
+.btn.primary:hover:not(:disabled) { color: var(--accent-ink); background: color-mix(in oklab, var(--accent) 88%, var(--text)); }
+.btn.ghost { background: transparent; border-color: transparent; }
+.btn.ghost:hover:not(:disabled) { background: var(--raise); border-color: var(--line); }
+.btn.sm { height: 26px; padding: 0 8px; font-size: 12px; gap: 6px; }
+.btn.danger { color: var(--danger); border-color: color-mix(in oklab, var(--danger) 45%, var(--line)); }
+.iconbtn {
+  width: 28px; height: 28px; display: inline-grid; place-items: center; flex: none;
+  border: 1px solid transparent; border-radius: var(--radius-sm); background: transparent; color: var(--muted);
+  transition: color 120ms var(--ease-out), background 120ms var(--ease-out);
 }
-.input:focus-visible, .btn:focus-visible, button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-.input::placeholder { color: color-mix(in oklab, var(--muted) 85%, var(--bg)); }
+.iconbtn:hover:not(:disabled) { color: var(--text); background: var(--raise); border-color: var(--line); }
+.iconbtn:disabled { opacity: 0.4; }
 
-.label { font-size: 12px; color: var(--muted); }
-.h1 { font-size: 22px; font-weight: 600; letter-spacing: -0.02em; margin: 0; }
-.h2 { font-size: 15px; font-weight: 600; letter-spacing: -0.01em; margin: 0; }
+/* Fields: cut into the panel. */
+.input {
+  height: 32px; padding: 0 10px; border-radius: var(--radius-sm);
+  border: 1px solid var(--line); background: var(--well); color: var(--text); outline: none;
+  transition: border-color 120ms var(--ease-out);
+}
+.input:hover { border-color: var(--line-hi); }
+.input:focus { border-color: color-mix(in oklab, var(--accent) 55%, var(--line)); }
+.input::placeholder { color: color-mix(in oklab, var(--muted) 80%, var(--bg)); }
+textarea.input { height: auto; padding: 8px 10px; line-height: 1.45; resize: vertical; }
+select.input { padding: 0 8px; }
+
+/* Segmented control: a row of hardware keys, the chosen one lit. */
+.seg { justify-self: start; width: max-content; max-width: 100%; display: inline-flex; padding: 2px; gap: 2px; border-radius: 6px; background: var(--well); box-shadow: inset 0 0 0 1px var(--line); }
+.seg > button {
+  height: 26px; padding: 0 10px; border: 0; border-radius: var(--radius-sm); background: transparent;
+  color: var(--muted); font-size: 12px; font-weight: 500; white-space: nowrap;
+  transition: color 120ms var(--ease-out), background 120ms var(--ease-out);
+}
+.seg > button:hover { color: var(--text); }
+.seg > button.on, .seg > button[aria-pressed="true"], .seg > button[aria-checked="true"] { background: var(--raise); color: var(--text); box-shadow: inset 0 0 0 1px var(--line-hi); }
+
+/* Chips: quiet tags. */
+.chip { display: inline-flex; align-items: center; height: 20px; padding: 0 8px; border-radius: var(--radius-sm); background: var(--well); box-shadow: inset 0 0 0 1px var(--line); color: var(--text-2); font-size: 11px; white-space: nowrap; }
+
+/* LCD: a recessed readout with mono figures. */
+.lcd { background: var(--well); border-radius: var(--radius-sm); box-shadow: inset 0 0 0 1px var(--line), inset 0 2px 6px #0007; }
+
+/* Switch: <label class="switch"><input type="checkbox"><span class="tg"></span>Text</label>, or a
+   .tg inside a button with aria-pressed. Lit is the accent. */
+label.switch { position: relative; display: inline-flex; align-items: center; gap: 10px; cursor: pointer; font-size: 13px; color: var(--text-2); width: max-content; max-width: 100%; }
+label.switch:hover { color: var(--text); }
+.switch > input { position: absolute; opacity: 0; width: 1px; height: 1px; pointer-events: none; }
+.tg { position: relative; width: 30px; height: 18px; flex: none; border-radius: 9px; background: var(--well); box-shadow: inset 0 0 0 1px var(--line-hi); transition: background 140ms var(--ease-out); }
+.tg::after { content: ""; position: absolute; top: 3px; left: 3px; width: 12px; height: 12px; border-radius: 50%; background: var(--muted); transition: transform 160ms var(--ease-out), background 160ms var(--ease-out); }
+.switch > input:checked + .tg, [aria-pressed="true"] > .tg { background: var(--accent); box-shadow: none; }
+.switch > input:checked + .tg::after, [aria-pressed="true"] > .tg::after { transform: translateX(12px); background: var(--accent-ink); }
+.switch > input:focus-visible + .tg { outline: 2px solid color-mix(in oklab, var(--accent) 80%, transparent); outline-offset: 2px; }
+
+/* Preference pages (Settings, Addons): a column of panels, each with its explanation on the
+   left and its controls on the right. */
+.prefs { flex: 1; min-height: 0; overflow: auto; }
+.prefs-in { max-width: 1080px; padding: 24px 32px 48px; display: grid; align-content: start; gap: 12px; }
+.prefs .lead { margin: 4px 0 12px; max-width: 64ch; color: var(--muted); }
+.prefs .group { display: grid; grid-template-columns: minmax(200px, 280px) minmax(0, 1fr); gap: 16px 40px; padding: 20px 24px; background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); scroll-margin-top: 16px; }
+.prefs .gh .h2 { font-size: 16px; }
+.prefs .gh p { margin: 6px 0 0; font-size: 12px; color: var(--muted); line-height: 1.5; }
+.prefs .ctl { display: grid; gap: 14px; align-content: start; min-width: 0; }
+.prefs .field { display: grid; gap: 6px; }
+.prefs .inline { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.prefs .row { display: flex; gap: 8px; flex-wrap: wrap; }
+.prefs .sel { flex: 1; width: 100%; max-width: 440px; min-width: 0; }
+.prefs .range { display: grid; grid-template-columns: 150px minmax(0, 300px) 56px; gap: 12px; align-items: center; }
+.prefs .range .mono { font-size: 12px; text-align: right; color: var(--text-2); }
+.prefs .small { font-size: 12px; margin: 0; line-height: 1.5; }
+.prefs .err { color: var(--danger); }
+.prefs .status { display: flex; align-items: center; gap: 8px; font-size: 13px; }
+.prefs .led { width: 6px; height: 6px; border-radius: 50%; background: var(--muted); flex: none; }
+.prefs .led.up { background: #5ad17a; box-shadow: 0 0 0 2px color-mix(in oklab, #5ad17a 20%, transparent); }
+.prefs .link { border: none; background: none; padding: 0 0 0 4px; color: var(--text); text-decoration: underline; text-decoration-color: var(--line-hi); text-underline-offset: 3px; font-size: 12px; }
+.prefs .link:hover { text-decoration-color: var(--text); }
+@media (max-width: 980px) { .prefs .group { grid-template-columns: 1fr; } }
+
+/* Range inputs as hardware sliders: a thin slot and a flat cap, never the browser's blue pill. */
+input[type="range"] { -webkit-appearance: none; appearance: none; height: 18px; background: transparent; margin: 0; }
+input[type="range"]::-webkit-slider-runnable-track { height: 4px; border-radius: 2px; background: var(--well); box-shadow: inset 0 0 0 1px var(--line); }
+input[type="range"]::-webkit-slider-thumb {
+  -webkit-appearance: none; width: 12px; height: 16px; margin-top: -6px; border-radius: 2px;
+  background: var(--raise); border: 1px solid var(--line-hi);
+  box-shadow: inset 0 1px 0 color-mix(in oklab, var(--text) 12%, transparent), 0 1px 2px #0008;
+}
+input[type="range"]:hover::-webkit-slider-thumb { border-color: var(--muted); }
+input[type="range"]:focus-visible { outline: none; }
+input[type="range"]:focus-visible::-webkit-slider-thumb { outline: 2px solid var(--accent); outline-offset: 1px; }
+
+/* Checkboxes: square keys, lit when picked. */
+input[type="checkbox"] {
+  -webkit-appearance: none; appearance: none; width: 14px; height: 14px; margin: 0; flex: none;
+  border-radius: 3px; border: 1px solid var(--line-hi); background: var(--well); display: inline-grid; place-items: center; cursor: pointer;
+}
+input[type="checkbox"]:hover { border-color: var(--muted); }
+input[type="checkbox"]:checked { background: var(--text); border-color: transparent; }
+input[type="checkbox"]:checked::after { content: ""; width: 7px; height: 4px; border: solid var(--bg); border-width: 0 0 2px 2px; transform: translateY(-1px) rotate(-45deg); }
+
+select { cursor: pointer; }
+details > summary { cursor: pointer; list-style: none; }
+details > summary::-webkit-details-marker { display: none; }
+
+/* Thin dark scrollbars like a desktop app. */
+::-webkit-scrollbar { width: 10px; height: 10px; }
+::-webkit-scrollbar-thumb { background: var(--line-hi); border: 3px solid transparent; background-clip: padding-box; border-radius: 6px; }
+::-webkit-scrollbar-thumb:hover { background-color: var(--muted); }
+::-webkit-scrollbar-track, ::-webkit-scrollbar-corner { background: transparent; }
 
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { transition-duration: 0ms !important; animation-duration: 0ms !important; }

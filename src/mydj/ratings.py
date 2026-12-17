@@ -9,7 +9,8 @@ Super likes and comments also go to %LOCALAPPDATA%/MyDJ/feedback.jsonl with the 
 details (titles, move, plan, judge verdict), the training set for a later fine tune:
     {"t", "a", "b", "move", "mood", "vote" or "note", "ctx": {...}}
 
-The planner reads two things from them:
+The planner learns three things from them:
+- approval by tempo gap, and which moves beat that group's average;
 - a move's standing: every vote on that move counts (full weight in the same mood, half in another,
   and recent votes more: a vote's weight halves every HALF_LIFE_D days, since the engine changes
   between listens), shrunk towards zero so one vote nudges and many votes push (at most +-2.5);
@@ -20,8 +21,10 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import threading
 import time
+from functools import lru_cache
 from pathlib import Path
 
 MOVE_CAP = 2.5          # most a move's standing can add or take away
@@ -31,6 +34,7 @@ PAIR_SUPER = 5.0        # this pair with this move was super liked: do it again
 SUPER = 2
 TRAIN_AT = 100          # noted transitions before a fine tune is worth it
 HALF_LIFE_D = 4.0       # days for an old vote to count half
+WIDE_GAP = 0.16
 
 _lock = threading.Lock()
 _memo: tuple[float, dict] | None = None
@@ -84,6 +88,29 @@ def note(a: str, b: str, move: str, mood: str, text: str, ctx: dict | None = Non
     _append(feedback_path(), {"t": round(time.time()), "a": a, "b": b, "move": move, "mood": mood,
                               "note": text, "ctx": ctx or {}})
     return noted()
+
+
+def record_skip(a, b, move, mood):
+    _append(ratings_path(), {"t": round(time.time()), "a": a, "b": b, "move": move,
+                             "mood": mood, "skip": True})
+
+
+@lru_cache(maxsize=4)
+def _skips(path, version):
+    counts = {}
+    try:
+        with path.open(encoding="utf-8") as f:
+            for line in f:
+                try:
+                    row = json.loads(line)
+                    if row.get("skip") is True:
+                        key = (row["a"], row["b"], row["move"], row["mood"])
+                        counts[key] = counts.get(key, 0) + 1
+                except (KeyError, ValueError, TypeError, AttributeError):
+                    continue
+    except OSError:
+        pass
+    return counts
 
 
 def _load() -> dict:
@@ -152,19 +179,89 @@ def move_bias(move: str, mood: str) -> float:
     return max(-MOVE_CAP, min(MOVE_CAP, 2.0 * s / (n + 3.0)))
 
 
+@lru_cache(maxsize=2048)
+def _bpm(folder: Path, fp: str) -> float | None:
+    if not re.fullmatch("[0-9a-f]{32}", fp):
+        return None
+    try:
+        bpm = float(json.loads((folder / f"{fp}.json").read_text(encoding="utf-8"))["bpm"])
+        return bpm if 0 < bpm < 500 else None
+    except (OSError, KeyError, ValueError, TypeError):
+        return None
+
+
+def _fit(votes, mood, folder):
+    """Estimate approval by tempo range, then shrink sparse move histories toward it."""
+    from .compat import tempo_gap
+
+    totals = {}
+    pairs = {}
+    for (a, b, move, md), (vote, _) in votes.items():
+        ba, bb = _bpm(folder, a), _bpm(folder, b)
+        if not ba or not bb:
+            continue
+        wide = tempo_gap(ba, bb)[0] >= WIDE_GAP
+        weight = (1 if md == mood else 0.5) * abs(vote)
+        for key in (None, wide, (wide, move)):
+            yes, n = totals.get(key, (0, 0))
+            totals[key] = yes + weight * (vote > 0), n + weight
+        pairs.setdefault((a, b), []).append(vote)
+    return totals, pairs
+
+
+@lru_cache(maxsize=12)
+def _profile(path, version, mood):
+    return _fit(_load(), mood, path.parent / "analysis")
+
+
+def listener_profile(mood):
+    votes = _load()
+    return _profile(ratings_path(), _memo[0], mood) if votes and _memo else ({}, {})
+
+
+def _rates(totals, gap, move=None):
+    wide = gap >= WIDE_GAP
+
+    def rate(key, prior, strength):
+        yes, n = totals.get(key, (0, 0))
+        return (yes + strength * prior) / (n + strength)
+
+    base = rate(None, 0.5, 4)
+    group = rate(wide, base, 10)
+    return base, group, rate((wide, move), group, 6)
+
+
+def order_bias(a, b, mood, gap, *, profile=None):
+    totals, pairs = listener_profile(mood) if profile is None else profile
+    base, group, _ = _rates(totals, gap)
+    # A rejected move is weak evidence against the pairing. Leave other moves viable.
+    return 12 * (group - base) + max(-3, min(3, sum(pairs.get((a, b), ()))))
+
+
 def pair_vote(a: str, b: str, move: str) -> int:
     """The latest vote on this exact pair and move in any mood (0 if none)."""
-    v = [x for (pa, pb, mv, _), (x, _t) in _load().items() if pa == a and pb == b and mv == move]
-    return v[-1] if v else 0
+    votes = [(t, x) for (pa, pb, mv, _), (x, t) in _load().items() if pa == a and pb == b and mv == move]
+    return max(votes, default=(0, 0))[1]
 
 
-def adjust(cands, a_fp: str, b_fp: str, mood: str) -> None:
+def adjust(cands, a_fp: str, b_fp: str, mood: str, gap: float = 0.0) -> None:
     """Add the listener's votes to each candidate move's score, with a reason when they matter."""
-    if not _load():
+    votes = _load()
+    skips = _skips(ratings_path(), _memo[0]) if _memo else {}
+    if not votes and not skips:
         return
+    totals, _ = listener_profile(mood)
+    biases = {}
+    for move in {p.technique for p in cands}:
+        _, group, approval = _rates(totals, gap, move)
+        mb = move_bias(move, mood) + 6 * (approval - group)
+        biases[move] = max(-MOVE_CAP, min(MOVE_CAP, mb)), pair_vote(a_fp, b_fp, move)
     for p in cands:
-        mb = move_bias(p.technique, mood)
-        pv = pair_vote(a_fp, b_fp, p.technique)
+        mb, pv = biases[p.technique]
+        skipped = skips.get((a_fp, b_fp, p.technique, mood), 0)
+        if not pv and skipped >= 2:
+            p.score -= min(1.5, skipped * 0.3)
+            p.reasons.append("You skipped this handover more than once")
         p.score += mb + (PAIR_DOWN if pv < 0 else PAIR_SUPER if pv == SUPER else PAIR_UP if pv > 0 else 0.0)
         if pv == SUPER:
             p.reasons.append("you super liked this exact mix before")

@@ -142,7 +142,18 @@
   const pickedHere = $derived(rows.filter((r) => picked.has(r.path)).length);
 
   // Only the rows on screen are drawn, so a library of thousands stays light.
-  const ROW_H = 40;
+  const ROW_H = 32;
+  // "Artist - Title" split into two columns, like every DJ browser.
+  function credit(t: string): { title: string; artist: string } {
+    const i = t.indexOf(" - ");
+    return i > 0 ? { artist: t.slice(0, i), title: t.slice(i + 3) } : { artist: "", title: t };
+  }
+  // Camelot keys on the wheel's hues, the same as the deck readout.
+  function keyHue(k?: string | null) {
+    const m = k?.match(/^(\d{1,2})([AB])$/);
+    return m ? `hsl(${((+m[1] - 1) * 30) % 360} 70% ${m[2] === "B" ? 62 : 48}%)` : "transparent";
+  }
+  const inSet = $derived(new Set(app.timeline?.decks.map((d) => d.path) ?? []));
   let scrollTop = $state(0);
   let viewH = $state(600);
   const first = $derived(Math.max(0, Math.floor(scrollTop / ROW_H) - 8));
@@ -356,6 +367,7 @@
 <section class="lib">
   <aside class="side">
     <div class="group">
+      <div class="ghead"><span class="silk">Collection</span></div>
       <button class="node top" class:on={where.kind === "all"} onclick={() => go({ kind: "all" })}>
         <MusicNotesIcon size={15} /><span class="nname">All songs</span><span class="count mono">{app.tracks.length}</span>
       </button>
@@ -366,7 +378,7 @@
 
     <div class="group grow">
       <div class="ghead">
-        <span class="label">Playlists</span>
+        <span class="silk">Playlists</span>
         <button class="iconbtn" title="Import a deck file made on another PC" aria-label="Import deck" disabled={!!app.deckJob}
           onclick={async () => { const p = await app.importDeck(); if (p) go({ kind: "playlist", id: p.id }); }}><ArchiveIcon size={14} /></button>
         <button class="iconbtn" title="New playlist" aria-label="New playlist" onclick={() => startCreate(null)}><PlusIcon size={14} /></button>
@@ -381,7 +393,7 @@
 
     <div class="group">
       <div class="ghead">
-        <span class="label">Folders on disk</span>
+        <span class="silk">Folders on disk</span>
         <button class="iconbtn" title="Add a music folder" aria-label="Add a music folder" onclick={addFolder}><FolderPlusIcon size={14} /></button>
       </div>
       <div class="diskbox">
@@ -398,7 +410,7 @@
     </div>
 
     <details class="group yt">
-      <summary class="label">Get songs from YouTube</summary>
+      <summary class="silk"><CaretRightIcon size={10} /> Get songs from YouTube</summary>
       <p class="muted small">One song per line, as "artist - title" or a link. Downloads go through YT7th into your MyDJ folder{cur ? ` and into ${cur.name}` : ""}.</p>
       <textarea class="input ta" rows="3" placeholder="Artist - Song" bind:value={yt} disabled={!app.settings.nonCommercial || fetching}></textarea>
       {#if !app.settings.nonCommercial}<p class="small warn">Downloading needs non-commercial use on (Settings).</p>{/if}
@@ -413,7 +425,7 @@
   <div class="main">
     <header class="top">
       <div class="titleblock">
-        <nav class="crumbs small" aria-label="Where you are">
+        <nav class="crumbs" aria-label="Where you are">
           <button class="crumb" onclick={() => go({ kind: "all" })}>Library</button>
           {#if where.kind === "playlist"}
             {#each crumbs() as c (c.id)}<CaretRightIcon size={10} /><button class="crumb" onclick={() => go({ kind: "playlist", id: c.id })}>{c.name}</button>{/each}
@@ -426,7 +438,7 @@
         {:else}
           <h1 class="h1">{title}</h1>
         {/if}
-        <p class="muted sub small">
+        <p class="sub">
           {rows.length} song{rows.length === 1 ? "" : "s"}{app.selected.length ? `, ${app.selected.length} picked for the set` : ""}
           {#if cur}{#if app.playlistGenre(cur.id) && !cur.genre}, genre {app.playlistGenre(cur.id)} from its parent{/if}{/if}
         </p>
@@ -550,26 +562,31 @@
       </div>
     {:else}
       <div class="rows" bind:clientHeight={viewH} onscroll={(e) => (scrollTop = (e.currentTarget as HTMLElement).scrollTop)}>
-        <div class="row head mono">
+        <div class="row head">
           <input type="checkbox" aria-label="Pick all" checked={rows.every((t) => picked.has(t.path))} onchange={toggleAll} />
-          {#each [["title", "TITLE"], ["genre", "GENRE"], ["bpm", "BPM"], ["key", "KEY"], ["time", "TIME"]] as [k, label]}
-            <button class="hcell" class:on={sortKey === k} onclick={() => sortBy(k as SortKey)}>{label}{sortKey === k ? (sortDir === 1 ? " +" : " -") : ""}</button>
+          <span class="hcell idx">#</span>
+          {#each [["title", "Title"], ["artist", "Artist"], ["genre", "Genre"], ["bpm", "BPM"], ["key", "Key"], ["time", "Time"]] as [k, label]}
+            {#if k === "artist"}<span class="hcell">{label}</span>
+            {:else}<button class="hcell" class:num={k === "bpm" || k === "time"} class:on={sortKey === k} onclick={() => sortBy(k as SortKey)}>{label}{#if sortKey === k}<i class="arrow">{sortDir === 1 ? "▴" : "▾"}</i>{/if}</button>{/if}
           {/each}
           <span></span>
         </div>
         <div style:height={`${rows.length * ROW_H}px`} class="space">
           {#each rows.slice(first, last) as t, i (t.path)}
-            <div class="row" class:sel={picked.has(t.path)} style:transform={`translateY(${(first + i) * ROW_H}px)`}>
+            {@const c = credit(t.title)}
+            <div class="row" class:sel={picked.has(t.path)} class:onset={inSet.has(t.path)} style:transform={`translateY(${(first + i) * ROW_H}px)`}>
               <input type="checkbox" aria-label={`Pick ${t.title}`} checked={picked.has(t.path)} onchange={() => toggle(t.path)} />
-              <span class="t" title={t.path}>{t.title}{#if t.missing}<em class="err"> not on disk</em>{:else if t.error}<em class="err"> could not read</em>{/if}</span>
+              <span class="mono idx">{first + i + 1}</span>
+              <span class="t" title={t.path}>{c.title}{#if t.missing}<em class="err"> not on disk</em>{:else if t.error}<em class="err"> could not read</em>{/if}</span>
+              <span class="ar" title={c.artist}>{c.artist}</span>
               <input class="gcell" list="genres" value={app.settings.songGenre[t.path] ?? ""} placeholder={t.genre || "-"}
                 aria-label={`Genre of ${t.title}`} onchange={(e) => app.setSongGenre([t.path], (e.currentTarget as HTMLInputElement).value)} />
-              <span class="mono muted">{t.bpm ? t.bpm.toFixed(0) : "-"}</span>
-              <span class="mono muted">{t.camelot ?? "-"}</span>
-              <span class="mono muted">{t.duration ? clock(t.duration) : "-"}</span>
+              <span class="mono num">{t.bpm ? t.bpm.toFixed(0) : "-"}</span>
+              <span class="mono key">{#if t.camelot}<i style:background={keyHue(t.camelot)}></i>{/if}{t.camelot ?? "-"}</span>
+              <span class="mono num">{t.duration ? clock(t.duration) : "-"}</span>
               <span class="racts">
                 {#if app.timeline && !t.missing}
-                  <button class="btn ghost req" onclick={() => app.request(t.path)} title="Play after the next song"><MusicNotesPlusIcon size={15} /> Request</button>
+                  <button class="btn sm ghost req" onclick={() => app.request(t.path)} title="Play after the next song"><MusicNotesPlusIcon size={14} /> Request</button>
                 {/if}
                 {#if cur}
                   <button class="iconbtn" title={`Remove from ${cur.name}`} aria-label={`Remove ${t.title} from ${cur.name}`}
@@ -585,84 +602,95 @@
 </section>
 
 <style>
-  .lib { flex: 1; min-height: 0; display: grid; grid-template-columns: 260px 1fr; gap: 16px; padding: 20px 24px 24px; }
-  .side { min-height: 0; display: grid; grid-template-rows: auto 1fr auto auto; gap: 12px; }
-  .group { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 8px; display: grid; gap: 2px; min-height: 0; }
-  .group.grow { grid-template-rows: auto 1fr; }
+  /* A DJ browser: a full-height tree on the left, the track table filling the rest. */
+  .lib { flex: 1; min-height: 0; display: grid; grid-template-columns: 248px minmax(0, 1fr); }
+  .side { min-height: 0; display: grid; grid-template-rows: auto minmax(0, 1fr) auto auto; background: var(--panel); border-right: 1px solid var(--line); }
+  .group { display: grid; gap: 2px; padding: 8px; min-height: 0; border-bottom: 1px solid var(--line); }
+  .group.grow { grid-template-rows: auto minmax(0, 1fr); }
   .treebox { overflow: auto; min-height: 60px; }
   .diskbox { max-height: 150px; overflow: auto; }
-  .ghead { display: flex; justify-content: space-between; align-items: center; padding: 2px 4px 6px 6px; }
-  .label { font: 500 11px/1.2 var(--sans); color: var(--muted); }
-  .node { display: flex; align-items: center; gap: 2px; border-radius: var(--radius-sm); min-width: 0; }
-  .node.top { width: 100%; height: 32px; border: none; background: none; padding: 0 8px; gap: 8px; font-size: 13px; text-align: left; }
-  .node:hover { background: color-mix(in oklab, var(--text) 5%, transparent); }
-  .node.on { background: color-mix(in oklab, var(--accent) 12%, var(--panel)); }
+  .ghead { display: flex; align-items: center; gap: 2px; height: 24px; padding: 0 0 0 8px; }
+  .ghead .silk { margin-right: auto; }
+  .ghead .iconbtn { width: 24px; height: 24px; }
+  .node { display: flex; align-items: center; gap: 2px; border-radius: var(--radius-sm); min-width: 0; position: relative; color: var(--text-2); }
+  .node.top { width: 100%; height: 30px; border: none; background: none; padding: 0 8px; gap: 8px; font-size: 13px; text-align: left; }
+  .node:hover { background: var(--raise); color: var(--text); }
+  .node.on { background: var(--raise); color: var(--text); box-shadow: inset 0 0 0 1px var(--line-hi); }
+  .node.on::before { content: ""; position: absolute; left: -8px; top: 7px; bottom: 7px; width: 2px; border-radius: 0 2px 2px 0; background: var(--accent); }
+  .node :global(svg) { color: var(--muted); flex: none; }
   .node.on :global(svg) { color: var(--accent); }
   .caret { width: 16px; height: 28px; border: none; background: none; color: var(--muted); padding: 0; display: grid; place-items: center; flex: none; }
-  .caret:disabled { cursor: default; }
-  .nlabel { flex: 1; min-width: 0; height: 30px; border: none; background: none; display: flex; align-items: center; gap: 8px; padding: 0 6px 0 2px; font-size: 13px; text-align: left; }
+  .nlabel { flex: 1; min-width: 0; height: 30px; border: none; background: none; display: flex; align-items: center; gap: 8px; padding: 0 6px 0 2px; font-size: 13px; text-align: left; color: inherit; }
   .node.disk .nlabel { padding-left: 8px; }
   .nname { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .count { font-size: 11px; color: var(--muted); }
-  .chip { font-size: 10px; padding: 1px 7px; border-radius: var(--pill); background: var(--well); box-shadow: inset 0 0 0 1px var(--line); color: color-mix(in oklab, var(--text) 75%, var(--panel)); white-space: nowrap; max-width: 80px; overflow: hidden; text-overflow: ellipsis; }
-  .iconbtn { border: none; background: none; color: var(--muted); padding: 4px; border-radius: 4px; display: grid; place-items: center; }
-  .iconbtn:hover { color: var(--text); background: color-mix(in oklab, var(--text) 6%, transparent); }
+  .chip { height: 18px; padding: 0 6px; font-size: 10px; max-width: 80px; overflow: hidden; text-overflow: ellipsis; }
   .newin { height: 28px; width: 100%; font-size: 13px; }
   .pad { padding: 4px 8px; margin: 0; }
-  .yt { gap: 8px; padding: 10px 12px; }
-  .yt summary { cursor: pointer; }
-  .yt[open] summary { margin-bottom: 4px; }
+  .yt { gap: 8px; padding: 10px 12px; border-bottom: 0; }
+  .yt summary { display: flex; align-items: center; gap: 6px; height: 20px; }
+  .yt summary :global(svg) { transition: transform 140ms var(--ease-out); }
+  .yt[open] summary :global(svg) { transform: rotate(90deg); }
 
-  .main { min-width: 0; min-height: 0; display: grid; grid-template-rows: auto auto auto minmax(0, 1fr); gap: 12px; }
+  .main { min-width: 0; min-height: 0; display: flex; flex-direction: column; gap: 12px; padding: 16px 20px; }
+  .main > .rows, .main > .empty { flex: 1 1 0; }
   .tilewrap:empty { display: none; }
   .top { display: flex; justify-content: space-between; align-items: end; gap: 16px; flex-wrap: wrap; }
-  .titleblock { min-width: 0; display: grid; gap: 2px; }
-  .crumbs { display: flex; align-items: center; gap: 4px; color: var(--muted); min-width: 0; }
+  .titleblock { min-width: 0; display: grid; gap: 4px; }
+  .crumbs { display: flex; align-items: center; gap: 4px; color: var(--muted); min-width: 0; font-size: 12px; }
   .crumbs span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 420px; }
   .crumb { border: none; background: none; padding: 0; color: var(--muted); }
   .crumb:hover { color: var(--text); }
   .renin { font-size: 18px; font-weight: 600; height: 36px; width: 320px; }
-  .sub { margin: 2px 0 0; }
+  .sub { margin: 0; font-size: 12px; color: var(--muted); }
   .actions { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
   .genre { display: flex; align-items: center; gap: 8px; }
   .gin { width: 130px; }
-  .btn.danger { border-color: var(--danger); color: var(--danger); }
 
-  .tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 10px; }
-  .tile { display: grid; justify-items: start; gap: 4px; padding: 12px 14px; border-radius: var(--radius); border: 1px solid var(--line); background: var(--panel); text-align: left; transition: border-color 120ms var(--ease-out); }
-  .tile:hover { border-color: color-mix(in oklab, var(--accent) 60%, var(--line)); }
-  .tile :global(svg) { color: var(--accent); }
-  .tname { font-weight: 600; font-size: 13px; max-width: 100%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 8px; }
+  .tile { display: grid; grid-template-columns: auto minmax(0, 1fr); grid-template-rows: auto auto; column-gap: 10px; row-gap: 2px; align-items: center; padding: 10px 12px; border-radius: var(--radius); border: 1px solid var(--line); background: var(--panel); text-align: left; transition: border-color 120ms var(--ease-out), background 120ms var(--ease-out); }
+  .tile:hover { border-color: var(--line-hi); background: var(--raise); }
+  .tile :global(svg) { grid-row: 1 / 3; color: var(--muted); }
+  .tname { font-weight: 600; font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .tile .small { font-size: 11px; }
 
   .tools { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
   .search { position: relative; display: flex; align-items: center; color: var(--muted); }
-  .search :global(svg) { position: absolute; left: 10px; }
-  .search .input { padding-left: 32px; width: 240px; }
+  .search :global(svg) { position: absolute; left: 10px; pointer-events: none; }
+  .search .input { padding-left: 32px; width: 260px; }
   .sel { padding: 0 8px; }
-  .bulk { display: flex; gap: 8px; align-items: center; margin-left: auto; padding-left: 12px; border-left: 1px solid var(--line); }
+  .bulk { display: flex; gap: 8px; align-items: center; margin-left: auto; padding-left: 12px; border-left: 1px solid var(--line); font-size: 12px; color: var(--text-2); }
 
+  /* The table: dense rows, hairlines, numbers right-aligned in mono, the key with its colour. */
   .rows { position: relative; overflow: auto; border: 1px solid var(--line); border-radius: var(--radius); background: var(--panel); min-height: 0; }
   .space { position: relative; }
-  .row { display: grid; grid-template-columns: 28px minmax(0, 1fr) 120px 52px 52px 56px 128px; gap: 10px; align-items: center; padding: 0 14px; height: 40px; border-bottom: 1px solid var(--line); font-size: 13px; }
+  .row { display: grid; grid-template-columns: 16px 32px minmax(0, 1.4fr) minmax(0, 1fr) 120px 44px 52px 52px 112px; gap: 12px; align-items: center; padding: 0 12px; height: 32px; border-bottom: 1px solid color-mix(in oklab, var(--line) 70%, transparent); font-size: 13px; position: relative; }
   .space .row { position: absolute; left: 0; right: 0; top: 0; }
-  .row.head { position: sticky; top: 0; background: var(--panel); font-size: 10px; letter-spacing: 0.08em; color: var(--muted); z-index: 1; }
-  .hcell { border: none; background: none; padding: 0; text-align: left; font: inherit; color: var(--muted); letter-spacing: inherit; }
-  .hcell.on, .hcell:hover { color: var(--text); }
-  .row.sel { background: color-mix(in oklab, var(--accent) 7%, var(--panel)); }
-  .row input[type="checkbox"] { accent-color: var(--accent); }
-  .t { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .gcell { height: 26px; width: 100%; border: 1px solid transparent; background: transparent; border-radius: var(--radius-sm); padding: 0 8px; font-size: 12px; outline: none; }
-  .gcell:hover, .gcell:focus { border-color: var(--line); background: var(--well); }
+  .space .row:hover { background: color-mix(in oklab, var(--raise) 70%, var(--panel)); }
+  .row.head { position: sticky; top: 0; height: 30px; background: var(--raise); border-bottom: 1px solid var(--line); z-index: 1; }
+  .hcell { border: none; background: none; padding: 0; text-align: left; font: 600 9px/1 var(--sans); letter-spacing: 0.1em; text-transform: uppercase; color: var(--muted); white-space: nowrap; }
+  button.hcell:hover, .hcell.on { color: var(--text); }
+  .hcell.num { text-align: right; }
+  .arrow { font-style: normal; margin-left: 4px; color: var(--accent); }
+  .row.sel { background: color-mix(in oklab, var(--text) 4%, var(--panel)); }
+  .row.onset::before { content: ""; position: absolute; left: 0; top: 8px; bottom: 8px; width: 2px; border-radius: 0 2px 2px 0; background: var(--accent); }
+  .idx { font-size: 11px; color: var(--muted); text-align: right; }
+  .t { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--text); font-weight: 500; }
+  .ar { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--text-2); }
+  .num { font-size: 12px; color: var(--text-2); text-align: right; }
+  .key { font-size: 12px; color: var(--text-2); display: flex; align-items: center; gap: 6px; }
+  .key i { width: 6px; height: 6px; border-radius: 50%; flex: none; }
+  .gcell { height: 24px; width: 100%; border: 1px solid transparent; background: transparent; border-radius: var(--radius-sm); padding: 0 6px; font-size: 12px; color: var(--text-2); outline: none; }
+  .gcell:hover, .gcell:focus { border-color: var(--line); background: var(--well); color: var(--text); }
   .gcell::placeholder { color: var(--muted); }
-  .racts { display: flex; justify-content: end; align-items: center; gap: 2px; }
-  .err { color: var(--danger); font-style: normal; font-size: 12px; }
-  .req { height: 28px; padding: 0 10px; font-size: 12px; }
+  .racts { display: flex; justify-content: end; align-items: center; gap: 2px; opacity: 0.85; }
+  .err { color: var(--danger); font-style: normal; font-size: 12px; font-weight: 400; }
   .skel span { height: 10px; border-radius: 3px; background: var(--well); }
   .skel { grid-template-columns: 1fr 80px 60px; }
-  .empty { display: grid; align-content: center; justify-items: start; gap: 10px; padding: 40px; border: 1px dashed var(--line); border-radius: var(--radius); }
+  .empty { display: grid; align-content: center; justify-items: start; gap: 12px; padding: 40px; border: 1px dashed var(--line-hi); border-radius: var(--radius); }
   .empty p { margin: 0; max-width: 56ch; }
   .small { font-size: 12px; margin: 0; }
   .tiny { font-size: 11px; margin: 0; }
   .warn { color: var(--danger); }
-  .ta { height: auto; padding: 8px 12px; resize: vertical; font: 13px/1.4 var(--sans); }
+  .ta { height: auto; padding: 8px 10px; resize: vertical; font: 13px/1.4 var(--sans); }
 </style>

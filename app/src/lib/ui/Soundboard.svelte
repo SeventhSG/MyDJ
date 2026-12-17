@@ -83,7 +83,7 @@
 <div class="sb">
   <div class="head">
     <button class="label open" onclick={() => engine.soundsFolder().then(() => (opened = true)).catch((e) => app.toast(`Sounds: ${e}`, "error"))}
-      title={folder ? `Open the sounds folder: put audio files in ${folder}, then they show up here` : "Open the sounds folder"}>SOUNDS +</button>
+      title={folder ? `Open the sounds folder: put audio files in ${folder}, then they show up here` : "Open the sounds folder"}>Sounds +</button>
     <span class="snaps" role="radiogroup" aria-label="When a sound fires">
       {#each SNAPS as s}
         <button class="snap mono" class:on={snap === s.id} role="radio" aria-checked={snap === s.id} onclick={() => setSnap(s.id)}
@@ -108,23 +108,23 @@
 <style>
   .sb { display: grid; gap: 6px; }
   .head { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
-  .label { font: 500 10px/1.2 var(--mono); letter-spacing: 0.1em; color: var(--muted); }
+  .label { font-size: 12px; font-weight: 500; color: var(--muted); }
   .open { background: none; border: none; padding: 0; cursor: pointer; }
   .open:hover { color: var(--text); }
   .snaps { display: flex; gap: 2px; }
   .snap { font-size: 8px; letter-spacing: 0.06em; padding: 2px 5px; border-radius: 3px; border: 1px solid transparent; color: var(--muted); background: none; }
-  .snap.on { color: var(--text); border-color: var(--line); background: var(--well); }
+  .snap.on { color: var(--text); border-color: var(--line-hi); background: var(--raise); }
   .grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 4px; max-height: 74px; overflow-y: auto; scrollbar-width: thin; }
   .pad {
-    height: 22px; border-radius: 4px; border: 1px solid var(--line); background: var(--well);
-    color: color-mix(in oklab, var(--text) 78%, var(--panel)); font-size: 9px; letter-spacing: 0.02em;
+    height: 22px; border-radius: 4px; border: 1px solid var(--line); background: var(--raise);
+    color: var(--text-2); font-size: 9px; letter-spacing: 0.02em;
     touch-action: none; user-select: none; padding: 0 4px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
   }
   .pad { position: relative; }
   .pad span { display: block; overflow: hidden; text-overflow: ellipsis; padding-right: 6px; }
   .pad i { position: absolute; right: 3px; top: 2px; font-style: normal; font-size: 7px; opacity: 0.45; }
-  .pad:hover { border-color: var(--muted); }
-  .pad.wait { border-color: var(--accent); }
+  .pad:hover { border-color: var(--line-hi); color: var(--text); }
+  .pad.wait { border-color: color-mix(in oklab, var(--accent) 60%, var(--line)); }
   .pad.on { background: var(--accent); color: var(--accent-ink); border-color: transparent; }
   .small { font-size: 11px; margin: 0; }
 </style>

@@ -1,6 +1,6 @@
 [package]
 name = "mydj"
-version = "0.5.1"
+version = "0.6.0"
 description = "MyDJ, an AI DJ"
 authors = ["SeventhSG"]
 license = "MIT"

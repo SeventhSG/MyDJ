@@ -34,9 +34,13 @@ from __future__ import annotations
 import numpy as np
 
 # Moments per song, and which tricks, by mood (chill only filters).
-PER_SONG = {"chill": 1, "normal": 2, "hype": 3}
+# 2026-12-17 listening: "mid song it just stopped the beat ... I couldn't hear the bass". Two
+# moments in every song was a habit, not a moment: a normal set gets one small one every other
+# song, and never the bar without drums or the two bars without bass.
+PER_SONG = {"chill": 1, "normal": 1, "hype": 3}
+SONG_GAP = {"chill": 2, "normal": 2, "hype": 1}   # songs from one small moment to the next
 KINDS = {"chill": ("filter_build",),
-         "normal": ("bass_ride", "drop_out", "filter_build", "drum_break", "roll_in"),
+         "normal": ("roll_in", "drop_out", "bass_ride"),
          "hype": ("bass_ride", "roll_in", "drop_out", "drum_break", "filter_build")}
 MARGIN_BARS = 8          # keep clear of the transitions on both sides
 GAP_BARS = 16            # between two moments in one song
@@ -46,7 +50,7 @@ LABEL = {"drop_out": "beat drops out", "drum_break": "drum break", "roll_in": "b
          "big_drop": "build-up and big drop",
          "fake_drop": "fake drop (the voice alone, then the beat)", "run_back": "ran the hook back"}
 # Big drops per song by mood, and how loud their riser and boom are.
-BIG_PER_SONG = {"chill": 0, "normal": 1, "hype": 1}   # normal: only on hype songs, never two songs running
+BIG_PER_SONG = {"chill": 0, "normal": 1, "hype": 1}   # normal: only on hype songs, five songs apart at least
 RISER = {"normal": 0.08, "hype": 0.1}
 BOOM = {"normal": 0.22, "hype": 0.28}
 # Hype sets (2026-12-12, "big drops sometimes, and other methods too"): songs between two big
@@ -158,7 +162,8 @@ def _apply(kind: str, d, c, h: int, mood: str) -> bool:
         t0 = t_h - 2 * bar
         if not _flat_one(d.env["low"], t0, t_h + bar):
             return False
-        d.add_env("low", [(t0, 1.0), (t_h - beat, 0.35), (t_h - EPS, 0.3), (t_h, 1.15), (t_h + bar, 1.0)])
+        # A hand on the knob, not a kill: the bass dips by half, never out of the room.
+        d.add_env("low", [(t0, 1.0), (t_h - beat, 0.55), (t_h - EPS, 0.5), (t_h, 1.1), (t_h + bar, 1.0)])
         return True
     if kind == "filter_build":
         n = 4 if mood == "chill" else 2
@@ -302,7 +307,7 @@ def _build(style: str, d, c, h: int, land: int, mood: str, lo_bar: int) -> tuple
             lp.hp = [(t0, 0.0), (t_gap, 0.6)]
             d.loops.append(lp)
             d.add_env("gain", [(t0 - EPS, 1.0), (t0, 0.0), (t_land - EPS, 0.0), (t_land, 1.0)])
-        d.platters.append(Platter("riser", t0, t_gap - t0, 0.0, gain=riser))
+        d.platters.append(Platter("riser", t0, t_gap - t0, _root_hz(ta), gain=riser))
         return t0, t_gap
     t_gap = t_land - gap * bar
     if style in ("brake", "spinback"):
@@ -449,7 +454,7 @@ def _run_back(d, c, h: int, hi_bar: int, mood: str) -> int | None:
     lp.hp = [(t1, 0.2), (t1 + 0.875 * bar, 0.85)]
     d.loops.append(lp)
     d.add_env("inst", [(t1 - EPS, 1.0), (t1, 0.0), (t_e - EPS, 0.0), (t_e, 1.0)])
-    d.platters.append(Platter("riser", t1, 0.875 * bar, 0.0, gain=RISER.get(mood, 0.08)))
+    d.platters.append(Platter("riser", t1, 0.875 * bar, _root_hz(ta), gain=RISER.get(mood, 0.08)))
     # The hook again, the whole song with its voice, while the deck itself is silent.
     d.loops.append(Loop(float(db[h]), float(db[e]), "full", t_e, [t_back - t_e], t_back - t_e))
     d.add_env("gain", [(t_e - EPS, 1.0), (t_e, 0.0), (t_back - EPS, 0.0), (t_back, 1.0)])
@@ -483,7 +488,7 @@ def _breakdowns(d, c, lo_bar: int, hi_bar: int) -> None:
             b += 1
 
 
-def remix_set(decks, transitions, ctx, mood_name: str) -> int:
+def remix_set(decks, transitions, ctx, mood_name: str, energy=None) -> int:
     """Place remix moments on every deck's solo stretch. ctx[i] is deck i's TrackContext.
     Returns how many were placed; each deck gets a `remix` list of (global time, kind)."""
     placed = 0
@@ -492,12 +497,16 @@ def remix_set(decks, transitions, ctx, mood_name: str) -> int:
     style_turn = 0
     last_run = -RUN_BACK_EVERY
     last_big = -2
+    last_small = -99
     # Which songs are hype themselves (against the rest of this set): in a normal set only they
     # get a big drop; in a hype set every song with a beat can.
     try:
         from .genre import vibe
         from .mood import track_energy
-        en = track_energy([d.ta for d in decks]) if len(decks) > 1 else np.zeros(len(decks))
+        if energy is not None and len(energy) == len(decks):
+            en = energy
+        else:
+            en = track_energy([d.ta for d in decks]) if len(decks) > 1 else np.zeros(len(decks))
         vibes = [vibe(d.ta, ctx[i].vm if i < len(ctx) and ctx[i] is not None else None, float(en[i]))
                  for i, d in enumerate(decks)]
     except Exception:  # noqa: BLE001
@@ -515,6 +524,8 @@ def remix_set(decks, transitions, ctx, mood_name: str) -> int:
         db = np.asarray(ta.downbeats, float)
         g_lo = tr_in.t_end if tr_in else float(d.g_start) + 20.0
         g_hi = tr_out.t_start if tr_out else float(d.g_end) - 20.0
+        if tr_out and tr_out.plan.extra.get("vocal_reply"):
+            g_hi = min(g_hi, tr_out.plan.extra["tease"][0])
         lo_bar = int(np.searchsorted(db, float(d.to_track(g_lo)))) + MARGIN_BARS
         hi_bar = int(np.searchsorted(db, float(d.to_track(g_hi)))) - MARGIN_BARS
         if hi_bar <= lo_bar:
@@ -531,7 +542,7 @@ def remix_set(decks, transitions, ctx, mood_name: str) -> int:
         big = 0
         _breakdowns(d, c, lo_bar, hi_bar)
         allowed = (mood == "hype" and vibes[k] in BIG_EVERY and k - last_big >= BIG_EVERY[vibes[k]]) or \
-                  (mood == "normal" and vibes[k] == "hype" and k - last_big >= 2)
+                  (mood == "normal" and vibes[k] == "hype" and k - last_big >= 5)
         if not gentle and allowed and BIG_PER_SONG.get(mood, 0):
             for h in targets:
                 if big >= BIG_PER_SONG[mood]:
@@ -571,7 +582,7 @@ def remix_set(decks, transitions, ctx, mood_name: str) -> int:
                     placed += 1
                     break
         for h in targets:
-            if len(used) >= PER_SONG[mood] + big:
+            if len(used) >= PER_SONG[mood] + big or k - last_small < SONG_GAP[mood]:
                 break
             if any(abs(h - u) < GAP_BARS for u in used):
                 continue
@@ -582,6 +593,7 @@ def remix_set(decks, transitions, ctx, mood_name: str) -> int:
                     d.remix.append((round(float(d.to_global(db[h])), 3), kind, round(float(d.to_global(db[max(0, h - 2)])), 3), ""))
                     turn += 1
                     placed += 1
+                    last_small = k
                     break
         if d.remix and tr_out is not None:
             d.remix.sort()

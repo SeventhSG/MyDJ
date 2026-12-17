@@ -29,6 +29,7 @@ from .planner import TransitionPlan
 OFF = -10.0
 SOLO = ("drop_swap", "vocal_throw", "reverse_in", "stutter_in", "gate_chop", "scratch_out", "freeze_wash")
 SYNCED = ("ride", "double_drop", "juggle")
+JUGGLE_GAP = 0.02        # most tempo gap a juggle may bridge
 ALL = SOLO + SYNCED
 # The mined mixes (2,932 real transitions): 40% bass swaps of about 18 s, 23% cuts, 20% eases, and
 # loops or effects 0.2%. These are seasoning, not the meal: at most one in GIMMICK_EVERY handovers.
@@ -212,13 +213,17 @@ def synced_cands(c: dict) -> list[TransitionPlan]:
                     entry_label=lab, a_vox_end=c["a_end"], b_vox_on=c["b_on_at"](d), a_vox_fade=c["a_fade"],
                     extra={"drop": d + nb, "voice": voice, "bang": True, **rx}))
     # juggle: the last two bars cut between the two records beat by beat.
-    if B.get("juggle", OFF) > OFF and fit.grade != "poor":
+    # Only pairs that truly sync: a juggle on a loose pair sounded "not hitting the tempo of the
+    # first one" and "not matching for juggle" in 5 of 6 blind pairs (2026-12-18). Same tempo
+    # within 2%, no half or double time, keys close enough for A's voice to ride on, tight grids.
+    if (B.get("juggle", OFF) > OFF and fit.grade != "poor" and fit.tempo_gap <= JUGGLE_GAP
+            and fit.tempo_k == 1.0 and c["kd"] <= 2):
         L, a0 = 2, s - 2
-        if a0 >= 0.4 * nA and regular(ta, a0, s) and min(ta.bar_energy_db[a0:s]) >= -8.0:
+        if a0 >= 0.4 * nA and regular(ta, a0, s, 0.01) and min(ta.bar_energy_db[a0:s]) >= -8.0:
             nb = int(round(L / r))
             for d, lab in c["drops"].items():
                 b0 = d - nb
-                if b0 < 0 or d + 1 >= len(tb.downbeats) or not regular(tb, b0, d):
+                if b0 < 0 or d + 1 >= len(tb.downbeats) or not regular(tb, b0, d, 0.01):
                     continue
                 if min(tb.bar_energy_db[b0:d]) < -8.0 or c["quiet"](c["lb"], range(b0, d), -10.0):
                     continue
@@ -229,8 +234,9 @@ def synced_cands(c: dict) -> list[TransitionPlan]:
                 sc = B["juggle"] + c["exit_sc"] + dsc + c["variety"]("juggle") - 10 * hold
                 out.append(TransitionPlan(
                     "juggle", a0, b0, L, r, round(c["hold"] * 100, 1), c["kd"], round(sc, 2),
-                    [c["exit_why"], f"beat juggle: the last two bars cut between A and B on the beat ({pat}), "
-                     "then B keeps the floor" + rwhy, dwhy, c["tempo_why"]],
+                    [c["exit_why"], f"beat juggle: the last two bars of beat cut between A and B on the beat ({pat})"
+                     + (", A's voice riding over both" if c["kd"] <= 2 else ", A's voice out while the keys clash")
+                     + ", then B keeps the floor" + rwhy, dwhy, c["tempo_why"]],
                     entry_label=lab, a_vox_end=c["a_end"], b_vox_on=c["b_on_at"](d), a_vox_fade=c["a_fade"],
                     extra={"drop": d, "pat": pat, **rx}))
     return out
@@ -266,7 +272,7 @@ def attach_blend(A, bd, b, p, vmA, vmB, G0: float, G1: float, tm: float, hb: flo
     if tech == "juggle":
         pat = p.extra.get("pat", JUGGLES[0])
         beat_g = span / len(pat)
-        f = min(0.008, 0.1 * beat_g)
+        f = min(0.03, 0.12 * beat_g)            # a short crossfade per switch ("a bit of fade in between")
         ga, gb = [(G0 - f, 1.0)], [(G0 - f, 0.0)]
         state = "A"
         for k, ch in enumerate(pat):
@@ -277,8 +283,20 @@ def attach_blend(A, bd, b, p, vmA, vmB, G0: float, G1: float, tm: float, hb: flo
                 state = ch
         ga += [(G1 - f, 1.0 if state == "A" else 0.0), (G1, 0.0)]
         gb += [(G1 - f, 1.0 if state == "B" else 0.0), (G1, 1.0)]
-        A.add_env("gain", ga)
-        bd.add_env("gain", gb)
+        if A.use_stems and bd.use_stems:
+            # Only the beats trade places. Cutting whole records also chopped A's rapper mid word
+            # (2026-12-18: "if vocal of first song was separated and didn't get cut while beat
+            # juggles it would've been perfect"). A's voice rides over both beats when its key
+            # sits with B's; when the keys clash it steps out and the juggle is beats alone.
+            A.add_env("inst", ga)
+            bd.add_env("inst", gb)
+            A.add_env("gain", [(G1 - f, 1.0), (G1, 0.0)])
+            bd.add_env("gain", [(G0 - f, 0.0), (G0, 1.0)])
+            if p.key_distance > 2:
+                A.add_env("vox", [(G0 - 0.12, 1.0), (G0, 0.0)])
+        else:
+            A.add_env("gain", ga)
+            bd.add_env("gain", gb)
         bd.add_env("vox", [(G0, 0.0)])          # B's lead-in is chopped as a beat; its voice waits
         A.in_end = float(A.to_track(G1)) + 0.01
         _hand_voice(A, bd, vmA, vmB, p.a_vox_end, G1 + 0.02, fade_a=False)

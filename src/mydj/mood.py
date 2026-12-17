@@ -302,7 +302,8 @@ def arc_target(x: float, arc: str) -> float:
     if arc == "rise":
         return -1.0 + 2.2 * min(1.0, x / 0.85) - (0.6 * (x - 0.85) / 0.15 if x > 0.85 else 0.0)
     if arc == "wave":
-        return -0.8 + 1.8 * np.sin(np.pi * min(1.0, x / 1.3))
+        # Warm-up, first peak, breather, final peak and release.
+        return float(np.interp(x, (0, 0.22, 0.43, 0.6, 0.88, 1), (-0.9, 0.15, 1.05, -0.45, 1.3, 0.35)))
     return 0.0  # steady: no shape, only smooth steps
 
 

@@ -70,14 +70,14 @@
     if (c.width !== S) { c.width = S; c.height = S; }
     const g = c.getContext("2d")!;
     g.clearRect(0, 0, S, S);
-    const cx = S / 2, R0 = S * 0.405, R1 = S * 0.5 - 2 * dpr;
+    const cx = S / 2, R0 = S * 0.445, R1 = S * 0.5 - 2 * dpr;
     const text = css("--text"), accent = css("--accent"), line = css("--line");
     const N = 120;
 
     // Track ring.
     g.strokeStyle = line;
     g.lineWidth = dpr;
-    g.beginPath(); g.arc(cx, cx, R0 - 3 * dpr, 0, Math.PI * 2); g.stroke();
+    g.beginPath(); g.arc(cx, cx, R1, 0, Math.PI * 2); g.stroke();
 
     if (!deck || !deck.bars.length) return;
     const lit = Math.max(0.25, Math.min(1, gain));
@@ -93,13 +93,13 @@
       const ahead = dt >= 0;
       g.strokeStyle = text;
       g.globalAlpha = (ahead ? 0.55 : 0.2) * lit * (1 - Math.abs(dt) / SPAN * 0.9);
-      g.lineWidth = 2 * dpr;
+      g.lineWidth = 1.6 * dpr;
       g.beginPath(); g.moveTo(cx + cos * R0, cx + sin * R0); g.lineTo(cx + cos * (R0 + len), cx + sin * (R0 + len)); g.stroke();
       if (b[5] > 0.35) {
         g.strokeStyle = accent;
         g.globalAlpha = (ahead ? 0.9 : 0.35) * lit;
-        g.lineWidth = 3 * dpr;
-        const r = R0 - 7 * dpr;
+        g.lineWidth = 2 * dpr;
+        const r = R0 - 3 * dpr;
         g.beginPath(); g.arc(cx, cx, r, a - Math.PI / N, a + Math.PI / N); g.stroke();
       }
     }
@@ -113,50 +113,76 @@
 <div class="platter" class:playing class:looping class:grab={!!onseek && !!deck} class:held={!!spin} data-ctl={`${side}-platter`} bind:clientWidth={size}
   onpointerdown={pdown} onpointermove={pmove} onpointerup={pup} onpointercancel={pup} role="slider" aria-label="Record, turn to scrub" aria-valuenow={Math.round(t)} tabindex="-1">
   <canvas bind:this={canvas} style:width={`${size}px`} style:height={`${size}px`}></canvas>
-  <div class="rim"></div>
-  <div class="record" style:transform={`rotate(${angle}deg)`}>
-    <div class="label"><span class="spindle"></span></div>
+  <div class="well"></div>
+  <!-- The platter turns as one piece: the strobe-dotted metal edge, the slipmat and the record. -->
+  <div class="disc" style:transform={`rotate(${angle}deg)`}>
+    <div class="record">
+      <div class="label"><b>{side === "left" ? "A" : "B"}</b><span class="spindle"></span></div>
+    </div>
     <div class="mark"></div>
   </div>
+  <!-- Light falls on the record from above, so the sheen stays put while it spins. -->
+  <div class="sheen"></div>
   <div class="ring"></div>
 </div>
 
 <style>
   /* Sized by the room the deck really has (its .mid is a size container), not by the window. */
-  .platter { position: relative; width: min(380px, 100%, 100cqh); aspect-ratio: 1; touch-action: none; }
-  .platter.grab .record { cursor: grab; }
-  .platter.held .record { cursor: grabbing; }
-  .platter.held .rim { box-shadow: inset 0 0 0 1px var(--accent), inset 0 10px 30px color-mix(in oklab, #000 45%, transparent); }
+  .platter { position: relative; width: min(460px, 100%, 100cqh); aspect-ratio: 1; touch-action: none; }
+  .platter.grab .disc { cursor: grab; }
+  .platter.held .disc { cursor: grabbing; }
   canvas { position: absolute; inset: 0; }
-  .rim {
-    position: absolute; inset: 11%; border-radius: 50%;
-    background: var(--well);
-    box-shadow: inset 0 0 0 1px var(--line), inset 0 10px 30px color-mix(in oklab, #000 45%, transparent);
+  /* The recess the platter sits in. */
+  .well {
+    position: absolute; inset: 9.5%; border-radius: 50%; background: var(--well);
+    box-shadow: inset 0 0 0 1px var(--line), inset 0 6px 18px color-mix(in oklab, #000 60%, transparent);
+  }
+  /* Machined aluminium edge with two rows of strobe dots, like a direct-drive deck. */
+  .disc {
+    position: absolute; inset: 10.5%; border-radius: 50%; will-change: transform;
+    background:
+      repeating-conic-gradient(from 0deg, #9a9da3 0 0.9deg, transparent 0.9deg 3deg) center / 100% 100% no-repeat,
+      conic-gradient(from 200deg, #2e3034, #5d6066, #26282b, #4a4d52, #2e3034);
+    -webkit-mask: radial-gradient(circle closest-side, #000 0 95.2%, transparent 95.4% 96.2%, #000 96.4%);
+            mask: radial-gradient(circle closest-side, #000 0 95.2%, transparent 95.4% 96.2%, #000 96.4%);
+    box-shadow: 0 4px 14px color-mix(in oklab, #000 55%, transparent);
   }
   .record {
-    position: absolute; inset: 14%; border-radius: 50%;
+    position: absolute; inset: 4.5%; border-radius: 50%;
     background:
-      conic-gradient(from 30deg, transparent 0 8%, color-mix(in oklab, #fff 7%, transparent) 12%, transparent 18% 58%, color-mix(in oklab, #fff 5%, transparent) 62%, transparent 68%),
-      repeating-radial-gradient(circle at 50% 50%, #141416 0 1px, #0b0b0c 1px 3px);
-    will-change: transform;
+      radial-gradient(circle closest-side, transparent 0 34%, #050506 34.5% 36%, transparent 36.5% 70%, #08080a 70.3% 71%, transparent 71.3%),
+      repeating-radial-gradient(circle at 50% 50%, #151518 0 1px, #0a0a0b 1px 2.5px);
+    box-shadow: 0 0 0 1px #000, inset 0 0 0 1px color-mix(in oklab, #fff 4%, transparent);
   }
   .label {
     position: absolute; inset: 33%; border-radius: 50%;
-    background: radial-gradient(circle at 50% 50%, var(--accent) 0 62%, color-mix(in oklab, var(--accent) 70%, #000) 63% 66%, var(--accent) 67%);
+    background: radial-gradient(circle at 50% 50%, var(--accent) 0 58%, color-mix(in oklab, var(--accent) 72%, #000) 59% 61%, var(--accent) 62% 88%, color-mix(in oklab, var(--accent) 60%, #000) 89%);
     display: grid; place-items: center;
   }
-  .spindle { width: 10%; aspect-ratio: 1; border-radius: 50%; background: var(--well); box-shadow: 0 0 0 2px color-mix(in oklab, var(--accent) 60%, #000); }
-  .mark { position: absolute; left: 50%; top: 4%; width: 2px; height: 22%; margin-left: -1px; background: var(--text); opacity: 0.85; border-radius: 1px; }
-  .ring { position: absolute; inset: 9%; border-radius: 50%; border: 1px solid transparent; transition: border-color 160ms var(--ease-out); }
-  .looping .ring { border-color: var(--accent); }
+  .label b {
+    position: absolute; top: 14%; font: 700 clamp(8px, 2.4cqh, 13px)/1 var(--sans); letter-spacing: 0.04em;
+    color: color-mix(in oklab, var(--accent-ink, #000) 80%, transparent);
+  }
+  .spindle { width: 9%; aspect-ratio: 1; border-radius: 50%; background: linear-gradient(135deg, #d8dade, #6b6e73); box-shadow: 0 0 0 2px color-mix(in oklab, var(--accent) 55%, #000); }
+  /* Cue mark on the platter edge, the dot a DJ watches while it spins. */
+  .mark { position: absolute; left: 50%; top: 0.8%; width: 3px; height: 4.5%; margin-left: -1.5px; background: var(--text); border-radius: 2px; }
+  .sheen {
+    position: absolute; inset: 15%; border-radius: 50%; pointer-events: none;
+    background: conic-gradient(from 20deg, transparent 0 6%, color-mix(in oklab, #fff 9%, transparent) 11%, transparent 17% 56%, color-mix(in oklab, #fff 6%, transparent) 61%, transparent 67%);
+    -webkit-mask: radial-gradient(circle closest-side, transparent 0 40%, #000 41%); mask: radial-gradient(circle closest-side, transparent 0 40%, #000 41%);
+  }
+  .ring { position: absolute; inset: 9%; border-radius: 50%; border: 1px solid transparent; pointer-events: none; transition: border-color 160ms var(--ease-out); }
+  .looping .ring, .held .ring { border-color: var(--accent); }
+  :global([data-theme="daylight"]) .well, :global([data-theme="studio"]) .well { box-shadow: inset 0 0 0 1px var(--line), inset 0 6px 18px color-mix(in oklab, #000 18%, transparent); }
 
   /* Holiday: a peppermint label with a gold rim, on a record with a faint pine sheen. It turns
      with the record, so the stripes show the spin. */
   :global([data-theme="holiday"]) .record {
     background:
-      conic-gradient(from 30deg, transparent 0 8%, color-mix(in oklab, var(--snow) 8%, transparent) 12%, transparent 18% 58%, color-mix(in oklab, var(--accent) 7%, transparent) 62%, transparent 68%),
-      repeating-radial-gradient(circle at 50% 50%, #111a16 0 1px, #090f0c 1px 3px);
+      radial-gradient(circle closest-side, transparent 0 34%, #050806 34.5% 36%, transparent 36.5% 70%, #060a08 70.3% 71%, transparent 71.3%),
+      repeating-radial-gradient(circle at 50% 50%, #111a16 0 1px, #090f0c 1px 2.5px);
   }
+  :global([data-theme="holiday"]) .label b { display: none; }
   :global([data-theme="holiday"]) .label {
     background:
       radial-gradient(circle at 50% 50%, transparent 0 60%, var(--accent) 61% 67%, transparent 68%),

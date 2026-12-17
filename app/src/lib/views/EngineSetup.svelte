@@ -44,7 +44,7 @@
   .card { width: min(480px, calc(100vw - 48px)); display: grid; gap: 14px; justify-items: start; }
   .acts { display: flex; gap: 8px; margin-top: 4px; }
   .mark { color: var(--accent); margin-bottom: 6px; }
-  h2 { margin: 0; font-size: 22px; font-weight: 600; letter-spacing: -0.02em; }
+  h2 { margin: 0; font-size: 24px; font-weight: 600; letter-spacing: -0.01em; }
   p { margin: 0; line-height: 1.5; }
   .line { font-size: 12px; color: var(--muted); min-height: 1.5em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; }
   .pbar { width: 100%; height: 4px; border-radius: 2px; background: var(--well); overflow: hidden; }

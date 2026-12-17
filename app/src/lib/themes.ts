@@ -18,7 +18,7 @@ export type Theme = {
 };
 
 export const THEMES: Theme[] = [
-  { id: "signal", name: "Signal", dark: true, bg: "#0d0e10", panel: "#15171a", well: "#0a0b0d", line: "#24272c", text: "#e9e7e2", muted: "#8b8e94", accent: "#ff6a2b", accentInk: "#160803" },
+  { id: "signal", name: "Signal", dark: true, bg: "#0b0c0d", panel: "#131416", well: "#08090a", line: "#222429", text: "#e8e6e1", muted: "#7d8086", accent: "#ff6a2b", accentInk: "#160803" },
   { id: "ice", name: "Ice", dark: true, bg: "#0b0e13", panel: "#121821", well: "#080b10", line: "#1f2834", text: "#e4ecf4", muted: "#8291a3", accent: "#7cc8ff", accentInk: "#04121e" },
   { id: "acid", name: "Acid", dark: true, bg: "#0c0d0b", panel: "#151713", well: "#090a08", line: "#252821", text: "#ebeee4", muted: "#8a9081", accent: "#c6f24e", accentInk: "#121803" },
   { id: "mono", name: "Mono", dark: true, bg: "#0e0e0e", panel: "#171717", well: "#0a0a0a", line: "#2a2a2a", text: "#ecebe8", muted: "#8d8c89", accent: "#f1efe9", accentInk: "#111111" },
@@ -49,6 +49,11 @@ export function applyTheme(id: string): Theme {
   r.setProperty("--muted", t.muted);
   r.setProperty("--accent", t.accent);
   r.setProperty("--accent-ink", t.accentInk);
+  // Steps between the theme's own colours: caps sit a little above the panel, a brighter hairline
+  // for hover and edges, and a second text tone for values.
+  r.setProperty("--raise", `color-mix(in oklab, ${t.panel} 90%, ${t.text})`);
+  r.setProperty("--line-hi", `color-mix(in oklab, ${t.line} 82%, ${t.text})`);
+  r.setProperty("--text-2", `color-mix(in oklab, ${t.text} 74%, ${t.panel})`);
   document.documentElement.dataset.mode = t.dark ? "dark" : "light";
   document.documentElement.dataset.theme = t.id;
   invalidateColors();

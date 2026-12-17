@@ -3,7 +3,7 @@
   let boardH = $state(0);
   // Below this height even the tight layout would overlap, so the whole view scales down a little
   // instead (about 0.9 on a 1366x768 laptop); under 0.72 it scrolls rather than shrink text further.
-  const FIT_H = 710;
+  const FIT_H = 770;
   const fit = $derived(boardH > 0 && boardH < FIT_H ? Math.max(0.72, boardH / FIT_H) : 1);
   import { app } from "../state.svelte";
   import { beatOffset, boardAt, clock, CONTROLS, MOVE_NAMES, tempoAt, type Side } from "../board";
@@ -34,10 +34,9 @@
   import FxPad from "../ui/FxPad.svelte";
   import Soundboard from "../ui/Soundboard.svelte";
   import Launchpad from "../ui/Launchpad.svelte";
-  import Spectrum from "../ui/Spectrum.svelte";
   import SpeakerHighIcon from "phosphor-svelte/lib/SpeakerHighIcon";
   import SpeakerXIcon from "phosphor-svelte/lib/SpeakerXIcon";
-  import ArrowsClockwiseIcon from "phosphor-svelte/lib/ArrowsClockwiseIcon";
+  import HeadphonesIcon from "phosphor-svelte/lib/HeadphonesIcon";
   import { envAt } from "../board";
 
   let host = $state<HTMLElement>();
@@ -51,13 +50,28 @@
   const phase = $derived(board.live && board.left.deck && board.right.deck
     ? beatOffset(board.left.deck, board.right.deck, T) : null);
   const tl = $derived(app.timeline);
+  let changing = $state(false);
+  async function choose(index: number, move: string) {
+    if (!tl || changing) return;
+    const tr = tl.transitions[index];
+    if (!tr || move === tr.move) return;
+    changing = true;
+    try {
+      await engine.chooseMove(index, tr.move, move, [tl.decks[index].path, tl.decks[index + 1].path]);
+      app.toast("Transition updated");
+    } catch (e) {
+      app.toast(String(e), "error");
+    } finally {
+      changing = false;
+    }
+  }
   const nowDeck = $derived.by(() => {
     if (!tl) return null;
     let cur = tl.decks[0];
     for (const d of tl.decks) if (d.start <= T) cur = d;
     return cur;
   });
-  const upNext = $derived(tl && nowDeck ? tl.decks.slice(nowDeck.index + 1, nowDeck.index + 4) : []);
+  const upNext = $derived(tl && nowDeck ? tl.decks.slice(nowDeck.index + 1) : []);
   // Focus: the vibes and genres still to come, with how many songs each has, for the picker.
   const VIBES = ["sad", "chill", "groove", "hype"];
   const ahead = $derived(tl && nowDeck ? tl.decks.slice(nowDeck.index + 1) : []);
@@ -136,6 +150,13 @@
       rateErr = "Could not save that vote";
     }
   }
+
+  // "Artist - Title" as the deck shows it: the title large, the artist under it.
+  function credit(t: string): { title: string; artist: string } {
+    const i = t.indexOf(" - ");
+    return i > 0 ? { artist: t.slice(0, i), title: t.slice(i + 3) } : { artist: "", title: t };
+  }
+  const SEG = 10;
 
   function bar(d: DeckPlan | null, t: number): number[] | null {
     if (!d) return null;
@@ -253,21 +274,27 @@
   {@const audibleBpm = s.playing ? setBpm * app.outputSpeed : setBpm}
   {@const plannedBpm = s.playing && d ? tempoAt(d, Math.min(d.end, T + 1.5)) * app.targetOutputSpeed : setBpm}
   {@const bpmChange = plannedBpm - audibleBpm}
+  {@const energy = s.playing ? (bar(d, T)?.[2] ?? 0) : 0}
   <div class="side" class:on={s.playing}>
     <header class="dhead">
       <span class="tag mono">{letter}</span>
       <div class="meta">
-        <div class="title">{d ? d.title : "Empty"}</div>
-        <div class="sub mono">
-          {#if d}
-            {#if s.playing}PLAYING{:else if T < d.start}CUED, IN {clock(d.start - T)}{:else}DONE{/if}
-            <span class="sep">/</span>{section(s).toUpperCase()}
-          {:else}WAITING FOR A SONG{/if}
-        </div>
+        {#if d}
+          {@const c = credit(d.title)}
+          <div class="title" title={d.title}>{c.title}</div>
+          <div class="sub">
+            <span class="state" class:live={s.playing}>{#if s.playing}On air{:else if T < d.start}Cued, in <span class="mono">{clock(d.start - T)}</span>{:else}Done{/if}</span>
+            {#if c.artist}<span class="sep"></span><span class="artist">{c.artist}</span>{/if}
+            <span class="sep"></span><span class="sect">{section(s)}</span>
+          </div>
+        {:else}
+          <div class="title muted">Empty</div>
+          <div class="sub">Waiting for a song</div>
+        {/if}
       </div>
-      <div class="readout">
+      <div class="readout lcd">
         <div class="ro tempo" title={d ? `Source ${d.bpm.toFixed(1)} BPM` : undefined}>
-          <span class="k">{s.scratching ? "SCRATCH" : s.looping ? "LOOP BPM" : "BPM"}</span>
+          <span class="silk">{s.scratching ? "Scratch" : s.looping ? "Loop BPM" : "BPM"}</span>
           <span class="v mono">{d && !s.scratching ? audibleBpm.toFixed(1) : "--.-"}</span>
           {#if app.playing && s.playing && !s.scratching && !s.looping && Math.abs(bpmChange) >= 0.3}
             <span class="bpm-next mono" title="Near-term tempo">
@@ -275,73 +302,112 @@
             </span>
           {/if}
         </div>
-        <div class="ro" title={keyTip(d?.key)}><span class="k">KEY</span><span class="v mono">{#if d?.key}<i class="kdot" style:background={keyHue(d.key)}></i>{/if}{d?.key ?? "--"}</span></div>
-        <div class="ro wide"><span class="k">REMAIN</span><span class="v mono">{d ? `-${clock(s.playing ? s.remaining : d.end - d.start)}` : "-:--"}</span></div>
+        <div class="ro" title={keyTip(d?.key)}><span class="silk">Key</span><span class="v mono">{#if d?.key}<i class="kdot" style:background={keyHue(d.key)}></i>{/if}{d?.key ?? "--"}</span></div>
+        <div class="ro wide"><span class="silk">Remain</span><span class="v mono">{d ? `-${clock(s.playing ? s.remaining : d.end - d.start)}` : "-:--"}</span></div>
       </div>
     </header>
 
     <div class="mid">
-      <div class="stats mono">
-        <div><span class="k">VOCAL</span><span class:lit={vocalNow(s)}>{vocalNow(s) ? "ON" : "OFF"}</span></div>
-        <div><span class="k">ENERGY</span><span>{Math.round((bar(d, T)?.[2] ?? 0) * 100)}</span></div>
-        <div><span class="k">BASS</span><span>{Math.round(s.values.low * 100)}</span></div>
-        <div><span class="k">FX</span><span class:lit={s.looping || s.scratching}>{s.scratching ? "SCRATCH" : s.looping ? "LOOP" : "-"}</span></div>
+      <div class="stats">
+        <div class="lamp" class:lit={vocalNow(s)} title="Vocals singing now"><i></i><span class="silk">Vocal</span></div>
+        <div class="lamp" class:lit={s.looping || s.scratching} title="Loop or scratch"><i></i><span class="silk">{s.scratching ? "Scratch" : s.looping ? "Loop" : "FX"}</span></div>
+        <div class="gauge" title={`Energy ${Math.round(energy * 100)}`}>
+          <span class="silk">Energy</span>
+          <span class="segs">{#each Array(SEG) as _, i}<i class:on={i < Math.round(energy * SEG)}></i>{/each}</span>
+        </div>
+        <div class="gauge" title={`Bass ${Math.round(s.values.low * 100)}`}>
+          <span class="silk">Bass</span>
+          <span class="segs">{#each Array(SEG) as _, i}<i class:on={i < Math.round(Math.min(1, s.values.low) * SEG)}></i>{/each}</span>
+        </div>
       </div>
       <Platter {side} deck={d} t={T} onseek={seek} onscrub={scrub} gain={s.values.gain} playing={s.playing && app.playing} scratching={s.scratching} looping={s.looping} />
       <div class="ctlcol">
         <div class="pitch" class:active={app.aiMode && (side === "left" ? board.focus.left : board.focus.right) === "pitch"}>
-          <span class="k">PITCH</span>
-          <div class="ptrack" data-ctl={`${side}-pitch`}><i class="pzero"></i><b class="pcap" style:transform={`translateY(calc(var(--pt) * ${Math.max(-1, Math.min(1, -pct / 8))}))`}></b></div>
+          <span class="silk">Tempo</span>
+          <div class="ptrack" data-ctl={`${side}-pitch`} style:--pv={Math.max(-1, Math.min(1, -pct / 8))}><i class="pzero"></i><b class="pcap"></b></div>
           <span class="mono pv">{pct >= 0 ? "+" : ""}{pct.toFixed(1)}%</span>
         </div>
         <Beats deck={d} t={T} on={s.playing && app.playing} />
-        <div class="pbtns">
-          <button class="cue mono" data-ctl={`${side}-cue`} disabled={!d} onclick={() => d && seek(d.start)} title="Jump to the start of this song">CUE</button>
-          <button class="dplay" data-ctl={`${side}-play`} class:lit={s.playing && app.playing} class:press={s.pressing} disabled={!d} onclick={() => app.togglePause()} aria-label="Play or pause">
-            {#if s.playing && app.playing}<PauseIcon size={16} weight="fill" />{:else}<PlayIcon size={16} weight="fill" />{/if}
-          </button>
-        </div>
       </div>
     </div>
 
-    <div class="over"><Wave deck={d} t={T} mode="overview" height={44} onseek={seek} onscrub={scrub} /></div>
+    <div class="foot">
+      <div class="pbtns">
+        <button class="cue mono" data-ctl={`${side}-cue`} disabled={!d} onclick={() => d && seek(d.start)} title="Jump to the start of this song">Cue</button>
+        <button class="dplay" data-ctl={`${side}-play`} class:lit={s.playing && app.playing} class:press={s.pressing} disabled={!d} onclick={() => app.togglePause()} aria-label="Play or pause">
+          {#if s.playing && app.playing}<PauseIcon size={18} weight="fill" />{:else}<PlayIcon size={18} weight="fill" />{/if}
+        </button>
+      </div>
+      <div class="over"><Wave deck={d} t={T} mode="overview" height={44} onseek={seek} onscrub={scrub} /></div>
+    </div>
   </div>
 {/snippet}
 
 {#if !tl}
   <section class="empty">
-    <div class="empty-card">
-      <Platter still side="left" />
+    <div class="booth">
+      <div class="slot"><Platter still side="left" /><span class="silk">Deck A</span></div>
       <div class="empty-copy">
+        <span class="silk">No set loaded</span>
         <h1 class="h1">Nothing on the decks yet</h1>
-        <p class="muted">Pick the songs for tonight in the library, or turn on AI mode and answer a few questions. MyDJ plans the order and every transition before the first beat.</p>
+        <p class="muted">Pick the songs for tonight in the library, or start the AI DJ and answer three questions. MyDJ plans the order and every transition before the first beat.</p>
         <div class="row">
-          <button class="btn primary" onclick={() => (app.setupOpen = true)}><SparkleIcon size={16} weight="bold" /> Start AI mode</button>
+          <button class="btn primary" onclick={() => (app.setupOpen = true)}><SparkleIcon size={16} weight="bold" /> Start the AI DJ</button>
           <button class="btn" onclick={() => (app.view = "library")}><BooksIcon size={16} /> Open library</button>
         </div>
       </div>
+      <div class="slot"><Platter still side="right" /><span class="silk">Deck B</span></div>
     </div>
   </section>
 {:else}
   <div class="board" bind:clientHeight={boardH}>
   <div class="stage" bind:this={host} class:compact={boardH > 0 && boardH < 1000} class:tight={boardH > 0 && boardH < 720}
        style:zoom={fit < 1 ? fit : null} style:height={fit < 1 ? `${boardH / fit}px` : null}>
-  <section class="rhythm" aria-label="Aligned waveforms">
-    <header>
-      <span class="label">RHYTHM</span>
-      {#if phase !== null}
-        <span class="phase mono" title="Beat phase from the detected grids">
-          {Math.abs(phase) < 0.02 ? "Beats aligned" : `B ${Math.round(Math.abs(phase) * 1000)} ms ${phase > 0 ? "late" : "early"}`}
-        </span>
+  <section class="top">
+  <div class="transport console">
+    <div class="tbtns">
+    <button class="skip" onclick={() => skip(-1)} aria-label="Back to the start of this song" title="Back (Shift+Left)"><SkipBackIcon size={16} weight="fill" /></button>
+    <button class="play" class:busy={waiting} onclick={() => app.togglePause()} aria-label={app.playing ? "Pause" : "Play"}>
+      {#if app.playing}<PauseIcon size={18} weight="fill" />{:else}<PlayIcon size={18} weight="fill" />{/if}
+    </button>
+    <button class="skip" onclick={() => skip(1)} aria-label="Skip to the next mix" title="Next mix (Shift+Right)"><SkipForwardIcon size={16} weight="fill" /></button>
+    </div>
+    <div class="clock">
+      <span class="mono big">{clock(T)}</span>
+      {#if waiting}
+        <span class="wait">Getting {app.rendering ?? nowDeck?.title ?? "the song"} ready</span>
+      {:else}
+        <span class="mono muted">of {clock(tl.duration)}, song {(nowDeck?.index ?? 0) + 1} of {tl.decks.length}</span>
       {/if}
-      <KeyWheel left={board.left.deck} right={board.right.deck} transition={handover} />
-    </header>
+    </div>
+    <SetStrip {tl} t={T} ready={app.ready} onseek={seek} height={34} />
+    {#if phase !== null}
+      <span class="phase mono" title="Beat phase from the detected grids">
+        {Math.abs(phase) < 0.02 ? "Beats aligned" : `B ${Math.round(Math.abs(phase) * 1000)} ms ${phase > 0 ? "late" : "early"}`}
+      </span>
+    {/if}
+    <KeyWheel left={board.left.deck} right={board.right.deck} transition={handover} />
+    <button class="reset save" onclick={saveSet} title="Save every song on the decks, requests included, as a playlist in play order">
+      <FloppyDiskIcon size={15} /><span class="bl">Save as playlist</span>
+    </button>
+    <button class="reset save" disabled={!!app.deckJob}
+      onclick={() => app.exportDeck(`Set ${new Date().toLocaleDateString("en-US", { month: "short", day: "numeric" })}`, [...new Set(tl.decks.map((d) => d.path))])}
+      title="Write every song on the decks, with everything MyDJ learned about them, to one file you can import on another PC">
+      <ExportIcon size={15} /><span class="bl">{app.deckJob?.stage === "export" ? `Exporting ${Math.min(app.deckJob.i + 1, app.deckJob.n)} of ${app.deckJob.n}...` : "Export deck"}</span>
+    </button>
+    <button class="reset" class:armed onclick={reset} title="Stop and take every song off the decks">
+      <EjectIcon size={15} /><span class="bl" class:show={armed}>{armed ? "Press again to clear" : "Reset decks"}</span>
+    </button>
+  </div>
+
+  </section>
+  <section class="rhythm" aria-label="Aligned waveforms">
     {#each [board.left, board.right] as s, i}
       {@const d = s.deck}
       {@const marks = d && handover && (handover.a === d.index || handover.b === d.index) ? handover : undefined}
       <div class="rhythm-row">
         <span class="tag mono" class:live={s.playing}>{i === 0 ? "A" : "B"}</span>
-        <div class="zoom"><Wave deck={d} t={T} mode="zoom" span={22} height={boardH > 0 && boardH < 720 ? 72 : boardH > 0 && boardH < 1000 ? 84 : 100} bassSwap={marks?.bass_swap}
+        <div class="zoom"><Wave deck={d} t={T} mode="zoom" span={22} height={boardH > 0 ? Math.round(Math.max(56, Math.min(150, boardH * 0.085))) : 84} bassSwap={marks?.bass_swap}
           mixIn={marks && d && d.index === marks.b ? Math.max(marks.start, d.start) : undefined}
           mixOut={marks && d && d.index === marks.a ? Math.min(marks.end, d.end) : undefined} onseek={seek} onscrub={scrub} /></div>
       </div>
@@ -351,73 +417,84 @@
     {@render deck(board.left, "left")}
 
     <div class="mixer">
-      <div class="mtitle mono">MIXER</div>
-      <div class="chans">
+      <div class="strip">
         {#each [board.left, board.right] as s, k}
           {@const side = k === 0 ? "left" : "right"}
           {@const focus = k === 0 ? board.focus.left : board.focus.right}
-          <div class="chan">
+          <div class="eq" style:order={k === 0 ? 0 : 4}>
             {#each CONTROLS.filter((c) => c !== "gain") as c}
-              <Knob id={`${side}-${c}`} label={LABELS[c]} value={s.values[c]} active={app.aiMode && focus === c} />
+              <Knob id={`${side}-${c}`} label={LABELS[c]} value={s.values[c]} active={app.aiMode && focus === c} size={36} />
             {/each}
           </div>
+          <div class="chfader" style:order={k === 0 ? 1 : 3}>
+            <Fader id={`${side}-gain`} value={s.values.gain} active={app.aiMode && focus === "gain"} />
+            <span class="silk">{k === 0 ? "A" : "B"}</span>
+          </div>
         {/each}
-      </div>
-      <div class="mstack">
-      <div class="faders">
-        <Fader id="left-gain" value={board.left.values.gain} active={app.aiMode && board.focus.left === "gain"} />
-        <Meter value={lvlL} label="A" />
-        <Meter value={Math.min(1, Math.max(lvlL, lvlR) * 0.92 + Math.min(lvlL, lvlR) * 0.3)} label="M" />
-        <Meter value={lvlR} label="B" />
-        <Fader id="right-gain" value={board.right.values.gain} active={app.aiMode && board.focus.right === "gain"} />
+        <div class="meters" style:order="2">
+          <Meter value={lvlL} label="A" />
+          <Meter value={Math.min(1, Math.max(lvlL, lvlR) * 0.92 + Math.min(lvlL, lvlR) * 0.3)} label="M" />
+          <Meter value={lvlR} label="B" />
+        </div>
       </div>
       <Crossfader value={board.crossfade} active={!!board.live} />
       <div class="master">
-        <div class="mrow">
-          <button class="mute" class:on={muted} onclick={toggleMute} aria-pressed={muted} aria-label={muted ? "Unmute" : "Mute"} title={muted ? "Unmute" : "Mute the output"}>
-            {#if muted}<SpeakerXIcon size={14} weight="bold" />{:else}<SpeakerHighIcon size={14} weight="bold" />{/if}
-          </button>
-          <input class="vol" type="range" min="0" max="1" step="0.01" value={app.settings.volume} aria-label="Master volume"
-            title="Master volume (Up and Down keys)" oninput={(e) => vol(+(e.currentTarget as HTMLInputElement).value)} />
-          <span class="mono vv">{Math.round(app.settings.volume * 100)}</span>
-        </div>
-        <div class="mrow">
-          <span class="k">OUT</span>
-          <select class="dev" value={app.settings.device ?? ""} aria-label="Output device" title="Where the mix plays"
+        <button class="mute" class:on={muted} onclick={toggleMute} aria-pressed={muted} aria-label={muted ? "Unmute" : "Mute"} title={muted ? "Unmute" : "Mute the output"}>
+          {#if muted}<SpeakerXIcon size={14} />{:else}<SpeakerHighIcon size={14} />{/if}
+        </button>
+        <input class="vol" type="range" min="0" max="1" step="0.01" value={app.settings.volume} aria-label="Master volume"
+          title="Master volume (Up and Down keys)" oninput={(e) => vol(+(e.currentTarget as HTMLInputElement).value)} />
+        <span class="mono vv">{Math.round(app.settings.volume * 100)}</span>
+        <label class="mute dev" title={`Output: ${app.devices.find((x) => x.id === app.settings.device)?.name ?? "System default"}`}>
+          <HeadphonesIcon size={14} />
+          <select value={app.settings.device ?? ""} aria-label="Output device" onpointerdown={refreshDevices}
             onchange={(e) => app.setDevice((e.currentTarget as HTMLSelectElement).value || null)}>
             <option value="">System default</option>
             {#each app.devices as dv}<option value={dv.id}>{dv.name}</option>{/each}
           </select>
-          <button class="mute" onclick={refreshDevices} aria-label="Look for output devices again" title="Look for output devices again"><ArrowsClockwiseIcon size={13} /></button>
+        </label>
+      </div>
+    </div>
+
+    {@render deck(board.right, "right")}
+
+  </section>
+
+  <section class="lower">
+    <div class="info">
+      <div class="card why" class:live={!!board.live}>
+        <div class="whyhead">
+          <span class="ctitle">{board.live ? "Now mixing" : board.next ? "Next move" : "Last song"}</span>
+          <span class="mname">{board.live ? (MOVE_NAMES[board.live.move] ?? board.live.move) : board.next ? (MOVE_NAMES[board.next.move] ?? board.next.move) : "Riding it out"}</span>
+          {#if board.next && !board.live}<span class="mono cd">in {clock(board.next.start - T)}</span>{/if}
         </div>
-      </div>
-      </div>
-      <div class="move" class:live={!!board.live}>
-        {#if board.live}
-          <div class="label">NOW MIXING</div>
-          <div class="mname">{MOVE_NAMES[board.live.move] ?? board.live.move}</div>
-          <div class="mbar"><div style:transform={`scaleX(${Math.min(1, Math.max(0, (T - board.live.start) / Math.max(0.1, board.live.end - board.live.start)))})`}></div></div>
-        {:else if board.next}
-          <div class="label">NEXT MOVE</div>
-          <div class="mname">{MOVE_NAMES[board.next.move] ?? board.next.move}</div>
-          <div class="mono cd">{clock(board.next.start - T)}</div>
+        <div class="mbar">{#if board.live}<div style:transform={`scaleX(${Math.min(1, Math.max(0, (T - board.live.start) / Math.max(0.1, board.live.end - board.live.start)))})`}></div>{/if}</div>
+        {#if handover}
+          <p>{handover.why.slice(0, 3).map((w) => w.charAt(0).toUpperCase() + w.slice(1).replace(/\.$/, "")).join(". ")}{handover.why.length ? "." : ""}</p>
         {:else}
-          <div class="label">LAST SONG</div>
-          <div class="mname">Riding it out</div>
+          <p class="muted">No more transitions in this set.</p>
         {/if}
+        <div class="whyfoot">
+          {#if handover?.bass_swap !== undefined}
+            <button class="bass-cue mono" onclick={() => seek(handover.bass_swap!)}
+              title="Seek to the marker where the outgoing lows cut and the incoming lows open">Bass swap {clock(handover.bass_swap)}</button>
+          {/if}
+          {#if rateable}
+            {@const mine = votes[voteKey(rateable.x)]}
+            <div class="rate">
+              <span class="rq">{rateErr || (mine ? "Noted" : "Rate it")}</span>
+              {#if DEV}
+                <button class="thumb" class:on={mine === 2} onclick={() => rate(2)} aria-pressed={mine === 2} aria-label="Super like this transition" title="Super like: loved this one"><StarIcon size={14} weight={mine === 2 ? "fill" : "regular"} /></button>
+              {/if}
+              <button class="thumb" class:on={mine === 1} onclick={() => rate(1)} aria-pressed={mine === 1} aria-label="Thumbs up on this transition" title="Good mix: do more like this"><ThumbsUpIcon size={14} weight={mine === 1 ? "fill" : "regular"} /></button>
+              <button class="thumb" class:on={mine === -1} onclick={() => rate(-1)} aria-pressed={mine === -1} aria-label="Thumbs down on this transition" title="Bad mix: do less like this"><ThumbsDownIcon size={14} weight={mine === -1 ? "fill" : "regular"} /></button>
+              {#if DEV}
+                <button class="thumb" class:on={commenting || commented[voteKey(rateable.x)]} onclick={() => { commenting = !commenting; commentFor = commenting && rateable ? { i: rateable.i, key: voteKey(rateable.x) } : null; }} aria-pressed={commenting} aria-label="Comment on this transition" title="Leave a comment"><ChatTextIcon size={14} weight={commented[voteKey(rateable.x)] ? "fill" : "regular"} /></button>
+              {/if}
+            </div>
+          {/if}
+        </div>
         {#if rateable}
-          {@const mine = votes[voteKey(rateable.x)]}
-          <div class="rate">
-            <span class="rq">{rateErr || (mine ? "Noted, thanks" : `Rate the ${(MOVE_NAMES[rateable.x.move] ?? rateable.x.move).toLowerCase()}`)}</span>
-            {#if DEV}
-              <button class="thumb" class:on={mine === 2} onclick={() => rate(2)} aria-pressed={mine === 2} aria-label="Super like this transition" title="Super like: loved this one"><StarIcon size={15} weight={mine === 2 ? "fill" : "regular"} /></button>
-            {/if}
-            <button class="thumb" class:on={mine === 1} onclick={() => rate(1)} aria-pressed={mine === 1} aria-label="Thumbs up on this transition" title="Good mix: do more like this"><ThumbsUpIcon size={15} weight={mine === 1 ? "fill" : "regular"} /></button>
-            <button class="thumb" class:on={mine === -1} onclick={() => rate(-1)} aria-pressed={mine === -1} aria-label="Thumbs down on this transition" title="Bad mix: do less like this"><ThumbsDownIcon size={15} weight={mine === -1 ? "fill" : "regular"} /></button>
-            {#if DEV}
-              <button class="thumb" class:on={commenting || commented[voteKey(rateable.x)]} onclick={() => { commenting = !commenting; commentFor = commenting && rateable ? { i: rateable.i, key: voteKey(rateable.x) } : null; }} aria-pressed={commenting} aria-label="Comment on this transition" title="Leave a comment"><ChatTextIcon size={15} weight={commented[voteKey(rateable.x)] ? "fill" : "regular"} /></button>
-            {/if}
-          </div>
           {#if DEV && commenting}
             <form class="note" onsubmit={(e) => { e.preventDefault(); sendComment(); }}>
               <!-- svelte-ignore a11y_autofocus -->
@@ -437,67 +514,12 @@
           {/if}
         {/if}
       </div>
-    </div>
-
-    {@render deck(board.right, "right")}
-
-  </section>
-
-  <section class="lower">
-    <div class="transport">
-      <div class="tbtns">
-      <button class="skip" onclick={() => skip(-1)} aria-label="Back to the start of this song" title="Back (Shift+Left)"><SkipBackIcon size={18} weight="fill" /></button>
-      <button class="play" class:busy={waiting} onclick={() => app.togglePause()} aria-label={app.playing ? "Pause" : "Play"}>
-        {#if app.playing}<PauseIcon size={22} weight="fill" />{:else}<PlayIcon size={22} weight="fill" />{/if}
-      </button>
-      <button class="skip" onclick={() => skip(1)} aria-label="Skip to the next mix" title="Next mix (Shift+Right)"><SkipForwardIcon size={18} weight="fill" /></button>
-      </div>
-      <div class="clock">
-        <span class="mono big">{clock(T)}</span>
-        {#if waiting}
-          <span class="mono wait">GETTING {(app.rendering ?? nowDeck?.title ?? "THE SONG").toUpperCase()} READY</span>
-        {:else}
-          <span class="mono muted">of {clock(tl.duration)}, song {(nowDeck?.index ?? 0) + 1} of {tl.decks.length}</span>
-        {/if}
-      </div>
-      <SetStrip {tl} t={T} ready={app.ready} onseek={seek} />
-      <button class="reset save" onclick={saveSet} title="Save every song on the decks, requests included, as a playlist in play order">
-        <FloppyDiskIcon size={16} weight="bold" />Save as playlist
-      </button>
-      <button class="reset save" disabled={!!app.deckJob}
-        onclick={() => app.exportDeck(`Set ${new Date().toLocaleDateString("en-US", { month: "short", day: "numeric" })}`, [...new Set(tl.decks.map((d) => d.path))])}
-        title="Write every song on the decks, with everything MyDJ learned about them, to one file you can import on another PC">
-        <ExportIcon size={16} weight="bold" />{app.deckJob?.stage === "export" ? `Exporting ${Math.min(app.deckJob.i + 1, app.deckJob.n)} of ${app.deckJob.n}...` : "Export deck"}
-      </button>
-      <button class="reset" class:armed onclick={reset} title="Stop and take every song off the decks">
-        <EjectIcon size={16} weight="bold" />{armed ? "Press again to clear" : "Reset decks"}
-      </button>
-    </div>
-
-    <div class="info">
-      <div class="card why">
-        <div class="label">WHY THIS MOVE</div>
-        {#if handover}
-          <div>
-            <p>{handover.why.slice(0, 3).map((w) => w.charAt(0).toUpperCase() + w.slice(1).replace(/\.$/, "")).join(". ")}{handover.why.length ? "." : ""}</p>
-            {#if handover.bass_swap !== undefined}
-              <button class="bass-cue mono" onclick={() => seek(handover.bass_swap!)}
-                title="Seek to the marker where the outgoing lows cut and the incoming lows open">
-                Bass swap at {clock(handover.bass_swap)}
-              </button>
-            {/if}
-          </div>
-        {:else}
-          <p class="muted">No more transitions in this set.</p>
-        {/if}
-        {#if !app.lite && !(boardH > 0 && boardH < 720)}<div class="specwrap"><Spectrum height={40} /></div>{/if}
-      </div>
       <div class="card"><FxPad {beat} /></div>
       <div class="card"><Launchpad {beat} deck={fxDeck} ai={aiPad} /></div>
-      <div class="card"><Soundboard {beat} deck={fxDeck} /></div>
+      <div class="card sounds"><Soundboard {beat} deck={fxDeck} /></div>
       <div class="card queue">
         <div class="qhead">
-          <div class="label">UP NEXT</div>
+          <div class="ctitle">Up next</div>
           <select class="focus" class:on={app.focus !== "off"} value={app.focus} onchange={pickFocus} disabled={focusing || !ahead.length}
                   aria-label="Focus the rest of the set on a vibe or a genre" title="Play songs of one vibe or genre next; the rest wait at the end">
             <option value="off">Any vibe</option>
@@ -512,9 +534,29 @@
           </select>
         </div>
         {#each upNext as d, i}
-          <div class="qrow" title={[d.genre, d.vibe].filter(Boolean).join(", ")}><span class="mono muted">{String(i + 1).padStart(2, "0")}</span><span class="qt">{d.title}</span><span class="mono muted">{d.bpm.toFixed(0)}</span><span class="mono muted">{d.key ?? ""}</span></div>
+          {@const tr = tl?.transitions[d.index - 1]}
+          <div class="qrow" title={[d.genre, d.vibe].filter(Boolean).join(", ")}>
+            <span class="mono muted">{String(i + 1).padStart(2, "0")}</span>
+            <span class="qt">{d.title}</span>
+            {#if tr && tr.alternatives?.length}
+              <select class="move-choice" aria-label={`Transition into ${d.title}`} title="Choose a transition before the outgoing deck is buffered"
+                disabled={changing || ((app.playing || T > 0) && (tl?.decks[tr.a]?.start ?? 0) < T + 75)}
+                value={tr.move} onchange={(e) => { const move = e.currentTarget.value; e.currentTarget.value = tr.move; void choose(tr.a, move); }}>
+                {#each [tr.move, ...tr.alternatives] as move}<option value={move}>{MOVE_NAMES[move] ?? move}</option>{/each}
+              </select>
+            {:else}
+              <span class="mono muted">{d.bpm.toFixed(0)}</span><span class="mono muted">{d.key ?? ""}</span>
+            {/if}
+          </div>
         {:else}
-          <p class="muted">That is the last song. Add a request from the library.</p>
+          {#if !tl?.queue?.length}<p class="muted">That is the last song. Add a request from the library.</p>{/if}
+        {/each}
+        {#each tl?.queue ?? [] as q, i (q.path)}
+          <div class="qrow waiting" title="In the set. Its transition is still being planned.">
+            <span class="mono muted">{String(upNext.length + i + 1).padStart(2, "0")}</span>
+            <span class="qt">{q.title}</span>
+            <span class="mono muted">{q.bpm?.toFixed(0) ?? ""}</span><span class="mono muted">{q.key ?? ""}</span>
+          </div>
         {/each}
       </div>
     </div>
@@ -525,177 +567,214 @@
 {/if}
 
 <style>
+  /* Empty booth: the two decks waiting either side, the invitation where the mixer would be. */
   .empty { flex: 1; display: grid; place-items: center; padding: 40px; }
-  .empty-card { display: grid; grid-template-columns: 320px minmax(0, 420px); gap: 48px; align-items: center; }
-  .empty-copy { display: grid; gap: 14px; }
-  .empty-copy p { margin: 0; max-width: 52ch; }
-  .row { display: flex; gap: 10px; margin-top: 6px; }
+  .booth { display: grid; grid-template-columns: minmax(160px, 280px) minmax(0, 400px) minmax(160px, 280px); gap: 48px; align-items: center; width: min(1200px, 100%); }
+  .slot { display: grid; justify-items: center; gap: 16px; opacity: 0.7; }
+  .empty-copy { display: grid; gap: 12px; justify-items: center; text-align: center; padding: 28px 24px; background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); }
+  .empty-copy p { margin: 0; max-width: 44ch; line-height: 1.55; }
+  .row { display: flex; gap: 8px; margin-top: 8px; }
+  @media (max-width: 1100px) { .booth { grid-template-columns: minmax(0, 420px); justify-content: center; } .slot { display: none; } }
 
   /* The board fits the window: the decks take what the waves and the lower row leave, and the
      platters scale with them. It scrolls only on a window too short for any deck (under 560px). */
   .board { flex: 1; min-height: 0; overflow-y: auto; overflow-x: hidden; }
   .stage { position: relative; height: 100%; min-height: 560px; display: flex; flex-direction: column; }
-  .master { width: 100%; display: grid; gap: 6px; padding: 8px; border-radius: var(--radius-sm); background: var(--well); box-shadow: inset 0 0 0 1px var(--line); }
-  .mrow { display: grid; grid-template-columns: 26px 1fr 26px; gap: 6px; align-items: center; }
-  .mute { width: 26px; height: 24px; border-radius: var(--radius-sm); border: 1px solid var(--line); background: var(--panel); color: var(--muted); display: grid; place-items: center; }
-  .mute:hover { color: var(--text); border-color: var(--muted); }
-  .mute.on { color: var(--accent); border-color: var(--accent); }
-  .vol { width: 100%; accent-color: var(--accent); }
-  .vv { font-size: 11px; text-align: right; color: color-mix(in oklab, var(--text) 80%, var(--panel)); }
-  .dev { width: 100%; min-width: 0; height: 24px; font-size: 11px; border-radius: var(--radius-sm); border: 1px solid var(--line); background: var(--panel); padding: 0 4px; }
-  .deck { position: relative; flex: 1 1 0; min-height: 0; display: grid; grid-template-columns: 1fr auto 1fr; gap: 12px; padding: 12px 12px 0; }
-  .rhythm { display: grid; gap: 4px; padding: 10px 12px 0; }
-  .rhythm header { display: flex; justify-content: space-between; align-items: center; padding: 0 6px 3px 2px; }
-  .phase { font-size: 10px; color: var(--muted); margin-left: auto; margin-right: 14px; }
-  .rhythm-row { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: 8px; }
-  .rhythm-row .tag.live { color: var(--accent); border-color: var(--accent); }
 
+  /* Shared label roles: sentence case for the app's own panels, silkscreen for hardware. */
+
+  /* Rhythm: the two zoomed waves, stacked like the top of every pro deck screen. */
+  .rhythm { display: grid; gap: 4px; padding: 8px 12px 0; }
+  .phase { font-size: 11px; color: var(--muted); white-space: nowrap; }
+  /* Console bar: the set's transport, its map, beat phase and key wheel on one strip. */
+  .top { flex: none; padding: 8px 12px 0; }
+  .console { height: 48px; padding: 0 8px 0 6px; background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); }
+  .rhythm-row { display: grid; grid-template-columns: 28px minmax(0, 1fr); align-items: center; gap: 8px; }
+  .rhythm-row .tag.live { color: var(--accent); border-color: color-mix(in oklab, var(--accent) 45%, var(--line)); }
+  .zoom, .over { background: var(--well); border-radius: var(--radius-sm); padding: 4px 8px; box-shadow: inset 0 0 0 1px var(--line); }
+
+  .deck { position: relative; flex: 1 1 0; min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr); gap: 8px; padding: 8px 12px 0; }
+
+  /* A deck: flat graphite, a hairline, and an on-air line across the top while it plays. */
   .side {
     position: relative; min-width: 0; min-height: 0;
-    display: grid; grid-template-rows: auto 1fr auto; gap: 10px; padding: 14px;
-    background:
-      radial-gradient(circle, color-mix(in oklab, var(--text) 7%, transparent) 1px, transparent 1.5px) 0 0 / 16px 16px,
-      var(--panel);
-    border: 1px solid var(--line); border-radius: var(--radius);
-  }
-  .side::before, .side::after { content: ""; position: absolute; width: 10px; height: 10px; border-color: var(--muted); border-style: solid; opacity: 0.5; }
-  .side::before { top: 6px; left: 6px; border-width: 1px 0 0 1px; }
-  .side::after { bottom: 6px; right: 6px; border-width: 0 1px 1px 0; }
-  .side.on::before, .side.on::after { border-color: var(--accent); opacity: 1; }
-
-  .dhead { display: grid; grid-template-columns: auto 1fr auto; gap: 12px; align-items: center; min-width: 0; }
-  .tag { width: 30px; height: 30px; display: grid; place-items: center; border-radius: var(--radius-sm); border: 1px solid var(--line); color: var(--muted); font-size: 13px; font-weight: 600; }
-  .side.on .tag { background: var(--accent); color: var(--accent-ink); border-color: transparent; }
-  .meta { min-width: 0; }
-  .title { font-size: 17px; font-weight: 600; letter-spacing: -0.015em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .sub { font-size: 10px; letter-spacing: 0.08em; color: var(--muted); margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .sep { opacity: 0.5; margin: 0 6px; }
-  .readout { display: flex; gap: 6px; }
-  .ro { display: grid; gap: 1px; padding: 5px 9px; border-radius: var(--radius-sm); background: var(--well); box-shadow: inset 0 0 0 1px var(--line); min-width: 58px; }
-  .ro.wide { min-width: 70px; }
-  .tempo { min-width: 68px; align-content: start; }
-  .bpm-next { font-size: 9px; color: var(--accent); white-space: nowrap; }
-  .kdot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; margin-right: 5px; vertical-align: 1px; }
-  .k { font: 500 9px/1 var(--mono); letter-spacing: 0.1em; color: var(--muted); }
-  .v { font-size: 15px; font-weight: 500; }
-  .side.on .ro.wide .v { color: var(--accent); }
-
-  .zoom, .over { background: var(--well); border-radius: var(--radius-sm); padding: 6px 8px 4px; box-shadow: inset 0 0 0 1px var(--line); }
-  .over { padding: 4px 8px; }
-
-  .mid { position: relative; min-height: 0; container-type: size; display: grid; grid-template-columns: 84px 1fr 70px; align-items: center; justify-items: center; }
-  .stats { display: grid; gap: 12px; justify-self: start; font-size: 12px; }
-  .stats div { display: grid; gap: 3px; }
-  .stats span:not(.k) { color: color-mix(in oklab, var(--text) 80%, var(--panel)); }
-  .stats .lit { color: var(--accent); }
-  .ctlcol { justify-self: end; display: grid; justify-items: center; gap: 14px; }
-  .pitch { display: grid; justify-items: center; gap: 6px; }
-  .ptrack { --pt: 46px; position: relative; width: 22px; height: calc(2 * var(--pt) + 18px); }
-  .ptrack::before { content: ""; position: absolute; left: 9px; top: 0; bottom: 0; width: 4px; border-radius: 2px; background: var(--well); box-shadow: inset 0 0 0 1px var(--line); }
-  .pzero { position: absolute; left: 0; right: 0; top: calc(var(--pt) + 8px); height: 1px; background: var(--muted); opacity: 0.6; }
-  .pcap { position: absolute; left: 0; top: calc(var(--pt) + 3px); width: 22px; height: 12px; border-radius: 3px; background: var(--panel); border: 1px solid color-mix(in oklab, var(--text) 25%, var(--line)); transition: transform 120ms linear; }
-  .pitch.active .pcap { border-color: var(--accent); }
-  .pv { font-size: 10px; color: color-mix(in oklab, var(--text) 80%, var(--panel)); }
-  .pbtns { display: grid; gap: 8px; justify-items: center; }
-  .cue { width: 44px; height: 26px; border-radius: var(--radius-sm); border: 1px solid var(--line); background: var(--well); font-size: 10px; letter-spacing: 0.1em; color: var(--muted); }
-  .cue:hover:not(:disabled) { color: var(--text); border-color: var(--muted); }
-  .dplay { width: 44px; height: 44px; border-radius: 50%; border: 1px solid var(--line); background: var(--well); color: var(--muted); display: grid; place-items: center; transition: transform 90ms var(--ease-out), background 120ms var(--ease-out); }
-  .dplay.lit { background: var(--accent); color: var(--accent-ink); border-color: transparent; }
-  .dplay.press { transform: scale(0.9); box-shadow: 0 0 0 6px color-mix(in oklab, var(--accent) 25%, transparent); }
-
-  .mixer {
-    width: 244px; padding: 12px 14px; display: grid; grid-template-columns: minmax(0, 1fr); justify-items: center; grid-template-rows: auto auto auto auto auto 1fr; gap: 9px; align-items: start;
+    display: grid; grid-template-rows: auto minmax(0, 1fr) auto; gap: 8px; padding: 12px;
     background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius);
   }
-  .mtitle { font-size: 10px; letter-spacing: 0.2em; color: var(--muted); }
-  .chans { display: grid; grid-template-columns: 1fr 1fr; gap: 10px 34px; }
-  .chan { display: grid; justify-items: center; gap: 6px; }
-  .faders { display: flex; gap: 10px; align-items: end; }
-  .move { align-self: end; }
-  .move { width: 100%; min-width: 0; text-align: center; display: grid; gap: 4px; padding: 10px; border-radius: var(--radius-sm); background: var(--well); box-shadow: inset 0 0 0 1px var(--line); }
-  .move.live { box-shadow: inset 0 0 0 1px var(--accent); }
-  .mname { font-size: 15px; font-weight: 600; }
-  .cd { font-size: 13px; color: var(--accent); }
-  .mbar { height: 3px; border-radius: 2px; background: var(--panel); overflow: hidden; margin-top: 4px; }
-  .mbar div { height: 100%; background: var(--accent); transform-origin: left; }
-  .rate { display: flex; align-items: center; gap: 4px; min-width: 0; margin-top: 6px; padding-top: 8px; border-top: 1px solid var(--line); }
-  .rq { flex: 1; text-align: left; font-size: 11px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .thumb { flex: none; width: 28px; height: 28px; border-radius: var(--radius-sm); border: 1px solid var(--line); background: var(--panel); color: var(--muted); display: grid; place-items: center; transition: color 120ms var(--ease-out), border-color 120ms var(--ease-out), transform 90ms var(--ease-out); }
-  .thumb:hover { color: var(--text); border-color: var(--muted); }
-  .thumb:active { transform: scale(0.94); }
-  .thumb.on { color: var(--accent); border-color: var(--accent); }
-  .note { display: flex; gap: 6px; margin-top: 6px; min-width: 0; }
-  .note input { flex: 1; width: 0; min-width: 0; height: 28px; padding: 0 8px; border-radius: var(--radius-sm); border: 1px solid var(--line); background: var(--panel); color: var(--text); font-size: 12px; }
-  .note input:focus { outline: none; border-color: var(--accent); }
-  .note button { flex: none; height: 28px; padding: 0 10px; border-radius: var(--radius-sm); border: 1px solid var(--accent); background: transparent; color: var(--accent); font-size: 12px; }
-  .note button:disabled { opacity: 0.4; border-color: var(--line); color: var(--muted); }
-  .noted { margin-top: 4px; font-size: 10px; color: var(--muted); text-align: right; }
-  .label { font: 500 10px/1.2 var(--mono); letter-spacing: 0.1em; color: var(--muted); }
-  .judge { display: flex; align-items: center; gap: 8px; text-align: left; min-width: 0; }
-  .grade { width: 22px; height: 22px; flex: none; display: grid; place-items: center; border-radius: 4px; font-size: 12px; font-weight: 600; border: 1px solid var(--line); color: var(--muted); }
-  .grade.good { color: var(--accent); border-color: var(--accent); }
-  .jt { min-width: 0; font-size: 11px; color: var(--muted); display: -webkit-box; -webkit-line-clamp: 2; line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+  .side::before { content: ""; position: absolute; left: 12px; right: 12px; top: -1px; height: 2px; border-radius: 0 0 2px 2px; background: var(--accent); opacity: 0; transition: opacity 200ms var(--ease-out); }
+  .side.on::before { opacity: 1; }
 
-  /* Compact (most screens, 1080p included): the mixer lies across instead of standing up, its
-     knobs in one row per channel, so the decks and their platters take the height. */
-  .compact .rhythm { padding-top: 6px; }
-  .compact .deck { padding-top: 8px; gap: 10px; }
-  .compact .side { padding: 10px 12px; gap: 8px; }
-  .compact .mixer { width: auto; padding: 10px 12px; grid-template-columns: auto auto minmax(180px, 220px); grid-template-rows: auto 1fr; column-gap: 16px; row-gap: 6px; align-items: center; align-self: start; }
-  .compact .mtitle { grid-column: 1 / -1; }
-  .compact .chans { grid-template-columns: auto; grid-template-rows: auto auto; gap: 8px; }
-  .compact .chan { grid-auto-flow: column; gap: 4px 10px; }
-  .mstack { display: contents; }
-  .compact .mstack { display: grid; gap: 8px; justify-items: center; width: 200px; }
-  .compact .move { align-self: stretch; align-content: center; }
-  .compact .lower { padding-top: 8px; gap: 8px; }
-  .compact .ptrack { --pt: 34px; }
-  .compact .ctlcol { gap: 10px; }
-  .compact .stats { gap: 9px; }
-  /* Tight (laptops): smaller cards and readouts. */
-  .tight .card { min-height: 0; padding: 8px 12px; }
-  .tight .title { font-size: 15px; }
-  .tight .ro { padding: 3px 7px; }
-  .tight .v { font-size: 13px; }
-  .tight .play { width: 44px; height: 44px; }
-  .tight .lower { padding-bottom: 8px; }
-  .tight .ptrack { --pt: 22px; }
-  .tight .ctlcol { gap: 6px; }
-  .tight .pbtns { gap: 5px; }
-  .tight .dplay { width: 36px; height: 36px; }
-  .tight .stats { gap: 5px; font-size: 11px; }
-  .tight .stats div { gap: 1px; }
+  .dhead { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 12px; align-items: center; min-width: 0; }
+  .tag { width: 28px; height: 28px; display: grid; place-items: center; border-radius: var(--radius-sm); border: 1px solid var(--line); background: var(--well); color: var(--muted); font-size: 13px; font-weight: 600; }
+  .side.on .tag { color: var(--accent); border-color: color-mix(in oklab, var(--accent) 45%, var(--line)); }
+  .meta { min-width: 0; }
+  .title { font-size: 17px; font-weight: 600; letter-spacing: -0.02em; line-height: 1.15; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .sub { display: flex; align-items: center; font-size: 12px; color: var(--muted); margin-top: 4px; white-space: nowrap; overflow: hidden; min-width: 0; }
+  .sub .state { color: var(--text-2); flex: none; }
+  .sub .state.live { color: var(--accent); font-weight: 600; text-transform: uppercase; letter-spacing: 0.08em; font-size: 10px; }
+  .artist { color: var(--text-2); overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+  .sect { flex: none; }
+  .sep { flex: none; width: 3px; height: 3px; border-radius: 50%; background: var(--line-hi); margin: 0 8px; }
 
-  .lower { flex: none; display: grid; gap: 10px; padding: 10px 12px 12px; }
-  .transport { display: grid; grid-template-columns: auto 180px 1fr auto auto auto; gap: 14px; align-items: center; }
-  .reset.save { min-width: 0; }
-  .reset { display: inline-flex; align-items: center; gap: 8px; height: 38px; padding: 0 14px; border-radius: var(--radius-sm); border: 1px solid var(--line); background: var(--panel); font-size: 12px; white-space: nowrap; min-width: 168px; justify-content: center; }
-  .reset:hover { border-color: var(--muted); }
-  .reset.armed { border-color: var(--accent); color: var(--accent); }
-  .play { width: 52px; height: 52px; border-radius: 50%; border: none; background: var(--accent); color: var(--accent-ink); display: grid; place-items: center; box-shadow: 0 0 0 4px color-mix(in oklab, var(--accent) 18%, transparent); }
-  .play.busy { box-shadow: 0 0 0 4px color-mix(in oklab, var(--accent) 18%, transparent), 0 0 0 9px color-mix(in oklab, var(--accent) 8%, transparent); }
-  .play:active, .skip:active { transform: scale(0.96); }
+  /* The deck screen: one recessed display split into cells, like a CDJ readout. */
+  .readout { display: flex; }
+  .ro { display: grid; gap: 6px; padding: 8px 12px 7px; min-width: 70px; align-content: start; }
+  .ro + .ro { box-shadow: -1px 0 0 var(--line); }
+  .ro.wide { min-width: 84px; }
+  .tempo { min-width: 84px; }
+  .bpm-next { font-size: 10px; color: var(--text-2); white-space: nowrap; }
+  .kdot { display: inline-block; width: 6px; height: 6px; border-radius: 50%; margin-right: 6px; vertical-align: 2px; }
+  .v { font-size: 20px; font-weight: 500; line-height: 1; letter-spacing: -0.03em; }
+  .side.on .ro.wide .v { color: var(--accent); }
+
+  .mid { position: relative; min-height: 0; container-type: size; display: grid; grid-template-columns: 64px 1fr 64px; align-items: center; justify-items: center; }
+  /* Indicators: lamps for on or off, ten-segment gauges for levels, like a mixer's LEDs. */
+  /* Fixed columns, so the record stays centred when the indicators hide on a short deck. */
+  .stats { grid-column: 1; grid-row: 1; display: grid; gap: 12px; justify-self: start; align-content: center; }
+  .mid > :global(.platter) { grid-column: 2; grid-row: 1; }
+  .mid > .ctlcol { grid-column: 3; grid-row: 1; }
+  .lamp { display: flex; align-items: center; gap: 8px; }
+  .lamp i { width: 8px; height: 8px; border-radius: 2px; background: var(--well); box-shadow: inset 0 0 0 1px var(--line-hi); }
+  .lamp.lit i { background: var(--accent); box-shadow: 0 0 0 2px color-mix(in oklab, var(--accent) 22%, transparent); }
+  .lamp.lit .silk { color: var(--text); }
+  .gauge { display: grid; gap: 6px; }
+  .segs { display: flex; gap: 2px; }
+  .segs i { width: 4px; height: 10px; border-radius: 1px; background: var(--well); box-shadow: inset 0 0 0 1px var(--line); }
+  .segs i.on { background: color-mix(in oklab, var(--text) 70%, var(--panel)); box-shadow: none; }
+  .segs i.on:nth-child(n + 9) { background: var(--accent); }
+  .ctlcol { justify-self: end; align-self: stretch; display: grid; grid-template-rows: minmax(0, 1fr) auto; justify-items: center; align-items: center; gap: 8px; padding: 4px 0; }
+  .pitch { display: grid; justify-items: center; gap: 6px; }
+  .ptrack { --pt: clamp(14px, calc(50cqh - 54px), 130px); position: relative; width: 24px; height: calc(2 * var(--pt) + 20px); }
+  .ptrack::before { content: ""; position: absolute; left: 10px; top: 0; bottom: 0; width: 4px; border-radius: 2px; background: var(--well); box-shadow: inset 0 0 0 1px var(--line); }
+  .pzero { position: absolute; left: 0; right: 0; top: calc(var(--pt) + 10px); height: 1px; background: var(--line-hi); }
+  .pcap {
+    position: absolute; left: 0; top: calc(var(--pt) + 2px); width: 24px; height: 16px; border-radius: 3px;
+    transform: translateY(calc(var(--pt) * var(--pv, 0))); transition: transform 120ms linear;
+    background: linear-gradient(to bottom, var(--raise) 0 45%, var(--panel) 55%); border: 1px solid var(--line-hi); box-shadow: 0 2px 4px #0009;
+  }
+  .pcap::after { content: ""; position: absolute; left: 3px; right: 3px; top: calc(50% - 1px); height: 2px; background: var(--text); opacity: 0.85; }
+  .pitch.active .pcap::after { background: var(--accent); opacity: 1; }
+  .pv { font-size: 10px; color: var(--text-2); }
+  /* Cue and play sit bottom left of the jog, where a CDJ has them, beside the track overview. */
+  .foot { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 10px; align-items: center; }
+  .pbtns { display: flex; gap: 8px; }
+  .cue { width: 44px; height: 44px; border-radius: 50%; border: 1px solid var(--line-hi); background: var(--raise); font: 500 10px/1 var(--mono); letter-spacing: 0.06em; text-transform: uppercase; color: var(--text-2); }
+  .cue:hover:not(:disabled) { color: var(--text); border-color: var(--muted); }
+  .dplay { width: 44px; height: 44px; border-radius: 50%; border: 1px solid var(--line-hi); background: radial-gradient(circle at 50% 35%, var(--raise), var(--panel)); color: var(--text-2); display: grid; place-items: center; transition: transform 90ms var(--ease-out), color 120ms var(--ease-out), border-color 120ms var(--ease-out); }
+  .dplay:hover:not(:disabled) { color: var(--text); }
+  .dplay.lit { color: var(--accent); border-color: color-mix(in oklab, var(--accent) 55%, var(--line)); }
+  .dplay.press { transform: scale(0.92); }
+
+  /* The mixer: a channel strip. EQ column, channel fader, meters, channel fader, EQ column,
+     then the crossfader and the master row. Its size never changes; the decks take the rest. */
+  .mixer {
+    min-height: 0; display: grid; grid-template-rows: minmax(0, 1fr) auto auto; gap: 8px; padding: 12px;
+    background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius);
+  }
+  .strip { min-height: 0; max-height: 400px; display: flex; align-items: stretch; gap: 10px; }
+  .eq { display: grid; align-content: space-around; gap: 4px; }
+  /* The channel faders take the strip's full height: the cap travel is read from the container. */
+  .chfader { width: 30px; container-type: size; display: grid; grid-template-rows: minmax(0, 1fr) auto; justify-items: center; gap: 4px; }
+  .chfader :global(.fader) { --fh: clamp(96px, calc(100cqh - 16px), 280px); align-self: end; }
+  .meters { display: flex; gap: 4px; align-self: end; padding: 0 2px; }
+  .master { display: grid; grid-template-columns: 26px minmax(0, 1fr) 24px 26px; gap: 6px; align-items: center; }
+  .mute { position: relative; width: 26px; height: 24px; border-radius: var(--radius-sm); border: 1px solid var(--line); background: var(--raise); color: var(--text-2); display: grid; place-items: center; cursor: pointer; }
+  .mute:hover { color: var(--text); border-color: var(--line-hi); }
+  .mute.on { color: var(--accent); border-color: color-mix(in oklab, var(--accent) 55%, var(--line)); }
+  .dev select { position: absolute; inset: 0; opacity: 0; cursor: pointer; }
+  .vol { width: 100%; }
+  .vv { font-size: 11px; text-align: right; color: var(--text-2); }
+
+  .lower { flex: none; display: grid; gap: 8px; padding: 8px 12px 12px; }
+  .transport { display: grid; grid-template-columns: auto 150px minmax(0, 1fr) auto auto auto auto auto; gap: 12px; align-items: center; }
+  .transport :global(details[open]) { position: relative; z-index: 5; }
+  @media (max-width: 1520px) { .reset .bl:not(.show) { display: none; } .reset { padding: 0 9px; } }
   .tbtns { display: flex; align-items: center; gap: 8px; }
-  .skip { width: 38px; height: 38px; border-radius: 50%; border: 1px solid var(--line); background: var(--panel); color: var(--text); display: grid; place-items: center; }
-  .skip:hover { border-color: var(--accent); color: var(--accent); }
-  .clock { display: grid; gap: 2px; }
-  .big { font-size: 26px; font-weight: 500; letter-spacing: -0.03em; line-height: 1; }
+  .play { width: 36px; height: 36px; border-radius: 50%; border: none; background: var(--accent); color: var(--accent-ink); display: grid; place-items: center; transition: transform 90ms var(--ease-out); }
+  .play.busy { outline: 1px solid color-mix(in oklab, var(--accent) 50%, transparent); outline-offset: 3px; }
+  .play:active, .skip:active { transform: scale(0.96); }
+  .skip { width: 28px; height: 28px; border-radius: 50%; border: 1px solid var(--line); background: var(--raise); color: var(--text-2); display: grid; place-items: center; transition: color 120ms var(--ease-out), border-color 120ms var(--ease-out); }
+  .skip:hover { color: var(--text); border-color: var(--line-hi); }
+  .clock { display: grid; gap: 2px; min-width: 0; }
+  .big { font-size: 20px; font-weight: 500; letter-spacing: -0.02em; line-height: 1; }
   .clock .muted { font-size: 11px; }
-  .wait { font-size: 10px; letter-spacing: 0.08em; color: var(--accent); max-width: 180px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; animation: blink 1.4s ease-in-out infinite; }
-  @keyframes blink { 50% { opacity: 0.45; } }
-  .info { display: grid; grid-template-columns: 1fr 1.25fr 1.05fr 1fr 0.9fr; gap: 12px; }
-  .card { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 10px 14px; min-height: 84px; }
-  .card p { margin: 6px 0 0; font-size: 13px; }
-  .why { display: grid; grid-template-rows: auto 1fr auto; }
-  .why p { display: -webkit-box; -webkit-line-clamp: 3; line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
-  .bass-cue { color: var(--accent); background: transparent; border: 0; padding: 5px 0; cursor: pointer; }
-  .bass-cue:hover, .bass-cue:focus-visible { text-decoration: underline; }
-  .specwrap { margin-top: 8px; }
-  .qhead { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 4px; }
-  .focus { height: 26px; max-width: 60%; padding: 0 6px; border-radius: var(--radius-sm); border: 1px solid var(--line); background: var(--well); color: var(--muted); font-size: 11px; transition: border-color 120ms var(--ease-out), color 120ms var(--ease-out); }
-  .focus:hover:not(:disabled) { border-color: var(--muted); color: var(--text); }
-  .focus.on { border-color: var(--accent); color: var(--accent); }
+  .wait { font-size: 11px; color: var(--accent); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; animation: blink 1.4s ease-in-out infinite; }
+  @keyframes blink { 50% { opacity: 0.5; } }
+  .reset { display: inline-flex; align-items: center; gap: 8px; height: 30px; padding: 0 12px; border-radius: var(--radius-sm); border: 1px solid var(--line); background: var(--raise); color: var(--text-2); font-size: 12px; white-space: nowrap; justify-content: center; transition: color 120ms var(--ease-out), border-color 120ms var(--ease-out); }
+  .reset:hover:not(:disabled) { color: var(--text); border-color: var(--line-hi); }
+  .reset:disabled { opacity: 0.5; cursor: default; }
+  .reset.armed { border-color: var(--danger); color: var(--danger); }
+
+  .info { height: clamp(158px, 19vh, 200px); display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(0, 1.2fr) minmax(0, 1.05fr) minmax(0, 1fr) minmax(0, 0.9fr); gap: 8px; }
+  /* Narrow windows: the soundboard card steps aside (its keys still fire), the rest keep their room. */
+  @media (max-width: 1520px) {
+    .info { grid-template-columns: minmax(0, 1fr) minmax(0, 1.45fr) minmax(0, 1.1fr) minmax(0, 0.85fr); }
+    .info .sounds { display: none; }
+  }
+  /* Short decks: the side readouts give way before anything overlaps the record. */
+  @container (max-height: 210px) { .stats div:nth-child(n + 3) { display: none; } }
+  @container (max-height: 150px) { .stats { display: none; } .pv, .pitch .silk, .ctlcol > :global(.beats) { display: none; } .ctlcol { gap: 4px; } }
+  .card { min-width: 0; min-height: 0; overflow: hidden; background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 0 12px 10px; }
+  /* Every card opens with the same head strip: its name on the left, its tools on the right. */
+  .card > .whyhead, .card .qhead, .card :global(.head) { height: 32px; margin: 0 -12px 8px; padding: 0 12px; border-bottom: 1px solid var(--line); display: flex; align-items: center; gap: 8px; }
+  .ctitle, .card :global(.head .label) { font-size: 12px; font-weight: 600; letter-spacing: 0.02em; color: var(--text-2); white-space: nowrap; }
+  .card p { margin: 0; font-size: 12px; color: var(--text-2); }
+
+  /* Why this move: the move's name and clock, a progress line while it plays, the reasons, the vote. */
+  .why { display: grid; grid-template-rows: auto auto auto 1fr auto; gap: 6px; align-content: start; }
+  .card > .whyhead { margin-bottom: 4px; }
+  .mname { font-size: 13px; font-weight: 600; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .why.live .ctitle { color: var(--accent); }
+  .cd { margin-left: auto; font-size: 12px; color: var(--text-2); }
+  .mbar { height: 2px; border-radius: 1px; background: var(--well); overflow: hidden; }
+  .mbar div { height: 100%; background: var(--accent); transform-origin: left; }
+  .why p { display: -webkit-box; -webkit-line-clamp: 3; line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; line-height: 1.45; max-height: 4.35em; }
+  .whyfoot { display: flex; align-items: center; gap: 8px; min-width: 0; min-height: 26px; }
+  .bass-cue { font-size: 11px; color: var(--text-2); background: transparent; border: 0; padding: 0; }
+  .bass-cue:hover, .bass-cue:focus-visible { color: var(--text); text-decoration: underline; }
+  .rate { display: flex; align-items: center; gap: 4px; margin-left: auto; }
+  .rq { font-size: 11px; color: var(--muted); margin-right: 4px; white-space: nowrap; }
+  .thumb { flex: none; width: 26px; height: 26px; border-radius: var(--radius-sm); border: 1px solid var(--line); background: var(--raise); color: var(--text-2); display: grid; place-items: center; transition: color 120ms var(--ease-out), border-color 120ms var(--ease-out), transform 90ms var(--ease-out); }
+  .thumb:hover { color: var(--text); border-color: var(--line-hi); }
+  .thumb:active { transform: scale(0.94); }
+  .thumb.on { color: var(--accent); border-color: color-mix(in oklab, var(--accent) 55%, var(--line)); }
+  .note { display: flex; gap: 6px; min-width: 0; }
+  .note input { flex: 1; width: 0; min-width: 0; height: 28px; padding: 0 8px; border-radius: var(--radius-sm); border: 1px solid var(--line); background: var(--well); color: var(--text); font-size: 12px; }
+  .note input:focus { outline: none; border-color: var(--line-hi); }
+  .note button { flex: none; height: 28px; padding: 0 10px; border-radius: var(--radius-sm); border: 1px solid var(--line-hi); background: var(--raise); font-size: 12px; }
+  .note button:disabled { opacity: 0.4; }
+  .noted { font-size: 10px; color: var(--muted); text-align: right; }
+  .judge { display: flex; align-items: center; gap: 8px; min-width: 0; }
+  .grade { width: 22px; height: 22px; flex: none; display: grid; place-items: center; border-radius: var(--radius-sm); font-size: 12px; font-weight: 600; border: 1px solid var(--line); color: var(--muted); }
+  .grade.good { color: var(--accent); border-color: color-mix(in oklab, var(--accent) 55%, var(--line)); }
+  .jt { min-width: 0; font-size: 11px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+  .card.queue { overflow-y: auto; min-height: 0; }
+  .qhead { justify-content: space-between; position: sticky; top: -8px; background: var(--panel); z-index: 1; }
+  .focus { height: 24px; max-width: 60%; padding: 0 6px; border-radius: var(--radius-sm); border: 1px solid var(--line); background: var(--raise); color: var(--text-2); font-size: 11px; transition: border-color 120ms var(--ease-out), color 120ms var(--ease-out); }
+  .focus:hover:not(:disabled) { border-color: var(--line-hi); color: var(--text); }
+  .focus.on { border-color: color-mix(in oklab, var(--accent) 55%, var(--line)); color: var(--text); }
   .focus:disabled { opacity: 0.5; }
-  .qrow { display: grid; grid-template-columns: 22px 1fr 32px 32px; gap: 10px; font-size: 13px; padding: 3px 0; }
+  .qrow { display: grid; grid-template-columns: 20px minmax(0, 1fr) 28px 28px; gap: 8px; font-size: 12px; height: 24px; align-items: center; }
+  .qrow .mono { font-size: 11px; text-align: right; }
+  .move-choice { grid-column: 3 / 5; width: 100%; color: var(--accent); background: var(--raise); border: 0; border-radius: var(--radius-sm); font-size: 11px; height: 22px; }
+  .move-choice:disabled { color: var(--text-2); }
+  .qrow .mono:first-child { text-align: left; }
   .qt { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .qrow.waiting .qt { color: var(--muted); }
+
+  /* Compact (most screens, 1080p included): a little less air. */
+  .compact .side { padding: 10px 12px; }
+  .compact .ctlcol { gap: 8px; }
+  .compact .stats { gap: 8px; }
+  /* Tight (laptops): the channel strip and readouts shrink, the decks keep their platters. */
+  .tight .eq :global(svg) { width: 30px; height: 30px; }
+  .tight .card { padding: 8px 12px; }
+  .tight .title { font-size: 14px; }
+  .tight .ro { padding: 4px 8px; }
+  .tight .v { font-size: 13px; }
+  .tight .ctlcol { gap: 6px; }
+  .tight .stats { gap: 4px; font-size: 11px; }
+  .tight .stats div { gap: 2px; }
+  .tight .why p { -webkit-line-clamp: 2; line-clamp: 2; max-height: 2.9em; }
 </style>

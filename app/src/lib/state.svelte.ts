@@ -19,6 +19,7 @@ type Settings = {
   volume: number;
   mood: Mood;
   letAiOrder: boolean;
+  creativity: number;
   nonCommercial: boolean;
   ttsProvider: TtsProvider;
   ttsEndpoint: string;   // custom provider only: an OpenAI-compatible /v1/audio/speech URL
@@ -56,6 +57,7 @@ const DEFAULTS: Settings = {
   volume: 0.8,
   mood: "normal",
   letAiOrder: true,
+  creativity: 50,
   nonCommercial: true,
   ttsProvider: "edge",
   ttsEndpoint: "",
@@ -81,6 +83,7 @@ function load(): Settings {
   try {
     const raw = JSON.parse(localStorage.getItem("mydj.settings") ?? "{}");
     const s = { ...DEFAULTS, ...raw };
+    if (!Number.isInteger(s.creativity) || s.creativity < 0 || s.creativity > 100) s.creativity = 50;
     if (!Array.isArray(s.playlists)) s.playlists = [];
     if (!s.songGenre || typeof s.songGenre !== "object") s.songGenre = {};
     if (!Array.isArray(s.announcements)) s.announcements = [];
@@ -630,9 +633,11 @@ export class App {
       this.timeline = data;
       this.judged = kept;
       this.learn();
+    } else if (name === "progress" && data?.task === "lyrics_unavailable") {
+      this.toast("Local speech model unavailable. Mixing without new word matches.");
     } else if (name === "progress" && data?.task === "append") {
       this.adding = data.left ?? 0;
-      if (!this.adding) this.toast("New songs are in the set");
+      if (!this.adding) this.toast("Every queued song is in the set");
     } else if (name === "progress" && data?.task === "append_failed") {
       this.toast(`Could not add ${titleFromPath(data.path)}: ${data.error}`, "error");
     } else if (name === "progress" && data?.task === "deck") {
@@ -729,12 +734,12 @@ export class App {
     this.ready = [];
     this.playing = false;
     try {
-      const tl = await engine.plan(this.selected, this.settings.mood, !this.settings.letAiOrder, this.genresFor(this.selected));
+      const tl = await engine.plan(this.selected, this.settings.mood, !this.settings.letAiOrder, this.genresFor(this.selected), this.settings.creativity);
       this.timeline = tl;
       const pending = (tl as { pending?: number }).pending ?? 0;
       if (pending) {
         this.adding = pending;
-        this.toast(`Starting with ${tl.decks.length} songs; the other ${pending} join the set in the background as they are learned`);
+        this.toast(`All ${tl.decks.length + pending} songs are queued. Transitions for the last ${pending} are planned while the first ones play.`);
       }
       this.learn();
       return true;
@@ -867,6 +872,10 @@ export class App {
     if (dir > 0) {
       const x = tl.transitions.find((x) => x.start > this.t + 1);
       if (!x) return false;
+      const current = tl.transitions.find((tr) => this.t >= tr.start && this.t <= tr.end);
+      if (this.playing && current) {
+        void engine.skipMove(current.a, current.move, [tl.decks[current.a].path, tl.decks[current.b].path]).catch(() => {});
+      }
       this.seek(Math.max(0, x.start - 2));
       return true;
     }
