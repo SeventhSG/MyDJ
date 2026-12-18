@@ -430,7 +430,8 @@ fn start_engine(handle: tauri::AppHandle, player: Arc<Player>, attempt: u32) {
         }
     };
     let started = std::time::Instant::now();
-    match Sidecar::spawn(root, move |name, data| {
+    let src = setup::src_dir(&handle, &root);
+    match Sidecar::spawn(root, src, move |name, data| {
         if name == "chunk" {
             if let (Some(path), Some(generation)) = (
                 data.get("path").and_then(Value::as_str),

@@ -96,20 +96,15 @@ fn setup_lock(handle: &AppHandle, base: &Path) -> Result<fs::File, String> {
     }
 }
 
-fn copy_dir(from: &Path, to: &Path) -> std::io::Result<()> {
-    fs::create_dir_all(to)?;
-    for entry in fs::read_dir(from)? {
-        let entry = entry?;
-        let dest = to.join(entry.file_name());
-        if entry.file_type()?.is_dir() {
-            if entry.file_name() != "__pycache__" {
-                copy_dir(&entry.path(), &dest)?;
-            }
-        } else {
-            copy_file(&entry.path(), &dest)?;
+/// Where the engine's Python code is: the installed copy in a release build, the checkout's
+/// `src` otherwise.
+pub fn src_dir(handle: &AppHandle, root: &Path) -> PathBuf {
+    if std::env::var("MYDJ_ENGINE_DIR").is_err() && !cfg!(debug_assertions) {
+        if let Ok(res) = handle.path().resource_dir() {
+            return res.join("engine").join("src");
         }
     }
-    Ok(())
+    root.join("src")
 }
 
 /// The engine's folder, set up first if this version has not been set up yet. Any failure is
@@ -164,17 +159,23 @@ fn ensure_inner(handle: &AppHandle) -> Result<PathBuf, String> {
 
     report(handle, json!({ "stage": "copy", "line": "Unpacking the engine" }));
     let _ = fs::remove_file(&stamp);
-    let _ = fs::remove_dir_all(root.join("src"));
-    copy_dir(&res.join("src"), &root.join("src")).map_err(|e| {
-        format!("Could not unpack the engine ({e}). Reinstalling MyDJ usually fixes this.")
-    })?;
-    if !root.join("src").join("mydj").join("serve.py").is_file() {
+    // The engine's code runs from where the installer put it (see `src_dir`); only the files
+    // uv needs to build the private Python are copied here. Copying the code into AppData failed
+    // on locked-down PCs, where a scanner removed or blocked the .py files.
+    // The installer puts its files in %LOCALAPPDATA%\MyDJ, so `res` is usually `root` itself:
+    // nothing here may delete what it is about to read (that emptied src/ in 0.6.1 and 0.6.2).
+    fs::create_dir_all(&root).map_err(|e| format!("Could not create the engine folder: {e}"))?;
+    if !res.join("src").join("mydj").join("serve.py").is_file() {
         return Err(
-            "The engine files did not unpack (a virus scanner may have blocked them). Reinstalling MyDJ usually fixes this."
+            "Some of MyDJ's files are missing from its install folder (a virus scanner may have removed them). Reinstall MyDJ, or allow it in the scanner."
                 .into(),
         );
     }
+    let same_dir = fs::canonicalize(&res).ok().is_some_and(|r| fs::canonicalize(&root).ok() == Some(r));
     for f in ["pyproject.toml", "uv.lock", ".python-version"] {
+        if same_dir {
+            break;
+        }
         copy_file(&res.join(f), &root.join(f)).map_err(|e| format!("Could not unpack {f}: {e}"))?;
     }
 

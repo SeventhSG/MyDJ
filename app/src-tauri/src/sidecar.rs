@@ -39,9 +39,10 @@ fn engine_log() -> Stdio {
 }
 
 impl Sidecar {
-    /// Start the engine in `root` (see `setup::ensure`), which holds `src/` and `.venv/`.
+    /// Start the engine in `root` (see `setup::ensure`), which holds `.venv/`; its code is in `src`.
     pub fn spawn(
         root: PathBuf,
+        src: PathBuf,
         on_event: impl Fn(String, Value) + Send + 'static,
     ) -> Result<Arc<Self>, String> {
         let python = root.join(".venv").join("Scripts").join("python.exe");
@@ -51,11 +52,17 @@ impl Sidecar {
         let mut cmd = Command::new(&python);
         cmd.args(["-m", "mydj.serve"])
             .current_dir(&root)
-            .env("PYTHONPATH", root.join("src"))
+            .env("PYTHONPATH", &src)
             .env("PYTHONIOENCODING", "utf-8")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(engine_log());
+        // The YouTube folder used to sit beside the engine's code; that code is read-only now.
+        if std::env::var_os("MYDJ_YT7TH_DIR").is_none() && !root.join("src").is_dir() {
+            if let Some(base) = root.parent() {
+                cmd.env("MYDJ_YT7TH_DIR", base.join("YT7th"));
+            }
+        }
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
