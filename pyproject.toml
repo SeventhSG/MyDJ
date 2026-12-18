@@ -1,6 +1,6 @@
 [project]
 name = "mydj"
-version = "0.6.4"
+version = "0.7.0"
 description = "AI DJ mixing engine: analyses local tracks and renders beatmatched, phrase-aware transitions."
 requires-python = ">=3.12,<3.13"
 license = "MIT"
@@ -18,6 +18,7 @@ dependencies = [
     "edge-tts>=7.4.2",
     "yt-dlp[default]>=2026.6.9",
     "deno>=2.9.9",
+    "faster-whisper>=1.2.1",
 ]
 
 [project.scripts]
