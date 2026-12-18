@@ -42,16 +42,58 @@ fn report(handle: &AppHandle, data: Value) {
 /// Copy one file, trying again for a few seconds while another program (a virus scanner, an
 /// engine left running by the old version) still holds the target open.
 fn copy_file(from: &Path, to: &Path) -> std::io::Result<()> {
+    let same = || match (fs::read(from), fs::read(to)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    };
+    // A file that is already right needs no write, so a reader holding it open is harmless.
+    if same() {
+        return Ok(());
+    }
     let mut last = None;
-    for i in 0..6u64 {
+    for i in 0..12u64 {
         match fs::copy(from, to) {
             Ok(_) => return Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(e),
             Err(e) => last = Some(e),
         }
+        if same() {
+            return Ok(());
+        }
         std::thread::sleep(Duration::from_millis(250 * (i + 1)));
     }
     Err(last.unwrap_or_else(|| std::io::Error::other("copy failed")))
+}
+
+/// Hold the setup lock in `base` so two MyDJ windows (a double click, or the installer's
+/// "launch" plus a manual start) never unpack over each other. Waits for the other one.
+fn setup_lock(handle: &AppHandle, base: &Path) -> Result<fs::File, String> {
+    fs::create_dir_all(base).map_err(|e| format!("Could not create the app data folder: {e}"))?;
+    let path = base.join("setup.lock");
+    let mut told = false;
+    loop {
+        let mut opts = fs::OpenOptions::new();
+        opts.create(true).write(true).truncate(false);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            opts.share_mode(0);
+        }
+        match opts.open(&path) {
+            Ok(f) => return Ok(f),
+            Err(e) if e.raw_os_error() == Some(32) || e.raw_os_error() == Some(33) => {
+                if !told {
+                    report(
+                        handle,
+                        json!({ "stage": "copy", "line": "Another MyDJ window is setting up, waiting for it" }),
+                    );
+                    told = true;
+                }
+                std::thread::sleep(Duration::from_secs(2));
+            }
+            Err(e) => return Err(format!("Could not start the engine setup: {e}")),
+        }
+    }
 }
 
 fn copy_dir(from: &Path, to: &Path) -> std::io::Result<()> {
@@ -110,6 +152,12 @@ fn ensure_inner(handle: &AppHandle) -> Result<PathBuf, String> {
     let stamp = root.join(".installed");
     let want = handle.package_info().version.to_string();
     let python = root.join(".venv").join("Scripts").join("python.exe");
+    if python.is_file() && fs::read_to_string(&stamp).ok().as_deref() == Some(want.as_str()) {
+        return Ok(root);
+    }
+
+    let _lock = setup_lock(handle, &base)?;
+    // The other window may have finished the setup while this one waited.
     if python.is_file() && fs::read_to_string(&stamp).ok().as_deref() == Some(want.as_str()) {
         return Ok(root);
     }
