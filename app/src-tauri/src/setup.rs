@@ -168,6 +168,12 @@ fn ensure_inner(handle: &AppHandle) -> Result<PathBuf, String> {
     copy_dir(&res.join("src"), &root.join("src")).map_err(|e| {
         format!("Could not unpack the engine ({e}). Reinstalling MyDJ usually fixes this.")
     })?;
+    if !root.join("src").join("mydj").join("serve.py").is_file() {
+        return Err(
+            "The engine files did not unpack (a virus scanner may have blocked them). Reinstalling MyDJ usually fixes this."
+                .into(),
+        );
+    }
     for f in ["pyproject.toml", "uv.lock", ".python-version"] {
         copy_file(&res.join(f), &root.join(f)).map_err(|e| format!("Could not unpack {f}: {e}"))?;
     }
@@ -178,7 +184,9 @@ fn ensure_inner(handle: &AppHandle) -> Result<PathBuf, String> {
     );
     let cache = base.join("uv-cache");
     let mut cmd = Command::new(res.join("uv.exe"));
-    cmd.args(["sync", "--frozen", "--no-dev", "--color", "never"])
+    // The engine runs from src/ on PYTHONPATH, so only its libraries are installed: building
+    // MyDJ itself as a package failed on some PCs ("Expected a Python module").
+    cmd.args(["sync", "--frozen", "--no-dev", "--no-install-project", "--color", "never"])
         .current_dir(&root)
         .env("UV_PYTHON_INSTALL_DIR", base.join("python"))
         .env("UV_PYTHON_PREFERENCE", "only-managed")
