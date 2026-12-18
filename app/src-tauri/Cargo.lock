@@ -2224,7 +2224,7 @@ dependencies = [
 
 [[package]]
 name = "mydj"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "audioadapter-buffers",
  "cpal",

@@ -57,11 +57,20 @@ impl Sidecar {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(engine_log());
-        // The YouTube folder used to sit beside the engine's code; that code is read-only now.
-        if std::env::var_os("MYDJ_YT7TH_DIR").is_none() && !root.join("src").is_dir() {
-            if let Some(base) = root.parent() {
-                cmd.env("MYDJ_YT7TH_DIR", base.join("YT7th"));
+        // The installer carries the YT7th download engine beside MyDJ's own code; it runs on
+        // the same private Python (yt-dlp and Deno are in the lock), with Deno on PATH.
+        let yt = src.parent().map(|e| e.join("YT7th")).filter(|d| d.join("main.py").is_file());
+        if let (Some(yt), None) = (yt, std::env::var_os("MYDJ_YT7TH_DIR")) {
+            let scripts = root.join(".venv").join("Scripts");
+            let path = std::env::var_os("PATH").unwrap_or_default();
+            let mut paths = vec![scripts];
+            paths.extend(std::env::split_paths(&path));
+            if let Ok(joined) = std::env::join_paths(paths) {
+                cmd.env("PATH", joined);
             }
+            let plain = |p: &std::path::Path| p.display().to_string().trim_start_matches(r"\\?\").to_string();
+            cmd.env("YT7TH_ENGINE_CMD", format!("{} {} --serve", plain(&python), plain(&yt.join("main.py"))));
+            cmd.env("MYDJ_YT7TH_DIR", yt);
         }
         #[cfg(windows)]
         {
