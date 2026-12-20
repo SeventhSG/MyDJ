@@ -300,14 +300,51 @@ def track_energy(tracks) -> np.ndarray:
     return z @ np.array([0.45, 0.35, 0.20])
 
 
-def arc_target(x: float, arc: str) -> float:
+Journey = tuple[tuple[int, int], ...]
+
+
+def parse_journey(raw) -> Journey:
+    """Positions and levels are percentages. Validate before analyzing any tracks."""
+    if raw is None:
+        return ()
+    if not isinstance(raw, list) or not 2 <= len(raw) <= 32:
+        raise ValueError("A set timeline needs 2 to 32 points.")
+    points = []
+    for pair in raw:
+        if (not isinstance(pair, list) or len(pair) != 2
+                or any(type(v) is not int or not 0 <= v <= 100 for v in pair)):
+            raise ValueError("Each timeline point needs a position and energy from 0 to 100.")
+        if points and pair[0] <= points[-1][0]:
+            raise ValueError("Timeline positions must increase.")
+        points.append(tuple(pair))
+    if points[0][0] != 0 or points[-1][0] != 100:
+        raise ValueError("The timeline must cover the whole set.")
+    return tuple(points)
+
+
+def arc_target(x: float, arc: str | Journey) -> float:
     """Wanted energy at position x (0 = first song, 1 = last), in the same units as track_energy."""
+    if isinstance(arc, tuple) and arc:
+        position = min(100.0, max(0.0, 100 * x))
+        for (start, a), (end, b) in zip(arc, arc[1:]):
+            if position <= end:
+                t = (position - start) / (end - start)
+                level = a + (b - a) * t * t * (3 - 2 * t)
+                return (level - 50) * 0.03
     if arc == "rise":
         return -1.0 + 2.2 * min(1.0, x / 0.85) - (0.6 * (x - 0.85) / 0.15 if x > 0.85 else 0.0)
     if arc == "wave":
         # Warm-up, first peak, breather, final peak and release.
         return float(np.interp(x, (0, 0.22, 0.43, 0.6, 0.88, 1), (-0.9, 0.15, 1.05, -0.45, 1.3, 0.35)))
     return 0.0  # steady: no shape, only smooth steps
+
+
+def journey_moods(curve: Journey, total: int) -> list[str]:
+    """Span all handovers. A two-song set has just the closing transition."""
+    if not curve:
+        return []
+    levels = (arc_target(i / (total - 2) if total > 2 else 1, curve) for i in range(total - 1))
+    return ["chill" if e < -0.5 else "hype" if e > 0.5 else "normal" for e in levels]
 
 
 def auto_mood(x: float, ea: float, eb: float) -> Mood:

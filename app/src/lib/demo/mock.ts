@@ -62,6 +62,17 @@ export function installDemo() {
     if (cmd === "sfx_folder") return;
     if (cmd === "voice_prepare") return { id: 1, seconds: 2.4, voice: "demo", note: null };
     if (cmd === "audio_devices") return [{ id: "demo", name: "Speakers (demo)", default: true }];
+    // Made-up spectrum that follows the plan's own beat, so the visuals can be checked without audio.
+    if (cmd === "player_bands") {
+      const d = tl.decks.find((x: { start: number; end: number }) => x.start <= t && t < x.end) as { bar_s?: number; phase0?: number } | undefined;
+      const step = (d?.bar_s ?? 2.3) / 4, ph = (((t - (d?.phase0 ?? 0)) / step) % 1 + 1) % 1;
+      const kick = Math.exp(-ph * 5), hat = Math.exp(-((ph + 0.5) % 1) * 9);
+      return Array.from({ length: 24 }, (_, i) => {
+        const tilt = 1 - 0.65 * (i / 23);
+        const v = 0.22 * tilt + 0.62 * kick * Math.max(0, 1 - i / 9) + 0.22 * tilt * (0.5 + 0.5 * Math.sin(t * (1.7 + i * 0.37) + i)) + (i > 15 ? 0.35 * hat : 0);
+        return -66 + 54 * Math.min(1, Math.max(0, playing ? v : 0));
+      });
+    }
     if (cmd === "play_from") {
       t = args.t; playing = true;
       clearInterval(timer);

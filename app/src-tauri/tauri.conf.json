@@ -21,6 +21,20 @@
         "backgroundColor": "#0b0c0d",
         "theme": "Dark",
         "additionalBrowserArgs": "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --autoplay-policy=no-user-gesture-required --disable-background-timer-throttling --disable-renderer-backgrounding --disable-backgrounding-occluded-windows"
+      },
+      {
+        "label": "visualizer",
+        "title": "MyDJ Visuals",
+        "url": "visualizer",
+        "create": false,
+        "width": 1280,
+        "height": 720,
+        "minWidth": 480,
+        "minHeight": 320,
+        "center": true,
+        "backgroundColor": "#0b0c0d",
+        "theme": "Dark",
+        "additionalBrowserArgs": "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --autoplay-policy=no-user-gesture-required --disable-background-timer-throttling --disable-renderer-backgrounding --disable-backgrounding-occluded-windows"
       }
     ],
     "security": {

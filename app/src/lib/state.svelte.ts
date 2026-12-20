@@ -8,9 +8,9 @@ import { boardAt } from "./board";
 import { applyTheme, seasonalTheme } from "./themes";
 import { AutoSounds } from "./autosound.svelte";
 import { Announcer, type Announcement, type Intro } from "./announce.svelte";
-import type { VoiceOpts } from "./engine";
+import type { EnergyPoint, VoiceOpts } from "./engine";
 
-export type View = "deck" | "library" | "announce" | "settings" | "addons";
+export type View = "deck" | "library" | "visuals" | "announce" | "settings" | "addons";
 export type Mood = "chill" | "normal" | "hype" | "auto";
 
 type Settings = {
@@ -820,7 +820,7 @@ export class App {
   }
 
   /** Prep before the set: analyse, plan the order and the moves. */
-  async prepare() {
+  async prepare(journey?: EnergyPoint[]) {
     if (this.selected.length < 2) {
       this.toast("Pick at least two songs for the set", "error");
       return false;
@@ -830,7 +830,8 @@ export class App {
     this.playing = false;
     try {
       this.judged = {};   // the last set's scores belong to its own transition numbers
-      const tl = await engine.plan(this.selected, this.settings.mood, !this.settings.letAiOrder, this.genresFor(this.selected), this.settings.creativity, this.settings.vibeMix);
+      const tl = await engine.plan(this.selected, journey ? "auto" : this.settings.mood, !this.settings.letAiOrder,
+        this.genresFor(this.selected), this.settings.creativity, this.settings.vibeMix, journey);
       this.timeline = tl;
       const pending = (tl as { pending?: number }).pending ?? 0;
       if (pending) {

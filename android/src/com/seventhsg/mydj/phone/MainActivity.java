@@ -1,7 +1,13 @@
 package com.seventhsg.mydj.phone;
 
 import android.app.Activity;
+import android.app.AlertDialog;
+import android.app.Presentation;
 import android.content.Intent;
+import android.hardware.display.DisplayManager;
+import android.provider.Settings;
+import android.view.Display;
+import android.widget.Toast;
 import android.graphics.Color;
 import android.net.Uri;
 import android.os.Build;
@@ -41,6 +47,9 @@ public class MainActivity extends Activity {
     private FrameLayout root;
     private int barColor = Color.rgb(11, 12, 13);
     private volatile boolean ours = false;
+    private Presentation presentation;
+    private boolean visualsFull;
+    private boolean returningFromCast;
 
     @Override
     protected void onCreate(Bundle saved) {
@@ -76,6 +85,8 @@ public class MainActivity extends Activity {
             @Override
             public void onPageStarted(WebView view, String url, android.graphics.Bitmap icon) {
                 ours = isApp(Uri.parse(url));
+                stopDisplay();
+                setVisualsFull(false);
             }
         });
         web.setWebChromeClient(new WebChromeClient());
@@ -204,19 +215,145 @@ public class MainActivity extends Activity {
 
     @Override
     public void onBackPressed() {
-        if (web.canGoBack()) web.goBack();
+        if (visualsFull) {
+            setVisualsFull(false);
+            web.evaluateJavascript("window.dispatchEvent(new Event('mydj-exit-full'))", null);
+        } else if (web.canGoBack()) web.goBack();
         else moveTaskToBack(true); // keep playing, like a music app
     }
 
     @Override
     protected void onDestroy() {
+        stopDisplay();
         stopService(new Intent(this, PlaybackService.class));
         web.destroy();
         super.onDestroy();
     }
 
-    /** What the page may ask of the app: only to keep playing in the background, or stop. */
+    private void setVisualsFull(boolean full) {
+        visualsFull = full;
+        web.setKeepScreenOn(full || presentation != null);
+        if (Build.VERSION.SDK_INT >= 30) {
+            WindowInsetsController c = getWindow().getInsetsController();
+            if (c == null) return;
+            if (full) {
+                c.setSystemBarsBehavior(WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+                c.hide(WindowInsets.Type.systemBars());
+            } else c.show(WindowInsets.Type.systemBars());
+        } else {
+            View decor = getWindow().getDecorView();
+            int flags = View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY | View.SYSTEM_UI_FLAG_FULLSCREEN
+                | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION;
+            int ui = decor.getSystemUiVisibility();
+            decor.setSystemUiVisibility(full ? ui | flags : ui & ~flags);
+        }
+    }
+
+    private void stopDisplay() {
+        returningFromCast = false;
+        if (presentation != null) presentation.dismiss();
+    }
+
+    private Display[] displays() {
+        return getSystemService(DisplayManager.class).getDisplays(DisplayManager.DISPLAY_CATEGORY_PRESENTATION);
+    }
+
+    private void chooseDisplay() {
+        if (!ours || isFinishing() || isDestroyed()) return;
+        Display[] choices = displays();
+        AlertDialog.Builder picker = new AlertDialog.Builder(this).setTitle("Cast visuals");
+        if (choices.length > 0) {
+            String[] names = new String[choices.length];
+            for (int i = 0; i < choices.length; i++) names[i] = choices[i].getName();
+            picker.setItems(names, (dialog, i) -> showDisplay(choices[i]));
+        } else {
+            picker.setMessage("Connect a display in Android Cast, then return here. Some devices mirror your entire phone, including notifications. Stop mirroring in Android Cast.");
+        }
+        picker.setPositiveButton("Android Cast", (dialog, i) -> {
+            try {
+                returningFromCast = true;
+                startActivity(new Intent(Settings.ACTION_CAST_SETTINGS));
+            } catch (RuntimeException unavailable) {
+                returningFromCast = false;
+                Toast.makeText(this, "Open Cast or Smart View in Quick Settings.", Toast.LENGTH_LONG).show();
+            }
+        }).setNegativeButton("Cancel", null).show();
+    }
+
+    @Override protected void onResume() {
+        super.onResume();
+        if (returningFromCast) {
+            returningFromCast = false;
+            if (displays().length > 0) chooseDisplay();
+            else Toast.makeText(this, "For screen mirroring, use full screen in Visuals.", Toast.LENGTH_LONG).show();
+        }
+    }
+
+    private void notifyDisplay(String channel) {
+        if (!ours || isDestroyed()) return;
+        web.evaluateJavascript("window.dispatchEvent(new CustomEvent('mydj-display',{detail:"
+            + org.json.JSONObject.quote(channel) + "}))", null);
+    }
+
+    private void showDisplay(Display display) {
+        if (!ours || presentation != null || !display.isValid()) return;
+        Presentation screen = new Presentation(this, display);
+        String channel = java.util.UUID.randomUUID().toString();
+        // This WebView receives drawing data only. No native bridge or remote pages.
+        WebView output = new WebView(screen.getContext());
+        output.setBackgroundColor(Color.rgb(11, 12, 13));
+        output.getSettings().setJavaScriptEnabled(true);
+        output.getSettings().setAllowFileAccess(false);
+        output.getSettings().setAllowContentAccess(false);
+        output.setWebViewClient(new WebViewClient() {
+            @Override public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest req) {
+                return true;
+            }
+            @Override public WebResourceResponse shouldInterceptRequest(WebView v, WebResourceRequest req) {
+                Uri u = req.getUrl();
+                return isApp(u) ? asset(u.getPath()) : notFound();
+            }
+        });
+        FrameLayout surface = new FrameLayout(screen.getContext());
+        surface.addView(output, new FrameLayout.LayoutParams(-1, -1));
+        screen.setContentView(surface);
+        screen.setOnDismissListener(dialog -> {
+            surface.removeView(output);
+            output.destroy();
+            if (presentation == screen && !isDestroyed()) {
+                presentation = null;
+                web.setKeepScreenOn(visualsFull);
+                notifyDisplay("");
+            }
+        });
+        try {
+            screen.show();
+            presentation = screen;
+            web.setKeepScreenOn(true);
+            notifyDisplay(channel);
+            output.loadUrl(HOME + "visualizer?display=" + channel);
+        } catch (WindowManager.InvalidDisplayException | WindowManager.BadTokenException e) {
+            surface.removeView(output);
+            output.destroy();
+            Toast.makeText(this, "Display unavailable. Reconnect and try again.", Toast.LENGTH_LONG).show();
+        }
+    }
+
+    /** Commands from the bundled phone interface. */
     final class Bridge {
+        @JavascriptInterface
+        public void visualsFull(boolean full) {
+            if (ours) runOnUiThread(() -> { if (ours) setVisualsFull(full); });
+        }
+
+        @JavascriptInterface
+        public void castVisuals(boolean on) {
+            if (ours) runOnUiThread(() -> {
+                if (!on) stopDisplay();
+                else if (ours && presentation == null) chooseDisplay();
+            });
+        }
+
         @JavascriptInterface
         public void playing(boolean on) {
             if (!ours) return;

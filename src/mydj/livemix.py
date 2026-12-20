@@ -1401,7 +1401,7 @@ def _switch(genres, i: int, j: int) -> tuple[str, str] | None:
 
 
 def plan_order(tracks, ctx, mood_name: str = "normal", log=print, genres: list[str] | None = None,
-               parallel: bool = False) -> list[int]:
+               parallel: bool = False, journey=()) -> list[int]:
     """Prep before the set: try every pair of songs with the real move planner, then pick the
     running order with the best transitions that also follows the mood's energy shape.
     Exact (dynamic programming over subsets) up to 13 songs, greedy plus 2-opt above that."""
@@ -1413,10 +1413,10 @@ def plan_order(tracks, ctx, mood_name: str = "normal", log=print, genres: list[s
     from .mood import MOODS, arc_target, track_energy
 
     n = len(tracks)
-    if n <= 2:
+    if n < 2 or (n == 2 and not journey):
         return list(range(n))
     mood = MOODS["normal" if mood_name == "auto" else mood_name]
-    arc = {"auto": "wave"}.get(mood_name, mood.arc)
+    arc = journey or {"auto": "wave"}.get(mood_name, mood.arc)
     energy = track_energy(tracks)
     q = np.full((n, n), -15.0)       # quality of the best move from i into j
     for i in range(n):
@@ -1430,7 +1430,7 @@ def plan_order(tracks, ctx, mood_name: str = "normal", log=print, genres: list[s
                     q[i, j] = min(p.score, 12.0) - (0.0 if p.technique in BLENDS + ("lyric_loop", "vocal_over_loop")
                                                     else 5.0 if p.technique in SOFT_EXITS else 3.0)
     cost = -q
-    w_arc = 0.0 if arc == "steady" else 2.5
+    w_arc = 12.0 if journey else (0.0 if arc == "steady" else 2.5)
 
     def pos_cost(k: int, j: int) -> float:
         return w_arc * (energy[j] - arc_target(k / (n - 1), arc)) ** 2

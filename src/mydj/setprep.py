@@ -16,7 +16,7 @@ HALF_DOUBLE = 15.0   # a half or double time pair
 MATCH = 8.0          # weight of the key and tempo match (djprior.harmonic_cost, 0 to about 6.5)
 
 
-def take(paths, contexts, tags, mood, count, previous=None, position=0, total=None):
+def take(paths, contexts, tags, mood, count, previous=None, position=0, total=None, journey=()):
     from .ratings import listener_profile, order_bias
     from .compat import tempo_gap
     from .ordermodel import predict_row
@@ -27,7 +27,8 @@ def take(paths, contexts, tags, mood, count, previous=None, position=0, total=No
     tracks = [contexts[p].ta for p in songs]
     genres = genre.fill(tracks, [contexts[p] for p in songs], [tags.get(p, "") for p in songs])
     energy = track_energy(tracks)
-    arc = "wave" if mood == "auto" else MOODS[mood].arc
+    arc = journey or ("wave" if mood == "auto" else MOODS[mood].arc)
+    weight = 12.0 if journey else 2.5
     profile = listener_profile("normal" if mood == "auto" else mood)
     last = len(paths) if previous else None
     indices = list(range(len(paths)))
@@ -40,7 +41,7 @@ def take(paths, contexts, tags, mood, count, previous=None, position=0, total=No
         target = arc_target(fraction, arc)
 
         def cost(j):
-            penalty = 2.5 * (energy[j] - target) ** 2
+            penalty = weight * (energy[j] - target) ** 2
             if last is None:
                 return penalty
             a, b = tracks[last], tracks[j]
@@ -95,10 +96,11 @@ def _polish(order, tracks, genres, energy, arc, mood, profile, position, total, 
                        - order_bias(a.fingerprint, b.fingerprint, mood, gap, profile=profile))
     T = np.array([arc_target((position + k) / max(1, total - 1), arc) for k in range(n)])
     E = np.asarray(energy, float)
+    weight = 12.0 if isinstance(arc, tuple) else 2.5
 
     def score(o):
         o = np.asarray(o)
-        return float(C[o[:-1], o[1:]].sum() + 2.5 * ((E[o] - T) ** 2).sum())
+        return float(C[o[:-1], o[1:]].sum() + weight * ((E[o] - T) ** 2).sum())
 
     best, best_s = list(order), score(order)
     deadline = time.perf_counter() + budget_s

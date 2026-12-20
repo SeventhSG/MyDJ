@@ -8,6 +8,9 @@
   import Announce from "$lib/views/Announce.svelte";
   import MegaphoneIcon from "phosphor-svelte/lib/MegaphoneIcon";
   import Lights from "$lib/ui/Lights.svelte";
+  import Visualizer from "$lib/ui/Visualizer.svelte";
+  import { appSource, startVizHost } from "$lib/viz/bridge.svelte";
+  import ApertureIcon from "phosphor-svelte/lib/ApertureIcon";
   import Celebrate from "$lib/ui/Celebrate.svelte";
   import { season, countdown, celebrating, startSeasonClock } from "$lib/season.svelte";
   import AiSetup from "$lib/views/AiSetup.svelte";
@@ -43,12 +46,13 @@
     await app.init();
     startSeasonClock();
     // Phone mode on the PC: keep the link for phones open (it does nothing while turned off).
-    if ("__TAURI_INTERNALS__" in window && !onPhone && !import.meta.env.VITEST) void host.start();
+    if ("__TAURI_INTERNALS__" in window && !onPhone && !import.meta.env.VITEST) { void host.start(); startVizHost(); }
   });
 
   const ALL_VIEWS = [
     { id: "deck", label: "Decks", icon: VinylRecordIcon },
     { id: "library", label: "Library", icon: BooksIcon },
+    { id: "visuals", label: "Visuals", icon: ApertureIcon },
     { id: "announce", label: "Announce", icon: MegaphoneIcon },
     { id: "addons", label: "Addons", icon: PuzzlePieceIcon },
     { id: "settings", label: "Settings", icon: GearSixIcon },
@@ -80,7 +84,7 @@
   // Snow with the holiday theme: never over a playing deck (it would fight the waveforms for
   // attention and frames), never with light visuals, and never for reduced motion (see the CSS).
   const holiday = $derived(app.themeNow() === "holiday");
-  const snowing = $derived(holiday && app.settings.snow && !app.lite && !(app.view === "deck" && app.playing));
+  const snowing = $derived(holiday && app.settings.snow && !app.lite && app.view !== "visuals" && !(app.view === "deck" && app.playing));
   const ny = $derived(holiday && app.settings.newYear ? countdown(season.now) : null);
   const party = $derived(holiday && app.settings.newYear && celebrating(season.now));
 
@@ -98,7 +102,7 @@
     </div>
     <nav class="tabs" aria-label="Views">
       {#each NAV as n}
-        <button class="tab" class:on={app.view === n.id} onclick={() => (app.view = n.id)} aria-current={app.view === n.id ? "page" : undefined}>
+        <button class="tab" class:on={app.view === n.id} onclick={() => (app.view = n.id)} aria-label={n.label} aria-current={app.view === n.id ? "page" : undefined}>
           <n.icon size={15} weight={app.view === n.id ? "fill" : "regular"} />
           <span>{n.label}</span>
         </button>
@@ -110,7 +114,7 @@
         AI DJ
       </button>
       <span class="aistate">
-        {#if app.aiMode}On the decks, {app.settings.mood === "auto" ? "reading the room" : `${app.settings.mood} mood`}
+        {#if app.aiMode}On the decks, {app.timeline?.custom_energy ? "following your timeline" : app.settings.mood === "auto" ? "reading the room" : `${app.settings.mood} mood`}
         {:else if app.timeline}Manual, the set is planned
         {:else}Off{/if}
       </span>
@@ -144,6 +148,7 @@
   <main class="body">
     {#if app.view === "deck"}<Deck />
     {:else if app.view === "library"}<Library />
+    {:else if app.view === "visuals"}<Visualizer source={appSource} mobile={onPhone} />
     {:else if app.view === "announce"}<Announce />
     {:else if app.view === "settings"}<Settings />
     {:else}<Addons />{/if}
@@ -209,6 +214,13 @@
   .led { width: 6px; height: 6px; border-radius: 50%; background: var(--muted); }
   .eng.up .led { background: #5ad17a; box-shadow: 0 0 0 2px color-mix(in oklab, #5ad17a 20%, transparent); }
   @media (max-width: 1280px) { .out, .aistate { display: none; } .tab span { display: none; } .tab { padding: 0 12px; } }
+  @media (max-width: 560px) {
+    .phone .bar { padding: 0 6px; gap: 6px; }
+    .phone .brand, .phone .right { display: none; }
+    .phone .tabs { flex: 1; }
+    .phone .tab { flex: 1; justify-content: center; padding: 0 6px; }
+    .phone .ai { padding-left: 6px; }
+  }
 
   .toasts { position: fixed; right: 16px; bottom: 16px; display: grid; gap: 8px; z-index: 30; }
   /* On the phone: above the bottom bar and inside the screen's safe edges. */

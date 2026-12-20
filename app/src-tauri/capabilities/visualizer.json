@@ -1,0 +1,12 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "visualizer",
+  "description": "The visuals window: events and the player's band levels, and full screen. Nothing else.",
+  "windows": [
+    "visualizer"
+  ],
+  "permissions": [
+    "core:default",
+    "core:window:allow-set-fullscreen"
+  ]
+}

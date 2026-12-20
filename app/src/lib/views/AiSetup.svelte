@@ -1,5 +1,7 @@
 <script lang="ts">
   import Creativity from "../ui/Creativity.svelte";
+  import SetJourney from "../ui/SetJourney.svelte";
+  import type { EnergyPoint } from "../engine";
   // The questions MyDJ asks before it takes over: the room, the order, the songs. Then it preps.
   import { app, type Mood } from "../state.svelte";
   import XIcon from "phosphor-svelte/lib/XIcon";
@@ -14,11 +16,30 @@
 
   let step = $state(0);
   const songs = $derived(app.selected.length >= 2 ? app.selected : app.tracks.map((t) => t.path));
+  const key = "mydj.setJourney";
+  function loadJourney(): { enabled: boolean; points: EnergyPoint[] } {
+    try {
+      const { enabled, points } = JSON.parse(localStorage.getItem(key) ?? "{}");
+      if (Array.isArray(points) && points.length >= 2 && points.length <= 32 &&
+          points.every((pair, i) => Array.isArray(pair) && pair.length === 2 &&
+            pair.every(n => Number.isInteger(n) && n >= 0 && n <= 100) &&
+            (!i || pair[0] > points[i - 1][0])) && points[0][0] === 0 && points.at(-1)[0] === 100) {
+        return { enabled: enabled === true, points };
+      }
+    } catch { /* Start with a fresh curve if storage is unavailable. */ }
+    return { enabled: false, points: [[0, 22], [35, 83], [55, 39], [83, 98], [100, 42]] };
+  }
+  let journey = $state(loadJourney());
+
+  function next() {
+    try { localStorage.setItem(key, JSON.stringify(journey)); } catch { /* Still usable for this set. */ }
+    step = 1;
+  }
 
   async function go() {
     app.selected = songs;
     step = 3;
-    const ok = await app.prepare();
+    const ok = await app.prepare(journey.enabled ? $state.snapshot(journey.points) : undefined);
     if (!ok) { step = 2; return; }
     app.aiMode = true;
     app.setupOpen = false;
@@ -40,7 +61,16 @@
     </header>
 
     {#if step === 0}
-      <h2 class="q">What is the room like right now?</h2>
+      <div class="heading">
+        <h2 class="q">Shape the set</h2>
+        <div class="choice" role="group" aria-label="Energy planning">
+          <button aria-pressed={!journey.enabled} onclick={() => journey.enabled = false}>Mood</button>
+          <button aria-pressed={journey.enabled} onclick={() => journey.enabled = true}>Timeline</button>
+        </div>
+      </div>
+      {#if journey.enabled}
+        <SetJourney bind:points={journey.points} count={songs.length} />
+      {:else}
       <div class="opts">
         {#each MOODS as m}
           <button class="opt" class:on={app.settings.mood === m.id} onclick={() => { app.settings.mood = m.id; app.save(); }}>
@@ -48,20 +78,21 @@
           </button>
         {/each}
       </div>
+      {/if}
       <button class="opt check" class:on={app.settings.vibeMix} aria-pressed={app.settings.vibeMix}
         onclick={() => { app.settings.vibeMix = !app.settings.vibeMix; app.save(); }}>
         <span class="on-name">Full vibe mix <span class="muted small">Experimental</span></span>
-        <span class="muted small">Every song plays for 20 to 30 seconds, on its best part where it can, then the next one comes in. Works with any mood above.</span>
+        <span class="muted small">Play 20 to 30 seconds of each song, using its best part when possible.</span>
       </button>
-      <footer><span></span><button class="btn primary" onclick={() => (step = 1)}>Next</button></footer>
+      <footer><span></span><button class="btn primary" onclick={next}>Next</button></footer>
     {:else if step === 1}
       <h2 class="q">Who picks the order?</h2>
       <div class="opts two">
         <button class="opt" class:on={app.settings.letAiOrder} onclick={() => { app.settings.letAiOrder = true; app.save(); }}>
-          <span class="on-name">MyDJ does</span><span class="muted small">Orders the songs so every handover has a clean way in and the energy follows the mood.</span>
+          <span class="on-name">MyDJ does</span><span class="muted small">{journey.enabled ? "Match the songs and transitions to your energy timeline." : "Order songs for smooth handovers that fit the mood."}</span>
         </button>
         <button class="opt" class:on={!app.settings.letAiOrder} onclick={() => { app.settings.letAiOrder = false; app.save(); }}>
-          <span class="on-name">Keep my order</span><span class="muted small">Plays them as picked and finds the best transition for each pair.</span>
+          <span class="on-name">Keep my order</span><span class="muted small">{journey.enabled ? "Keep the songs as picked. Only transitions follow your timeline." : "Play songs as picked and find the best transition for each pair."}</span>
         </button>
       </div>
       <Creativity />
@@ -72,7 +103,11 @@
         <p class="muted">There are not enough songs yet. Add a music folder in the library first.</p>
         <footer><button class="btn ghost" onclick={() => (step = 1)}>Back</button><button class="btn primary" onclick={() => { app.setupOpen = false; app.view = "library"; }}>Open library</button></footer>
       {:else}
-        <p class="muted">MyDJ plans your whole set, then renders upcoming songs while you listen. New songs need time for beat and vocal analysis.</p>
+        {#if journey.enabled}
+          <SetJourney points={journey.points} count={songs.length} preview />
+          <p class="muted">{journey.points.length} points · {app.settings.letAiOrder ? "Song order and transitions" : "Transitions only"}</p>
+        {/if}
+        <p class="muted">Playback starts when the first song is ready. MyDJ prepares upcoming songs while you listen.</p>
         <footer><button class="btn ghost" onclick={() => (step = 1)}>Back</button><button class="btn primary" onclick={go}>Prep the set</button></footer>
       {/if}
     {:else}
@@ -102,6 +137,10 @@
   .x { border: 1px solid transparent; background: none; color: var(--muted); width: 28px; height: 28px; display: grid; place-items: center; border-radius: var(--radius-sm); }
   .x:hover { color: var(--text); background: var(--raise); border-color: var(--line); }
   .q { margin: 0; font-size: 22px; font-weight: 600; letter-spacing: -0.01em; }
+  .heading { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
+  .choice { display: flex; gap: 2px; padding: 3px; border-radius: var(--radius); background: var(--well); }
+  .choice button { color: var(--muted); font-weight: 500; background: transparent; padding: 8px 13px; border: 0; border-radius: var(--radius-sm); }
+  .choice [aria-pressed="true"] { color: var(--accent); background: var(--raise); }
   .opts { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
   .opt { position: relative; display: grid; gap: 4px; text-align: left; padding: 14px 14px 14px 40px; border-radius: var(--radius); border: 1px solid var(--line); background: var(--well); transition: border-color 120ms var(--ease-out), background 120ms var(--ease-out); }
   .opt::before { content: ""; position: absolute; left: 14px; top: 16px; width: 14px; height: 14px; border-radius: 50%; box-shadow: inset 0 0 0 1px var(--line-hi); background: var(--panel); }
@@ -123,8 +162,8 @@
      scrolls; the title and the Next button stay in view. It also covers the phone's bottom bar. */
   .scrim { z-index: 70; padding: 12px; box-sizing: border-box; }
   .dlg { max-height: calc(100dvh - 24px); overflow: auto; }
-  header { position: sticky; top: 0; z-index: 1; background: var(--panel); }
-  footer { position: sticky; bottom: -20px; background: var(--panel); padding-bottom: 20px; margin-bottom: -20px; }
+  header { position: sticky; top: 0; z-index: 2; background: var(--panel); }
+  footer { position: sticky; bottom: -20px; z-index: 2; background: var(--panel); padding-bottom: 20px; margin-bottom: -20px; }
   @media (max-width: 640px), (max-height: 500px) {
     .dlg { width: 100%; padding: 0 16px 16px; gap: 14px; }
     header { margin: 0 -16px; padding: 0 8px 0 14px; gap: 10px; }

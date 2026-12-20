@@ -3,6 +3,8 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
+export type EnergyPoint = [position: number, energy: number];
+
 export type YtResult = { id: string; title: string; channel: string; duration?: number | null; url: string; thumb?: string | null };
 
 export type Track = {
@@ -64,7 +66,7 @@ export type TransitionPlan = {
 
 /** A song placed in the set whose moves are still being planned. */
 export type QueuedSong = { path: string; title: string; bpm: number | null; key: string | null };
-export type Timeline = { duration: number; decks: DeckPlan[]; transitions: TransitionPlan[]; queue?: QueuedSong[] };
+export type Timeline = { duration: number; decks: DeckPlan[]; transitions: TransitionPlan[]; queue?: QueuedSong[]; custom_energy?: boolean };
 
 export type Device = { id: string; name: string; default: boolean };
 
@@ -108,8 +110,9 @@ export const engine = {
   setupRetry: () => invoke<boolean>("engine_setup_retry"),
   scan: (folders: string[]) => ai<{ files: string[]; added?: Record<string, number | null> }>("library.scan", { folders }),
   analyze: (paths: string[]) => ai<{ tracks: Track[] }>("library.analyze", { paths }),
-  plan: (paths: string[], mood: string, keepOrder: boolean, genres: Record<string, string> = {}, creativity = 50, vibeMix = false) =>
-    ai<Timeline>("set.plan", { paths, mood, keep_order: keepOrder, genres, creativity, vibe_mix: vibeMix }),
+  plan: (paths: string[], mood: string, keepOrder: boolean, genres: Record<string, string> = {}, creativity = 50,
+         vibeMix = false, journey?: EnergyPoint[]) =>
+    ai<Timeline>("set.plan", { paths, mood, keep_order: keepOrder, genres, creativity, vibe_mix: vibeMix, journey }),
   chooseMove: (index: number, current: string, move: string, paths: string[]) =>
     ai("set.move", { index, current, move, paths }),
   skipMove: (index: number, move: string, paths: string[]) => ai("move.skip", { index, move, paths }),

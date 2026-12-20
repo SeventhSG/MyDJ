@@ -33,6 +33,49 @@ class LiveDjTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.s.plan([], "auto", False, creativity=value)
 
+    def test_journey_validation_and_interpolation(self):
+        for bad in ([], "hype", [[1, 0], [100, 10]], [[0, 0], [99, 90]],
+                    [[0, 0], [50, 20], [50, 10], [100, 90]], [[0, True], [100, 90]],
+                    [[0, -1], [100, 90]], [[0, 45], [100, 101]], [[0, 0], [100, float("nan")]],
+                    [[i, 50] for i in range(101)]):
+            with self.assertRaisesRegex(ValueError, "timeline|Timeline"):
+                self.s.plan([], "auto", False, journey=bad)
+        arc = mood.parse_journey([[0, 0], [50, 100], [100, 0]])
+        self.assertAlmostEqual(mood.arc_target(0.125, arc), -1.03125)
+        self.assertEqual(mood.journey_moods(arc, 6), ["chill", "normal", "hype", "normal", "chill"])
+        self.assertEqual(mood.journey_moods(arc, 2), ["chill"])
+
+    def test_custom_curve_orders_both_short_and_long_sets(self):
+        paths = self.s.order
+        for i, p in enumerate(paths):
+            self.s.tracks[p].bar_bass_db = [-32.0 + i * 3] * 32
+        for y in (0, 100):
+            curve = mood.parse_journey([[0, y], [100, 100 - y]])
+            order = setprep.take(paths, self.s.ctx, {}, "auto", len(paths), journey=curve)
+            self.assertEqual(sorted(order), paths)
+            self.assertEqual(order[0] < order[-1], y == 0)
+            with patch.object(livemix, "plan_move", return_value=None):
+                short = livemix.plan_order([self.s.tracks[p] for p in paths[:3]],
+                                           [self.s.ctx[p] for p in paths[:3]], journey=curve, log=lambda *_: None)
+            self.assertEqual(short[0] < short[-1], y == 0)
+
+    def test_keep_order_journey_across_batches(self):
+        s = self.s
+        paths = list(s.order)
+        s._adopt = lambda mix: setattr(s, "mix", mix)
+        curve = [[0, 0], [100, 100]]
+        expected = mood.journey_moods(mood.parse_journey(curve), len(paths))
+        with patch.object(livemix, "build_live_mix", return_value=NS(decks=[], transitions=[])) as build, \
+                patch.object(serve, "timeline", return_value={}), patch.object(serve.threading, "Thread"):
+            s.plan(paths, "auto", True, journey=curve)
+            self.assertEqual(build.call_args.kwargs["moods"], expected[:s.HORIZON - 1])
+            s._append_loop()
+            self.assertEqual(s.order, paths)
+            self.assertEqual(build.call_args.kwargs["moods"], expected)
+            s.plan(paths[:4], "normal", True)
+            self.assertIsNone(build.call_args.kwargs["moods"])
+            self.assertFalse(s.journey_moves)
+
     def test_entire_selection_reaches_renderer(self):
         s = self.s
         paths = [str(i) for i in range(82)]

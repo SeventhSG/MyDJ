@@ -249,6 +249,32 @@ fn player_bands(state: State<'_, AppState>) -> Vec<f32> {
     state.player.shared.spectrum.read()
 }
 
+/// Open the visuals in a window of its own (or bring it forward). It is built from the window
+/// entry in tauri.conf.json so it shares the main window's WebView2 settings; creating it from
+/// the page with other browser arguments can fail on Windows. Keep this command async:
+/// WebView2 needs the UI thread free while it creates the second window.
+#[tauri::command]
+async fn open_visualizer(app: tauri::AppHandle) -> Result<(), String> {
+    if let Some(w) = app.get_webview_window("visualizer") {
+        let _ = w.unminimize();
+        let _ = w.show();
+        return w.set_focus().map_err(|e| e.to_string());
+    }
+    let cfg = app
+        .config()
+        .app
+        .windows
+        .iter()
+        .find(|w| w.label == "visualizer")
+        .ok_or("The visuals window is not set up in this build")?
+        .clone();
+    tauri::WebviewWindowBuilder::from_config(&app, &cfg)
+        .map_err(|e| e.to_string())?
+        .build()
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
 #[tauri::command]
 fn set_volume(state: State<'_, AppState>, volume: f32) {
     state.player.set_volume(volume);
@@ -690,7 +716,15 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
+            // Only the main window closing ends the app. The visuals window can come and go; and
+            // closing the main one takes it along, so no window is left running on its own.
             if let tauri::WindowEvent::Destroyed = event {
+                if window.label() != "main" {
+                    return;
+                }
+                if let Some(v) = window.app_handle().get_webview_window("visualizer") {
+                    let _ = v.destroy();
+                }
                 window.state::<AppState>().closing.store(true, Ordering::SeqCst);
                 if let Ok(ai) = window.state::<AppState>().ai() {
                     ai.shutdown();
@@ -711,6 +745,7 @@ pub fn run() {
             audio_device,
             player_state,
             player_bands,
+            open_visualizer,
             tts_key_set,
             tts_key_has,
             tts_key_clear,

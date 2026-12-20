@@ -130,6 +130,7 @@ class Session:
         self.ctx: dict[str, object] = {}         # path -> TrackContext
         self.order: list[str] = []               # paths of the set, in play order
         self.mood = "normal"
+        self.journey_moves: list[str] = []
         self.mix = None
         self.deck_files: dict[int, tuple[Path, int, int]] = {}   # deck -> (file, start sample, frames)
         self.play_t = 0.0                        # seconds, reported by the player
@@ -374,7 +375,10 @@ class Session:
         k = order.index(f["from"]) if f and f.get("mood") and f.get("from") in order else len(order)
         keep = {(a, b): tr.plan.extra.get("mood") for a, b, tr in
                 zip(self.order, self.order[1:], self.mix.transitions)} if self.mix else {}
-        return [keep.get((a, b)) if i < k else f["mood"]
+        def planned(i):
+            return self.journey_moves[min(i, len(self.journey_moves) - 1)] if self.journey_moves else None
+
+        return [(keep.get((a, b)) or planned(i)) if i < k else f["mood"]
                 for i, (a, b) in enumerate(zip(order, order[1:]))]
 
     FOCUS_MOOD = {"sad": "chill", "chill": "chill", "groove": "normal", "hype": "hype"}
@@ -444,11 +448,12 @@ class Session:
                 "focus": {"kind": kind, "value": value, "next": len(fit), "later": len(rest)}}
 
     def plan(self, paths: list[str], mood: str, keep_order: bool, genres: dict | None = None,
-             creativity: int = 50, vibe_mix: bool = False) -> dict:
+             creativity: int = 50, vibe_mix: bool = False, journey=None) -> dict:
         from .livemix import VIBE_MIX_S, build_live_mix, plan_order
 
         from .setprep import take
-        from .mood import MOODS
+        from .mood import MOODS, journey_moods, parse_journey
+        curve = parse_journey(journey)
         if type(creativity) is not int or not 0 <= creativity <= 100:
             raise ValueError("Creativity must be an integer from 0 to 100.")
         if mood != "auto" and mood not in MOODS:
@@ -466,14 +471,16 @@ class Session:
         if len(paths) < 2:
             raise ValueError("A set needs at least two songs.")
         fast = len(paths) > 5
+        moves = journey_moods(curve, len(paths))
         if fast and not keep_order:
-            paths = take(paths, self.ctx, tags, mood, len(paths))
+            paths = take(paths, self.ctx, tags, mood, len(paths), journey=curve)
         self.genres = tags
         with self.compute:
             tracks = [self.tracks[p] for p in paths]
             ctx = [self.ctx[p] for p in paths]
             if not keep_order and not fast:
-                idx = plan_order(tracks, ctx, mood, log=lambda *_: None, genres=self._genres(paths), parallel=True)
+                idx = plan_order(tracks, ctx, mood, log=lambda *_: None, genres=self._genres(paths),
+                                 parallel=True, journey=curve)
                 tracks, ctx, paths = [tracks[i] for i in idx], [ctx[i] for i in idx], [paths[i] for i in idx]
             # The whole order is chosen now. Only the opening songs get their moves before the set
             # can start; the rest keep their places and are planned in the background, in order.
@@ -482,10 +489,11 @@ class Session:
             max_play = VIBE_MIX_S if vibe_mix else 0.0
             mix = build_live_mix(tracks[:len(head)], ctx[:len(head)], mood, reuse=plans,
                                  genres=self._genres(head), creativity=creativity, set_length=len(paths), pool=tracks,
-                                 max_play_s=max_play)
+                                 max_play_s=max_play, moods=moves[:len(head) - 1] or None)
         with self.lock:
             self._plans, self.focus, self.creativity = plans, None, creativity
             self.max_play_s = max_play
+            self.journey_moves = moves
             self._append_q = paths[len(head):]
             self._fixed = set(self._append_q)
             self._optimize = not keep_order
@@ -514,7 +522,8 @@ class Session:
 
     def _tl(self, mix) -> dict:
         """The timeline plus the songs still waiting for their moves, so the queue shows whole."""
-        return {**timeline(mix, self.ctx, self.genres), "queue": self._queue_info()}
+        return {**timeline(mix, self.ctx, self.genres), "queue": self._queue_info(),
+                "custom_energy": bool(self.journey_moves)}
 
     def _queue_info(self) -> list[dict]:
         """Songs waiting to join the set, in the order they will play. Call with the lock held."""
@@ -716,6 +725,7 @@ class Session:
         self.__dict__.setdefault("_warm_paths", ())
         self.__dict__.setdefault("_warming", None)
         self.__dict__.setdefault("max_play_s", 0.0)
+        self.__dict__.setdefault("journey_moves", [])
 
     # ---- the judge
 
@@ -1270,7 +1280,7 @@ def handle(s: Session, cmd: str, a: dict):
         return {"tracks": s.analyze(a["paths"])}
     if cmd == "set.plan":
         return s.plan(a["paths"], a.get("mood", "normal"), bool(a.get("keep_order", False)), a.get("genres"), a.get("creativity", 50),
-                      vibe_mix=a.get("vibe_mix") is True)
+                      vibe_mix=a.get("vibe_mix") is True, journey=a.get("journey"))
     if cmd == "set.move":
         with s.lock:
             original = s.mix
