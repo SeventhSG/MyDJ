@@ -318,7 +318,18 @@
   .voice .chg { color: var(--muted); font-size: 12px; }
   .voice:hover .chg { color: var(--text); }
   .cols { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); gap: 16px; align-items: start; max-width: 1240px; }
-  @media (max-width: 1050px) { .cols { grid-template-columns: 1fr; } }
+  @media (max-width: 1050px) { .cols { grid-template-columns: minmax(0, 1fr); } }
+  @media (max-width: 640px), (max-height: 500px) {
+    .ann { padding: 16px 12px 32px; gap: 14px; }
+    .head { grid-template-columns: minmax(0, 1fr); row-gap: 10px; }
+    .head p { grid-column: 1; }
+    .voice { grid-column: 1; grid-row: auto; justify-self: stretch; height: auto; min-height: 36px; padding: 6px 12px; }
+    .voice .v { flex: 1; min-width: 0; }
+    .grow { min-width: 0; flex-basis: 100%; }
+    .seg { width: auto; }
+    .form, .field { grid-template-columns: minmax(0, 1fr); min-width: 0; }
+    .ta { width: 100%; box-sizing: border-box; }
+  }
   .stack { display: grid; gap: 16px; align-content: start; min-width: 0; }
   .form { display: grid; gap: 14px; }
   .field { display: grid; gap: 6px; }

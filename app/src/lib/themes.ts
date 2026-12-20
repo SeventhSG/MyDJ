@@ -56,6 +56,8 @@ export function applyTheme(id: string): Theme {
   r.setProperty("--text-2", `color-mix(in oklab, ${t.text} 74%, ${t.panel})`);
   document.documentElement.dataset.mode = t.dark ? "dark" : "light";
   document.documentElement.dataset.theme = t.id;
+  // The phone app paints the strips around the page (clock, gesture bar) in the header's colour.
+  (window as unknown as { MyDJApp?: { theme?(hex: string): void } }).MyDJApp?.theme?.(t.panel);
   invalidateColors();
   return t;
 }

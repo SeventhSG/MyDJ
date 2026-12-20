@@ -48,6 +48,11 @@
           </button>
         {/each}
       </div>
+      <button class="opt check" class:on={app.settings.vibeMix} aria-pressed={app.settings.vibeMix}
+        onclick={() => { app.settings.vibeMix = !app.settings.vibeMix; app.save(); }}>
+        <span class="on-name">Full vibe mix <span class="muted small">Experimental</span></span>
+        <span class="muted small">Every song plays for 20 to 30 seconds, on its best part where it can, then the next one comes in. Works with any mood above.</span>
+      </button>
       <footer><span></span><button class="btn primary" onclick={() => (step = 1)}>Next</button></footer>
     {:else if step === 1}
       <h2 class="q">Who picks the order?</h2>
@@ -104,6 +109,9 @@
   .opt.on { border-color: color-mix(in oklab, var(--accent) 55%, var(--line)); background: var(--raise); }
   .opt.on::before { box-shadow: inset 0 0 0 4px var(--accent); background: var(--accent-ink); }
   .on-name { font-weight: 600; }
+  /* An on/off option next to the moods: a square box instead of a radio dot. */
+  .opt.check { margin-top: 8px; width: 100%; }
+  .opt.check::before { border-radius: 4px; }
   .small { font-size: 12px; }
   p { margin: 0; line-height: 1.55; }
   footer { display: flex; justify-content: space-between; padding-top: 16px; margin: 0 -24px; padding-left: 24px; padding-right: 24px; border-top: 1px solid var(--line); }
@@ -111,6 +119,22 @@
   .pbar div { height: 100%; background: var(--accent); transform-origin: left; transition: transform 300ms var(--ease-out); }
   .pbar.busy div { width: 30%; animation: slide 1.2s ease-in-out infinite; }
   @keyframes slide { from { transform: translateX(-100%); } to { transform: translateX(340%); } }
+  /* Small screens and phones on their side: the dialog never runs past the screen. Its middle
+     scrolls; the title and the Next button stay in view. It also covers the phone's bottom bar. */
+  .scrim { z-index: 70; padding: 12px; box-sizing: border-box; }
+  .dlg { max-height: calc(100dvh - 24px); overflow: auto; }
+  header { position: sticky; top: 0; z-index: 1; background: var(--panel); }
+  footer { position: sticky; bottom: -20px; background: var(--panel); padding-bottom: 20px; margin-bottom: -20px; }
+  @media (max-width: 640px), (max-height: 500px) {
+    .dlg { width: 100%; padding: 0 16px 16px; gap: 14px; }
+    header { margin: 0 -16px; padding: 0 8px 0 14px; gap: 10px; }
+    footer { margin: 0 -16px -16px; padding: 12px 16px 16px; bottom: -16px; }
+    .steps .silk { display: none; }
+    .q { font-size: 19px; }
+    .opt { padding: 12px 12px 12px 36px; }
+    .opt::before { left: 12px; top: 14px; }
+  }
+  @media (max-width: 520px) { .opts { grid-template-columns: minmax(0, 1fr); } }
   @keyframes fade { from { opacity: 0; } }
   @keyframes rise { from { opacity: 0; transform: translateY(8px); } }
 </style>

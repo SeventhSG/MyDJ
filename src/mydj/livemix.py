@@ -69,7 +69,7 @@ SHOW_DUE = 1.5           # a showpiece after two soft handovers in a row
 LAST_RESORT = ("cut", "echo_cut")
 # Moves that loop A's last bar (or the beats before it): that bar must be a steady groove.
 ROLL_LOOP_FADE = (0.1, 0.35)   # a roll's first pass rises from 35% over 0.1 s under A's ringing tail
-ROLL_FADE_IN = 0.3   # how far B's last bar before its drop rises under a roll (0 = off)
+ROLL_FADE_IN = 0.0   # Blind roll test, 2026-12-18: off won twice, one tie.
 
 
 def _root_hz(ta) -> float:
@@ -311,6 +311,10 @@ def plan_move(a: TrackContext, b: TrackContext, history: list[TransitionPlan], J
         blend_max_s *= 0.9
     elif "chill" in (fam_a, fam_b):
         blend_max_s *= 1.3
+    if mood.max_play_s > 0:
+        # Full vibe mix: a song has half a minute, so a blend may take only a short slice of it
+        # (Ozan, 2026-12-18: "the blend is good but it takes too much of the songs").
+        blend_max_s = min(blend_max_s, VIBE_BLEND_S)
     used = [p.technique for p in history]
     prev = history[-1] if history else None
 
@@ -348,25 +352,40 @@ def plan_move(a: TrackContext, b: TrackContext, history: list[TransitionPlan], J
     @cache
     def drop_bonus(d: int, label: str) -> tuple[float, str]:
         sc0, why0 = base_drop_bonus(d, label)
+        if d in best_occ:
+            sc0, why0 = sc0 + VIBE_BEST_BONUS, why0 + ", on its best hook"
         q, qwhy = _st.entry_quality(st_b, d, mood.name)
         lift = _power_lift(tb, d) if not st_b.fading[min(d, nB - 1)] else 0.0
         energy_why = ", with a sustained lift in level and bass" if lift else ""
         return sc0 + q + lift, why0 + energy_why + (f"; {qwhy}" if qwhy else "")
 
     drops: dict[int, str] = {}
+    # Full vibe mix: B plays only half a minute, so it may land on any of its hooks, not just one
+    # near the top, and never on its intro when a hook can take the landing.
+    vibe = mood.max_play_s > 0
+    reach_hook, reach_entry = (0.8, 0.8) if vibe else (0.35, 0.3)
     # Where B's body starts (after its intro) and the starts of its first choruses or drops.
-    if 0 < st_b.body_start <= nB * 0.35 and st_b.body_start + 1 < len(tb.downbeats):
+    if 0 < st_b.body_start <= nB * reach_hook and st_b.body_start + 1 < len(tb.downbeats):
         drops[st_b.body_start] = "hook" if st_b.label(st_b.body_start) in ("chorus", "drop") else "verse"
-    for e in range(1, int(nB * 0.35)):
+    for e in range(1, int(nB * reach_hook)):
         if st_b.starts_section(e) and st_b.label(e) in ("chorus", "drop") and e + 1 < len(tb.downbeats):
             drops.setdefault(e, "hook")
     for e, lab in b.entries:
-        if e <= nB * 0.3 and e + 1 < len(tb.downbeats):   # skip the intro, not half the song
+        if e <= nB * reach_entry and e + 1 < len(tb.downbeats):   # skip the intro, not half the song
             drops.setdefault(e, lab)
-    for e in (0, 4, 8):
-        if e < len(tb.bar_energy_db) and tb.bar_energy_db[e] >= -6.0:
-            drops.setdefault(e, "intro")
-            break
+    # Full vibe mix: every start of B's best hook (its highest scoring repeated part) is a landing
+    # spot, so the half minute B gets is its best half minute. drop_bonus favours them strongly.
+    best_occ: set[int] = set()
+    if vibe and b.hooks:
+        top = vibe_best_hook(b.hooks)
+        best_occ = {o for o in (top.start_bar, *top.repeats) if 0 < o < nB - 1 and o + 1 < len(tb.downbeats)}
+        for o in best_occ:
+            drops[o] = "hook"
+    if not (vibe and any(lab == "hook" for lab in drops.values())):
+        for e in (0, 4, 8):
+            if e < len(tb.bar_energy_db) and tb.bar_energy_db[e] >= -6.0:
+                drops.setdefault(e, "intro")
+                break
     # Never land B on a near-silent bar (a song that opens with a breath or a crackle): whatever
     # the move, the room would hear nothing at the handover.
     drops = {e: lab for e, lab in drops.items() if not (st_b.label(e) == "outro" or st_b.fading[min(e, nB - 1)])} or drops
@@ -387,6 +406,15 @@ def plan_move(a: TrackContext, b: TrackContext, history: list[TransitionPlan], J
         td = float(tb.downbeats[min(e, len(tb.downbeats) - 1)])
         return any(ln.start < td - 0.25 and ln.end > td + 0.25 for ln in vmB.lines)
 
+    # A best hook usually starts with a pickup sung across its bar line, so its own bar is
+    # mid-line. Land where that line begins instead, a bar or two early, and the hook comes in whole.
+    for o in sorted(best_occ):
+        if _mid_line(o):
+            for e in (o - 1, o - 2):
+                if e > 0 and not _mid_line(e):
+                    drops[e] = "hook"
+                    best_occ.add(e)
+                    break
     clean = {e: lab for e, lab in drops.items() if not _mid_line(e)}
     if clean:
         drops = clean
@@ -450,11 +478,22 @@ def plan_move(a: TrackContext, b: TrackContext, history: list[TransitionPlan], J
     min_play = min(mood.min_play_s, 0.7 * max(0.0, float(ta.downbeats[min(body, nA - 1)]) - a_land))
     while first < nA - 1 and float(ta.downbeats[first]) - a_land < min_play:
         first += 1
+    if mood.max_play_s > 0:
+        # Full vibe mix: A leaves between min_play_s and max_play_s after it lands, aiming at
+        # 80% of the cap, wherever that falls in the song.
+        # The relaxed retries never go under VIBE_MIN_S: a song that is gone in 8 seconds is a
+        # skip, not a mix.
+        first = int(np.searchsorted(ta.downbeats, a_land + max(mood.min_play_s, VIBE_MIN_S) - 0.05))
+        first = int(np.clip(first, a_from + 2, max(a_from + 2, nA - 2)))
+        # Aim early enough that a loop or roll after the exit bar still ends inside the window.
+        target = float(np.searchsorted(ta.downbeats, a_land + 0.7 * mood.max_play_s))
     # Up to the song's own last bar line: a song whose voice runs to the end can still hand over
     # there, with B landing on the one as A finishes.
     for s in range(first, min(nA, len(ta.downbeats) - 1) + (1 if len(ta.downbeats) > nA else 0)):
         if float(ta.downbeats[s]) > a_heard_to - 0.1:
             break                                   # past the end of A's music
+        if mood.max_play_s > 0 and float(ta.downbeats[s]) - a_land > mood.max_play_s:
+            break                                   # full vibe mix: past A's time
 
         exit_sc = ((2.0 if s in a_bounds else 0.0 if s % 4 == 0 else -0.5)
                    # leaving early cuts the song short (worse); leaving late eats into the outro
@@ -473,7 +512,7 @@ def plan_move(a: TrackContext, b: TrackContext, history: list[TransitionPlan], J
         L0 = max(2, fit_bars(blend_max_s, bar_g, most=blend_bars))
         # A beatmix runs at least one musical phrase (Rock The Dancefloor, Step Three: "a phrase
         # being the minimum length"): a 2-bar overlap on slow songs was over before it was heard.
-        if L0 < PHRASE_BARS and PHRASE_BARS * bar_g <= PHRASE_MAX_S:
+        if L0 < PHRASE_BARS and PHRASE_BARS * bar_g <= (VIBE_BLEND_S if mood.max_play_s > 0 else PHRASE_MAX_S):
             L0 = PHRASE_BARS
         # A phrase-long bass swap (16 bars, or 8 on slow songs) for pairs that really fit, the way
         # house, afro and long pop blends run; every other blend keeps the mood's length.
@@ -485,7 +524,7 @@ def plan_move(a: TrackContext, b: TrackContext, history: list[TransitionPlan], J
             lengths.append((SHORT_EQ_BARS, SHORT_EQ))
         if fit.grade == "perfect" and BASE.get("bass_swap", OFF_SCORE) > OFF_SCORE:
             for Lx in (16, 8):
-                if Lx > L0 and Lx * _bar_len(ta, s - 1) / ra <= BASS_SWAP_MAX_S:
+                if Lx > L0 and Lx * _bar_len(ta, s - 1) / ra <= (VIBE_BLEND_S if mood.max_play_s > 0 else BASS_SWAP_MAX_S):
                     lengths.append((Lx, ("bass_swap",)))
                     break
         for L, techs in lengths:
@@ -495,7 +534,7 @@ def plan_move(a: TrackContext, b: TrackContext, history: list[TransitionPlan], J
                 techs = ("ride",)
                 # Ride into what real DJs do most (40% of the mined handovers, about 18 s): a
                 # phrase-long bass swap, 8 bars where they fit the mood's time.
-                if L < 8 and 8 * _bar_len(ta, s - 1) <= max(blend_max_s, 18.0):
+                if L < 8 and 8 * _bar_len(ta, s - 1) <= (blend_max_s if mood.max_play_s > 0 else max(blend_max_s, 18.0)):
                     L = 8
             if not loose and s - L >= nA * min(0.4, mood.play_from - 0.05):
                 a0 = s - L
@@ -1509,10 +1548,36 @@ def _order_big(n: int, step, pos_cost, budget_s: float = 4.0) -> list[int]:
     return order
 
 
+VIBE_MIX_S = 35.0    # full vibe mix: the most any song plays, from its landing to its exit
+VIBE_MIN_S = 15.0    # and the least, even when no move fits inside the window (Ozan: 15 to 35 s)
+VIBE_BLEND_S = 7.0   # the longest blend: a short slice of a half-minute play, not most of it
+VIBE_BEST_BONUS = 6.0   # landing on B's best hook outweighs a slightly nicer move elsewhere
+
+
+def vibe_best_hook(hooks):
+    """The part of a song the full vibe mix plays: of the parts that are clearly hooks (at least
+    60% of the top hook score), the loudest and fullest one, the hype part, not merely the most
+    repeated line (Ozan, 2026-12-18: "most time it doesnt get the best part, like the hype part")."""
+    if not hooks:
+        return None
+    top = max(h.score for h in hooks)
+    return max((h for h in hooks if h.score >= 0.6 * top), key=lambda h: (h.energy_db, h.score))
+
+
+def vibe_mix_mood(mood, max_play_s: float = VIBE_MIX_S):
+    """A mood for the full vibe mix (experimental): every song plays 20 to 30 seconds, lands on
+    its hook where it can, and hands over with short blends so the set keeps moving."""
+    # A gentle pull toward the target exit: inside the window the best move wins, not the
+    # closest bar to 24 seconds.
+    return replace(mood, max_play_s=float(max_play_s), min_play_s=0.6 * max_play_s, play_from=0.0,
+                   blend_max_s=min(mood.blend_max_s, VIBE_BLEND_S), hook_bonus=mood.hook_bonus + 3.0,
+                   hooks_before_exit=99, exit_slope=0.04)
+
+
 def build_live_mix(tracks, ctx, mood_name: str = "normal", reuse: dict | None = None,
                    genres: list[str] | None = None, moods: list[str | None] | None = None,
                    creativity: int = 50, choice: tuple[int, str] | None = None, set_length: int = 0,
-                   pool=None):
+                   pool=None, max_play_s: float = 0.0, _shrink: dict | None = None):
     """Plan every transition onto one timeline. reuse: a dict kept between replans of the same
     set; a pair of songs that meets again with the same landing bar and mood keeps its move, so a
     request or an added song changes only its neighbours (and only they are rendered again).
@@ -1541,6 +1606,13 @@ def build_live_mix(tracks, ctx, mood_name: str = "normal", reuse: dict | None = 
         energy = track_energy(tracks) if n > 1 else np.zeros(n)
     plans: list[TransitionPlan | None] = []
     history: list[TransitionPlan] = []
+    # Full vibe mix: the set opens on the first song's best hook, not its intro.
+    start_bar = 0
+    if max_play_s > 0 and ctx[0].hooks:
+        top = vibe_best_hook(ctx[0].hooks)
+        first_occ = min((top.start_bar, *top.repeats))
+        if 0 < first_occ < tracks[0].n_bars - 8 and first_occ < len(tracks[0].downbeats):
+            start_bar = int(first_occ)
     for i in range(n - 1):
         if moods and i < len(moods) and moods[i]:
             mood = get(moods[i])              # the deck's focus picked this mood from here on
@@ -1548,10 +1620,18 @@ def build_live_mix(tracks, ctx, mood_name: str = "normal", reuse: dict | None = 
             mood = auto_mood((i + 0.5) / max(1, n - 1, set_length - 1), energy[i], energy[i + 1])
         else:
             mood = get(mood_name)
-        a_from = 0 if i == 0 else plans[-1].extra.get("drop", plans[-1].b_start_bar)
+        full_mood = None
+        if max_play_s > 0:
+            mood = vibe_mix_mood(mood, max_play_s)
+            if _shrink and i in _shrink:     # this song ran long last pass: a tighter window
+                full_mood = mood
+                mood = replace(mood, max_play_s=_shrink[i], min_play_s=min(mood.min_play_s, 0.6 * _shrink[i]))
+        a_from = start_bar if i == 0 else plans[-1].extra.get("drop", plans[-1].b_start_bar)
         sw = _switch(genres, i, i + 1)
         rkey = (tracks[i].fingerprint, tracks[i + 1].fingerprint, int(a_from), mood.name, sw,
                 GENRE_OF.get(tracks[i].path, ""), GENRE_OF.get(tracks[i + 1].path, ""))
+        if max_play_s > 0:
+            rkey += (("max_play", float(mood.max_play_s)),)
         if reuse is not None and rkey in reuse:
             p, Ji = copy.deepcopy(reuse[rkey])
             J[i] = Ji
@@ -1560,8 +1640,8 @@ def build_live_mix(tracks, ctx, mood_name: str = "normal", reuse: dict | None = 
             continue
         p = None
         from .mood import soft
-        soft_pair = bool(soft(tracks[i], ctx[i].vm, GENRE_OF.get(tracks[i].path, ""))
-                         or soft(tracks[i + 1], ctx[i + 1].vm, GENRE_OF.get(tracks[i + 1].path, "")))
+        soft_pair = max_play_s <= 0 and bool(soft(tracks[i], ctx[i].vm, GENRE_OF.get(tracks[i].path, ""))
+                                             or soft(tracks[i + 1], ctx[i + 1].vm, GENRE_OF.get(tracks[i + 1].path, "")))
         first = None
         for frac in (1.0, 0.6, 0.0):   # relax the minimum play time before giving up on a clean move
             # Also look earlier in A: a verse that ends before the usual exit window beats a cut verse.
@@ -1581,6 +1661,17 @@ def build_live_mix(tracks, ctx, mood_name: str = "normal", reuse: dict | None = 
                 break
         if p is None and not soft_pair:
             p = first        # (a soft pair falls through to the plain fade below instead)
+        if p is None and max_play_s > 0:
+            # Full vibe mix: a plain fade is no showcase. Look again over a wider stretch of A
+            # (10 to 45 s) before giving up on a real move.
+            # A song re-planned in a tighter window that finds nothing there keeps its full one:
+            # a real move a few seconds long beats a fade on time.
+            base = full_mood or mood
+            if full_mood is not None:
+                p = plan_move(ctx[i], ctx[i + 1], history, J[i], full_mood, a_from=a_from, switch=sw)
+            if p is None:
+                wide = replace(base, min_play_s=10.0, max_play_s=1.3 * base.max_play_s)
+                p = plan_move(ctx[i], ctx[i + 1], history, J[i], wide, a_from=a_from, switch=sw)
         if p is None:
             # Nothing clean fits: A plays until its voice is done, then fades out over two bars
             # while B starts from its top on its own tempo.
@@ -1594,9 +1685,20 @@ def build_live_mix(tracks, ctx, mood_name: str = "normal", reuse: dict | None = 
             if len(loud):
                 s = min(s, int(loud[-1]) + 1)
             s = int(np.clip(s, 8, ta.n_bars))
+            if max_play_s > 0:
+                # Full vibe mix: the fade starts on A's time, not after its last line.
+                land = float(ta.downbeats[min(int(a_from), len(ta.downbeats) - 1)])
+                cap = int(np.searchsorted(db, land + mood.max_play_s - 2 * 240.0 / max(60.0, ta.bpm)))
+                s = int(np.clip(min(s, cap), int(a_from) + 2, ta.n_bars))
             # B lands on its first loud bar (not a silent opening), its quieter start under A's fade.
             eb = tracks[i + 1].bar_energy_db
             d0 = next((k for k in range(min(9, len(eb))) if eb[k] >= -6.0), 0)
+            hb = vibe_best_hook(ctx[i + 1].hooks) if max_play_s > 0 else None
+            if hb is not None:
+                # Full vibe mix: even a plain fade brings B in on its hype part, not its top.
+                occ = min((hb.start_bar, *hb.repeats))
+                if 0 < occ < tracks[i + 1].n_bars - 8:
+                    d0 = int(occ)
             p = TransitionPlan("fade", s, d0, 2, 1.0, 0.0, 0, -99.0,
                                ["no clean exit found: A plays until its voice is done, then fades out "
                                 "as B comes in" + (" on its first full bar" if d0 else " at its top")],
@@ -1635,8 +1737,9 @@ def build_live_mix(tracks, ctx, mood_name: str = "normal", reuse: dict | None = 
     decks: list[Deck] = []
     t0 = tracks[0]
     r0, r1 = ramp(0)
-    decks.append(Deck(t0, in_start=0.0, in_end=t0.duration, use_stems=True,
-                      anchors=tempo_map(t0, rate_in[0], rate_out[0], r0, r1, 0.0, 0.0)))
+    t_open = float(t0.downbeats[start_bar]) if start_bar else 0.0
+    decks.append(Deck(t0, in_start=t_open, in_end=t0.duration, use_stems=True,
+                      anchors=tempo_map(t0, rate_in[0], rate_out[0], r0, r1, t_open, 0.0)))
     transitions = []
     last_tease = -TEASE_EVERY
     last_riser = -RISER_EVERY
@@ -1659,7 +1762,18 @@ def build_live_mix(tracks, ctx, mood_name: str = "normal", reuse: dict | None = 
         remix_set(decks, transitions, ctx, mood_name, energy=energy)
     except Exception as e:  # noqa: BLE001 - remix moments are extras: a failure must not stop the set
         print(f"remix moments skipped: {e}")
-    return smooth(Mix(decks, transitions), mood_name)
+    mix = smooth(Mix(decks, transitions), mood_name)
+    if max_play_s > 0 and _shrink is None:
+        # Full vibe mix: a loop or roll after A's exit bar adds time the window cannot see. Measure
+        # how long each song is really heard (landing to the next landing) and plan the songs
+        # that ran long once more, with their window cut by the overshoot.
+        lands = [0.0] + [float(t.plan.extra["t_drop"]) for t in mix.transitions]
+        over = {k: max(VIBE_MIN_S + 4.0, 2.0 * max_play_s - h - 2.0)
+                for k, h in enumerate(np.diff(lands)) if h > max_play_s + 3.0}
+        if over:
+            return build_live_mix(tracks, ctx, mood_name, reuse, genres, moods, creativity, choice, set_length,
+                                  pool, max_play_s, _shrink=over)
+    return mix
 
 
 # --------------------------------------------------------------------------- moves onto the timeline

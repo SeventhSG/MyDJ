@@ -1,6 +1,7 @@
 // App state. Settings persist in localStorage; everything else is live.
 
-import { engine, onAddonCall, addons, type AddonCall, onAi, onPlayerError, onPosition, type Device, type EngineSetup, type Timeline, type Track } from "./engine";
+import { engine, onAddonCall, addons, type AddonCall, onAi, onPlayerError, onPosition, type Device, type EngineSetup, type Timeline, type Track, remote, onRemoteChanged } from "./engine";
+import { onPhone, phone } from "./phone.svelte";
 import { checkUpdate, type Update } from "./update";
 import { matchSongs, songId } from "./match";
 import { boardAt } from "./board";
@@ -20,6 +21,7 @@ type Settings = {
   mood: Mood;
   letAiOrder: boolean;
   creativity: number;
+  vibeMix: boolean;      // full vibe mix (experimental): every song 20 to 30 seconds
   nonCommercial: boolean;
   ttsProvider: TtsProvider;
   ttsEndpoint: string;   // custom provider only: an OpenAI-compatible /v1/audio/speech URL
@@ -58,6 +60,7 @@ const DEFAULTS: Settings = {
   mood: "normal",
   letAiOrder: true,
   creativity: 50,
+  vibeMix: false,
   nonCommercial: true,
   ttsProvider: "edge",
   ttsEndpoint: "",
@@ -84,6 +87,7 @@ function load(): Settings {
     const raw = JSON.parse(localStorage.getItem("mydj.settings") ?? "{}");
     const s = { ...DEFAULTS, ...raw };
     if (!Number.isInteger(s.creativity) || s.creativity < 0 || s.creativity > 100) s.creativity = 50;
+    if (typeof s.vibeMix !== "boolean") s.vibeMix = false;
     if (!Array.isArray(s.playlists)) s.playlists = [];
     if (!s.songGenre || typeof s.songGenre !== "object") s.songGenre = {};
     if (!Array.isArray(s.announcements)) s.announcements = [];
@@ -100,6 +104,12 @@ function load(): Settings {
 }
 
 export type Toast = { id: number; kind: "info" | "error"; text: string; count: number };
+
+export type FetchItem = {
+  batch: string; i: number; query: string; folder?: string;
+  status: "starting" | "queued" | "downloading" | "retrying" | "done" | "error" | "cancelled";
+  percent: number; title: string; files: string[]; error: string;
+};
 
 export class App {
   view = $state<View>("deck");
@@ -158,12 +168,28 @@ export class App {
   private toastId = 0;
   /** Auto visuals found this PC too busy to draw the deck smoothly (for this run). */
   slowPc = $state(false);
+  /** Desktop window: a phone has the music (phone mode), and whether the PC's speakers are off. */
+  phoneOnAir = $state(false);
+  pcMuted = $state(false);
+  /** Automatic sounds and announcements run in one place only: where the music is heard. */
+  get ownsSound() { return onPhone ? phone.listening : !this.phoneOnAir; }
   /** Light visuals: the deck moves at half rate and the purely decorative parts are off. The
    *  music never depends on this: it plays from the audio core, not from the screen. */
   get lite(): boolean {
+    // Phones run light unless the PC was set to Full: the screen there is small and slow.
+    if (onPhone) return this.settings.visuals !== "full";
     return this.settings.visuals === "light" || (this.settings.visuals !== "full" && this.slowPc);
   }
   private lastT = 0;
+  private tAt = 0;
+  /** The set clock for drawing at the screen's own rate: the last position the audio core
+   *  reported, advanced by the time since. Position reports can come ten times a second; this
+   *  moves every frame, so a playhead glides instead of stepping. */
+  smoothNow(): number {
+    if (!this.playing || !this.tAt) return this.t;
+    const dt = Math.min(0.5, (performance.now() - this.tAt) / 1000);
+    return this.t + dt * this.outputSpeed;
+  }
 
   /** Auto visuals: watch the frame rate while a set plays on the deck. When over a few seconds a
    *  quarter of the frames come late (under 20 per second), switch to light visuals for this run.
@@ -205,16 +231,23 @@ export class App {
       if (performance.now() < this.seekUntil && Math.abs(t - this.seekTo) > 2) return;
       // Light visuals: 15 updates a second instead of 30 (each one redraws the whole deck).
       const now = performance.now();
-      if (this.lite && now - this.lastT < 62 && Math.abs(t - this.t) < 1) return;
+      if (this.lite && now - this.lastT < (onPhone ? 95 : 62) && Math.abs(t - this.t) < 1) return;
       this.lastT = now;
       this.t = t;
+      this.tAt = now;
       this.outputSpeed = speed;
       this.targetOutputSpeed = targetSpeed;
     });
     await onPlayerError((m) => this.toast(m, "error"));
     this.watchFrames();
     await onAddonCall((c) => this.onAddon(c));
-    if (!import.meta.env.DEV) checkUpdate().then((u) => { this.update = u; this.autoUpdate(); }).catch(() => {});
+    if (!onPhone) {
+      // A connected phone has the music, whether or not it is playing yet: the PC stays quiet.
+      await onRemoteChanged((r) => { this.phoneOnAir = r.listening || !!r.phones; this.pcMuted = r.pcMuted; });
+      remote.state().then((r) => { this.phoneOnAir = r.listening || !!r.phones; this.pcMuted = r.pcMuted; }).catch(() => {});
+      remote.pushSettings(this.settings).catch(() => {});
+    }
+    if (!import.meta.env.DEV && !onPhone) checkUpdate().then((u) => { this.update = u; this.autoUpdate(); }).catch(() => {});
     const st = await engine.setupStatus().catch(() => null);
     if (st && st.stage !== "done") this.engineSetup = st;
     try {
@@ -226,8 +259,8 @@ export class App {
     }
     await this.rejoin();
     if (this.engineUp) await this.importSavedSets();
-    this.devices = await engine.devices().catch(() => []);
-    if (this.settings.device) await engine.device(this.settings.device);
+    this.devices = onPhone ? [] : await engine.devices().catch(() => []);
+    if (this.settings.device && !onPhone) await engine.device(this.settings.device);
     await engine.volume(this.settings.volume);
     await engine.voiceDuck(this.settings.duck).catch(() => {});
     this.announcer.start();
@@ -560,6 +593,12 @@ export class App {
 
   save() {
     localStorage.setItem("mydj.settings", JSON.stringify(this.settings));
+    if (!onPhone) remote.pushSettings(this.settings).catch(() => {});
+  }
+
+  /** Phone mode: catch up with the set after the connection to the PC came back. */
+  resync() {
+    return this.rejoin();
   }
 
   setTheme(id: string) {
@@ -605,7 +644,9 @@ export class App {
   }
 
   private onEngine(name: string, data: any) {
-    if (name === "setup") {
+    if (name === "fetch" && data && typeof data.i === "number") {
+      this.onFetch(data as FetchItem);
+    } else if (name === "setup") {
       this.engineSetup = data?.stage === "done" ? null : data;
     } else if (name === "ready") {
       this.engineUp = true;
@@ -618,13 +659,16 @@ export class App {
       // Keep the scores of transitions the new set did not change (a song added further along):
       // same two songs, same move. The engine sends any it judges again under the new numbers.
       const old = this.timeline;
+      // A score can point past the old timeline (one judged on the engine's newer set, or left
+      // from the set before): it matches nothing then, instead of stopping every update here.
       const idOf = (tl: Timeline, i: number) => {
         const x = tl.transitions[i];
-        return `${tl.decks[x.a]?.path}|${tl.decks[x.b]?.path}|${x.move}`;
+        return x ? `${tl.decks[x.a]?.path}|${tl.decks[x.b]?.path}|${x.move}` : "";
       };
       const kept: Record<number, Verdict> = {};
       if (old) {
         const byId = new Map(Object.entries(this.judged).map(([i, v]) => [idOf(old, +i), v]));
+        byId.delete("");
         (data as Timeline).transitions.forEach((_, i) => {
           const v = byId.get(idOf(data, i));
           if (v) kept[i] = v;
@@ -673,6 +717,57 @@ export class App {
       this.save();
     }
     await this.rescan();
+  }
+
+  /** Downloads, newest first: one line per song, updated live by the engine (on the PC and on
+   *  every phone). Only the screen that started a batch adds its songs to a playlist or the set. */
+  fetches = $state<FetchItem[]>([]);
+  private myBatches = new Map<string, { request: boolean; playlist: string | null }>();
+
+  /** Download songs (links or names, one per line). Each joins the library the moment it is
+   *  there; with request on, each also goes into the running set after the next song. */
+  async download(text: string, opts: { request?: boolean; playlist?: string | null; folder?: string } = {}) {
+    const batch = Math.random().toString(36).slice(2, 10);
+    this.myBatches.set(batch, { request: !!opts.request, playlist: opts.playlist ?? null });
+    try {
+      const { files, folder } = await engine.fetch(text.split("\n"), opts.folder, batch);
+      const norm = (p: string) => p.replace(/[\/]+$/, "").replace(/\//g, "\\").toLowerCase();
+      const f = norm(folder);
+      const inside = this.settings.folders.some((d) => f === norm(d) || f.startsWith(norm(d) + "\\"));
+      if (!inside && files.length) await this.addFolder(folder);
+      else if (files.length) await this.rescan();   // the library list follows the disk, whatever the item events did
+      const failed = this.fetches.filter((x) => x.batch === batch && x.status === "error").length;
+      if (failed) this.toast(`${failed} song${failed === 1 ? "" : "s"} could not be downloaded. The list in the Library says why.`, "error");
+    } catch (e) {
+      this.toast(`Download failed: ${e instanceof Error ? e.message : e}`, "error");
+      this.fetches = this.fetches.map((x) => x.batch === batch && !["done", "error"].includes(x.status) ? { ...x, status: "error", error: String(e) } : x);
+    }
+  }
+
+  clearFetches() {
+    this.fetches = this.fetches.filter((x) => !["done", "error", "cancelled"].includes(x.status));
+  }
+
+  private onFetch(it: FetchItem) {
+    const i = this.fetches.findIndex((x) => x.batch === it.batch && x.i === it.i);
+    const was = i >= 0 ? this.fetches[i] : null;
+    if (i >= 0) this.fetches[i] = it; else this.fetches = [it, ...this.fetches].slice(0, 60);
+    if (it.status !== "done" || was?.status === "done" || !it.files?.length) return;
+    // In the library at once, analysed in the background.
+    const have = new Set(this.tracks.map((t) => t.path));
+    const fresh = it.files.filter((p) => !have.has(p));
+    if (fresh.length) {
+      this.tracks = [...this.tracks, ...fresh.map((p) => ({ path: p, title: titleFromPath(p), added: Date.now() / 1000 }))];
+      void this.analyze(fresh);
+    }
+    const mine = this.myBatches.get(it.batch);
+    if (!mine) return;
+    if (mine.playlist) this.addToPlaylist(mine.playlist, it.files);
+    if (mine.request && this.timeline) {
+      for (const p of it.files.slice(0, 1)) void this.request(p);
+    } else {
+      this.toast(`Downloaded ${titleFromPath(it.files[0])}`);
+    }
   }
 
   /** Songs fetched from YouTube: their folder joins the library if it is not inside one already,
@@ -734,7 +829,8 @@ export class App {
     this.ready = [];
     this.playing = false;
     try {
-      const tl = await engine.plan(this.selected, this.settings.mood, !this.settings.letAiOrder, this.genresFor(this.selected), this.settings.creativity);
+      this.judged = {};   // the last set's scores belong to its own transition numbers
+      const tl = await engine.plan(this.selected, this.settings.mood, !this.settings.letAiOrder, this.genresFor(this.selected), this.settings.creativity, this.settings.vibeMix);
       this.timeline = tl;
       const pending = (tl as { pending?: number }).pending ?? 0;
       if (pending) {

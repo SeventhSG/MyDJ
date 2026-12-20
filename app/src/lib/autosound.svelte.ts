@@ -6,7 +6,6 @@
 // pop and party a short shout, dance a boom; rock, chill and sad songs get nothing.
 import { engine, type Sound } from "./engine";
 import type { App } from "./state.svelte";
-import { fxSpeed } from "./ui/FxPad.svelte";
 
 const BIG = new Set(["big_drop", "fake_drop", "run_back"]);
 const LEAD_MIN = 0.25;        // s before the hit: closer than this and it is too late to fire
@@ -31,7 +30,9 @@ export class AutoSounds {
   private done = new Set<string>();
   private seen = 0;                  // big moments passed, fired or not
   private lastAt = -Infinity;        // set time of the last sound MyDJ fired
-  private turn = 0;
+  private turns = new Map<string, number>();
+  private manualUntil = 0;
+  private pending = false;
   private timer: ReturnType<typeof setInterval> | undefined;
   private lastT = 0;
 
@@ -47,6 +48,11 @@ export class AutoSounds {
     this.sounds = s;
   }
 
+  /** The mixer has one sound slot. A live pad press owns it through its decay. */
+  manual(seconds: number) {
+    this.manualUntil = performance.now() + seconds * 1000;
+  }
+
   private async ensureSounds() {
     if (this.sounds.length) return;
     try {
@@ -58,19 +64,33 @@ export class AutoSounds {
 
   private pick(kinds: string[]): Sound | null {
     for (const k of kinds) {
-      const of = this.sounds.filter((s) => s.kind === k);
-      if (of.length) return of[this.turn++ % of.length];
+      let of = this.sounds.filter((s) => s.kind === k);
+      // A real recording beats one MyDJ made in code, and for a horn only an air horn will do
+      // (Ozan, 2026-12-18: the made horn "sounds awful", the air horn is "way better").
+      const recorded = of.filter((s) => !s.id.startsWith("MyDJ "));
+      if (recorded.length) of = recorded;
+      if (k === "horn") {
+        const air = of.filter((s) => /air/i.test(s.id));
+        if (air.length) of = air;
+      }
+      if (of.length) {
+        const turn = this.turns.get(k) ?? 0;
+        this.turns.set(k, turn + 1);
+        return of[turn % of.length];
+      }
     }
     return null;
   }
 
   private tick() {
     const a = this.app;
+    if (!a.ownsSound) return; // a phone has the music: it fires the sounds
     const tl = a.timeline;
     const T = a.t;
     // A jump back (seek or a new set) starts the count again.
-    if (T < this.lastT - 2) {
+    if (!tl || T < this.lastT - 2) {
       this.done.clear();
+      this.seen = 0;
       this.lastAt = -Infinity;
     }
     this.lastT = T;
@@ -83,26 +103,33 @@ export class AutoSounds {
         const key = `${d.index}:${hit}`;
         if (this.done.has(key)) continue;
         this.done.add(key);
-        this.seen++;
-        if (this.seen % EVERY !== 0 || hit - this.lastAt < MIN_GAP_S) continue;
         const kinds = kindsFor(d.genre, d.vibe);
         if (!kinds.length) continue;
+        this.seen++;
+        if (this.seen % EVERY !== 0 || hit - this.lastAt < MIN_GAP_S || this.pending) continue;
         void this.fire(kinds, hit);
       }
     }
   }
 
   private async fire(kinds: string[], hit: number) {
-    await this.ensureSounds();
-    const s = this.pick(kinds);
-    if (!s) return;
-    const speed = fxSpeed();
-    const delay = Math.max(0, (hit - this.app.t) / (speed || 1));
-    this.lastAt = hit;
+    this.pending = true;
     try {
+      await this.ensureSounds();
+      const a = this.app;
+      const ahead = hit - a.t;
+      if (!a.playing || !a.timeline || !a.settings.autoSounds || a.settings.mood === "chill"
+          || ahead <= 0 || ahead > LEAD_MAX || a.outputSpeed <= 0 || performance.now() < this.manualUntil) return;
+      const s = this.pick(kinds);
+      if (!s) return;
+      const delay = ahead / a.outputSpeed;
+      if (delay > 8) return;
       await engine.soundPlay(s.id, delay, 0.85);
+      this.lastAt = hit;
     } catch {
       /* a sound that will not play is not worth a toast in the middle of a set */
+    } finally {
+      this.pending = false;
     }
   }
 }

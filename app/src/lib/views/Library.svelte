@@ -1,4 +1,5 @@
 <script lang="ts">
+  import YouTubeBox from "../ui/YouTubeBox.svelte";
   // The library works like a file explorer: playlists are folders you open, nest, rename and
   // delete. Each playlist can carry a genre; its songs are tagged with it, so MyDJ keeps a genre
   // together in the set and marks a change of genre with a clean move.
@@ -52,8 +53,6 @@
   let newName = $state("");
   let creating = $state<string | null | false>(false); // parent id (null = top level) while the new-playlist field is open
   let open_ = $state<Record<string, boolean>>({});
-  let yt = $state("");
-  let fetching = $state(false);
   let bulkGenre = $state("");
 
   // Remember the chosen sort between runs.
@@ -118,7 +117,7 @@
     if (k === "order") return out;
     const val = (r: Row): string | number | null => {
       switch (k) {
-        case "title": return r.title || null;
+        case "title": return credit(r.title).title || null;
         case "artist": return artistOf(r.title) || null;
         case "added": return r.added ?? null;
         case "genre": return r.genre || null;
@@ -133,7 +132,7 @@
       // Missing values go last in both directions, so they are settled before the direction applies.
       if (va === null || vb === null) return va === vb ? 0 : va === null ? 1 : -1;
       let c = typeof va === "string" && typeof vb === "string" ? text(va, vb) : (va as number) - (vb as number);
-      if (c === 0 && k === "artist") c = text(a.title, b.title);
+      if (c === 0 && k === "artist") c = text(credit(a.title).title, credit(b.title).title);
       return c * sortDir;
     });
   });
@@ -142,7 +141,15 @@
   const pickedHere = $derived(rows.filter((r) => picked.has(r.path)).length);
 
   // Only the rows on screen are drawn, so a library of thousands stays light.
-  const ROW_H = 32;
+  let narrow = $state(false);
+  $effect(() => {
+    const mq = window.matchMedia("(max-width: 760px), (max-height: 500px)");
+    const on = () => (narrow = mq.matches);
+    on();
+    mq.addEventListener("change", on);
+    return () => mq.removeEventListener("change", on);
+  });
+  const ROW_H = $derived(narrow ? 48 : 32);
   // "Artist - Title" split into two columns, like every DJ browser.
   function credit(t: string): { title: string; artist: string } {
     const i = t.indexOf(" - ");
@@ -159,8 +166,19 @@
   const first = $derived(Math.max(0, Math.floor(scrollTop / ROW_H) - 8));
   const last = $derived(Math.min(rows.length, Math.ceil((scrollTop + viewH) / ROW_H) + 8));
 
+  // Phones: the collection tree opens over the songs instead of beside them.
+  let browsing = $state(false);
+  let ytOpen = $state(false);
+  /** The download box: in the side column on the PC, on the playlists page on a phone. */
+  function openYouTube() {
+    ytOpen = true;
+    browsing = true;
+    requestAnimationFrame(() => document.querySelector(".side .yt")?.scrollIntoView({ block: "start", behavior: "smooth" }));
+  }
+
   function go(w: Where) {
     where = w;
+    browsing = false;
     renaming = false;
     confirmDelete = false;
     scrollTop = 0;
@@ -177,7 +195,8 @@
   }
 
   function sortBy(k: SortKey) {
-    if (sortKey === k) sortDir = sortDir === 1 ? -1 : 1;
+    const now = sortKey === "order" && where.kind !== "playlist" ? "title" : sortKey;
+    if (now === k) { sortKey = k; sortDir = sortDir === 1 ? -1 : 1; }
     else { sortKey = k; sortDir = 1; }
   }
 
@@ -222,20 +241,30 @@
     app.selected = all ? app.selected.filter((p) => !paths.includes(p)) : [...new Set([...app.selected, ...paths])];
   }
 
+  let newGenre = $state("");
   function startCreate(parent: string | null) {
     creating = parent;
     newName = "";
+    newGenre = "";
+    browsing = false;
   }
 
+  /** Make the playlist, put the picked songs in it and open it: one step. */
   function finishCreate() {
     if (creating === false) return;
     const name = newName.trim();
-    if (name) {
-      const p = app.createPlaylist(name, creating);
-      if (creating) open_[creating] = true;
-      go({ kind: "playlist", id: p.id });
+    if (!name) return;
+    const p = app.createPlaylist(name, creating);
+    if (newGenre.trim()) app.updatePlaylist(p.id, { genre: newGenre.trim() });
+    const paths = app.selected.filter((x) => byPath.has(x));
+    if (paths.length) {
+      app.addToPlaylist(p.id, paths);
+      app.selected = [];
+      app.toast(`${name} made with ${paths.length} song${paths.length === 1 ? "" : "s"}`);
     }
+    if (creating) open_[creating] = true;
     creating = false;
+    go({ kind: "playlist", id: p.id });
   }
 
   function startRename() {
@@ -309,24 +338,6 @@
     if (typeof dir === "string") await app.addFolder(dir);
   }
 
-  async function download() {
-    const queries = yt.split("\n").map((s) => s.trim()).filter(Boolean);
-    if (!queries.length) return;
-    fetching = true;
-    try {
-      const { files, folder } = await engine.fetch(queries);
-      app.toast(files.length ? `Downloaded ${files.length} of ${queries.length}` : "Nothing was downloaded", files.length ? "info" : "error");
-      yt = "";
-      // Downloads land in their own folder: make sure it is part of the library, or they stay hidden.
-      await app.downloaded(folder, files);
-      if (files.length && cur) app.addToPlaylist(cur.id, files);
-    } catch (e) {
-      app.toast(String(e), "error");
-    } finally {
-      fetching = false;
-    }
-  }
-
   const title = $derived(
     where.kind === "playlist" ? cur?.name ?? "" : where.kind === "unsorted" ? "Not in a playlist" : where.kind === "disk" ? titleFromPath(where.dir) : "All songs",
   );
@@ -350,24 +361,16 @@
     </div>
     {#if isOpen && kids}{@render tree(p.id, depth + 1)}{/if}
   {/each}
-  {#if creating === parent}
-    <div class="node" style:padding-left={`${8 + depth * 14 + 18}px`}>
-      <!-- svelte-ignore a11y_autofocus -->
-      <input class="input newin" placeholder="Playlist name" bind:value={newName} autofocus
-        onkeydown={(e) => { if (e.key === "Enter") finishCreate(); if (e.key === "Escape") creating = false; }}
-        onblur={finishCreate} />
-    </div>
-  {/if}
 {/snippet}
 
 <datalist id="genres">
   {#each app.genreList as g}<option value={g}></option>{/each}
 </datalist>
 
-<section class="lib">
+<section class="lib" class:browsing>
   <aside class="side">
     <div class="group">
-      <div class="ghead"><span class="silk">Collection</span></div>
+      <div class="ghead"><span class="silk">Collection</span><button class="btn sm ghost closeb" onclick={() => (browsing = false)}>Done</button></div>
       <button class="node top" class:on={where.kind === "all"} onclick={() => go({ kind: "all" })}>
         <MusicNotesIcon size={15} /><span class="nname">All songs</span><span class="count mono">{app.tracks.length}</span>
       </button>
@@ -409,22 +412,16 @@
       </div>
     </div>
 
-    <details class="group yt">
+    <details class="group yt" bind:open={ytOpen}>
       <summary class="silk"><CaretRightIcon size={10} /> Get songs from YouTube</summary>
-      <p class="muted small">One song per line, as "artist - title" or a link. Downloads go through YT7th into your MyDJ folder{cur ? ` and into ${cur.name}` : ""}.</p>
-      <textarea class="input ta" rows="3" placeholder="Artist - Song" bind:value={yt} disabled={!app.settings.nonCommercial || fetching}></textarea>
-      {#if !app.settings.nonCommercial}<p class="small warn">Downloading needs non-commercial use on (Settings).</p>{/if}
-      <button class="btn" onclick={download} disabled={!yt.trim() || fetching || !app.settings.nonCommercial}>
-        <DownloadSimpleIcon size={16} /> {fetching ? "Downloading" : "Download"}
-      </button>
-      {#if fetching && app.progress?.task === "fetch"}<p class="muted small mono">{app.progress.message}</p>{/if}
-      <p class="muted tiny">For personal, non-commercial use. Only download what you have the right to.</p>
+      <YouTubeBox folder={where.kind === "disk" ? where.dir : undefined} playlist={cur?.id ?? null} playlistName={cur?.name ?? ""} />
     </details>
   </aside>
 
   <div class="main">
     <header class="top">
       <div class="titleblock">
+        <button class="btn sm browse" onclick={() => (browsing = true)}><FolderIcon size={14} /> Playlists and folders</button>
         <nav class="crumbs" aria-label="Where you are">
           <button class="crumb" onclick={() => go({ kind: "all" })}>Library</button>
           {#if where.kind === "playlist"}
@@ -471,6 +468,7 @@
           {/if}
         {:else}
           <button class="btn" onclick={() => startCreate(null)}><PlusIcon size={15} /> New playlist</button>
+          <button class="btn" onclick={openYouTube}><DownloadSimpleIcon size={15} /> Get songs</button>
           <button class="btn" disabled={!!app.deckJob} onclick={async () => { const p = await app.importDeck(); if (p) go({ kind: "playlist", id: p.id }); }}
             title="Open a .mydjdeck file made on another PC: its songs and everything MyDJ learned about them">
             <ArchiveIcon size={15} /> {app.deckJob?.stage === "import" ? (app.deckJob.n ? `Importing ${Math.min(app.deckJob.i + 1, app.deckJob.n)} of ${app.deckJob.n}...` : "Importing...") : "Import deck"}</button>
@@ -509,6 +507,17 @@
     {/if}
     </div>
 
+    {#if creating !== false}
+      <form class="mk" onsubmit={(e) => { e.preventDefault(); finishCreate(); }}>
+        <!-- svelte-ignore a11y_autofocus -->
+        <input class="input mkname" placeholder={creating ? `Playlist inside ${app.playlist(creating)?.name ?? ""}` : "Playlist name"} bind:value={newName} autofocus
+          onkeydown={(e) => e.key === "Escape" && (creating = false)} />
+        <input class="input gin" list="genres" placeholder="Genre (optional)" bind:value={newGenre} />
+        <button class="btn primary" type="submit" disabled={!newName.trim()}><PlusIcon size={15} /> {pickedList.length ? `Create with ${pickedList.length} picked` : "Create"}</button>
+        <button class="btn ghost" type="button" onclick={() => (creating = false)}>Cancel</button>
+      </form>
+    {/if}
+
     <div class="tools">
       <label class="search">
         <MagnifyingGlassIcon size={15} />
@@ -526,8 +535,9 @@
         <div class="bulk">
           <span class="small">{pickedHere} picked</span>
           <select class="input sel" aria-label="Add the picked songs to a playlist"
-            onchange={(e) => { const v = (e.currentTarget as HTMLSelectElement).value; if (v) addPickedTo(v); (e.currentTarget as HTMLSelectElement).value = ""; }}>
+            onchange={(e) => { const v = (e.currentTarget as HTMLSelectElement).value; if (v === "__new") startCreate(null); else if (v) addPickedTo(v); (e.currentTarget as HTMLSelectElement).value = ""; }}>
             <option value="">Add to playlist...</option>
+            <option value="__new">+ New playlist with these</option>
             {#each app.settings.playlists as p (p.id)}<option value={p.id}>{p.name}</option>{/each}
           </select>
           <input class="input gin" list="genres" placeholder="Genre" bind:value={bulkGenre} onkeydown={(e) => e.key === "Enter" && setPickedGenre()} />
@@ -564,10 +574,9 @@
       <div class="rows" bind:clientHeight={viewH} onscroll={(e) => (scrollTop = (e.currentTarget as HTMLElement).scrollTop)}>
         <div class="row head">
           <input type="checkbox" aria-label="Pick all" checked={rows.every((t) => picked.has(t.path))} onchange={toggleAll} />
-          <span class="hcell idx">#</span>
+          <span class="hcell idx mh">#</span>
           {#each [["title", "Title"], ["artist", "Artist"], ["genre", "Genre"], ["bpm", "BPM"], ["key", "Key"], ["time", "Time"]] as [k, label]}
-            {#if k === "artist"}<span class="hcell">{label}</span>
-            {:else}<button class="hcell" class:num={k === "bpm" || k === "time"} class:on={sortKey === k} onclick={() => sortBy(k as SortKey)}>{label}{#if sortKey === k}<i class="arrow">{sortDir === 1 ? "▴" : "▾"}</i>{/if}</button>{/if}
+            <button class="hcell" class:mh={k === "artist" || k === "genre" || k === "time"} class:num={k === "bpm" || k === "time"} class:on={(sortKey === "order" && where.kind !== "playlist" ? "title" : sortKey) === k} onclick={() => sortBy(k as SortKey)}>{label}{#if (sortKey === "order" && where.kind !== "playlist" ? "title" : sortKey) === k}<i class="arrow">{sortDir === 1 ? "▴" : "▾"}</i>{/if}</button>
           {/each}
           <span></span>
         </div>
@@ -576,14 +585,15 @@
             {@const c = credit(t.title)}
             <div class="row" class:sel={picked.has(t.path)} class:onset={inSet.has(t.path)} style:transform={`translateY(${(first + i) * ROW_H}px)`}>
               <input type="checkbox" aria-label={`Pick ${t.title}`} checked={picked.has(t.path)} onchange={() => toggle(t.path)} />
-              <span class="mono idx">{first + i + 1}</span>
-              <span class="t" title={t.path}>{c.title}{#if t.missing}<em class="err"> not on disk</em>{:else if t.error}<em class="err"> could not read</em>{/if}</span>
-              <span class="ar" title={c.artist}>{c.artist}</span>
-              <input class="gcell" list="genres" value={app.settings.songGenre[t.path] ?? ""} placeholder={t.genre || "-"}
+              <span class="mono idx mh">{first + i + 1}</span>
+              <span class="ta" title={t.path}><span class="ta1">{c.title}{#if t.missing}<em class="err"> not on disk</em>{:else if t.error}<em class="err"> could not read</em>{/if}</span><span class="ta2">{c.artist || "Unknown artist"}</span></span>
+              <span class="t mh" title={t.path}>{c.title}{#if t.missing}<em class="err"> not on disk</em>{:else if t.error}<em class="err"> could not read</em>{/if}</span>
+              <span class="ar mh" title={c.artist}>{c.artist}</span>
+              <input class="gcell mh" list="genres" value={app.settings.songGenre[t.path] ?? ""} placeholder={t.genre || "-"}
                 aria-label={`Genre of ${t.title}`} onchange={(e) => app.setSongGenre([t.path], (e.currentTarget as HTMLInputElement).value)} />
               <span class="mono num">{t.bpm ? t.bpm.toFixed(0) : "-"}</span>
               <span class="mono key">{#if t.camelot}<i style:background={keyHue(t.camelot)}></i>{/if}{t.camelot ?? "-"}</span>
-              <span class="mono num">{t.duration ? clock(t.duration) : "-"}</span>
+              <span class="mono num mh">{t.duration ? clock(t.duration) : "-"}</span>
               <span class="racts">
                 {#if app.timeline && !t.missing}
                   <button class="btn sm ghost req" onclick={() => app.request(t.path)} title="Play after the next song"><MusicNotesPlusIcon size={14} /> Request</button>
@@ -647,6 +657,8 @@
   .genre { display: flex; align-items: center; gap: 8px; }
   .gin { width: 130px; }
 
+  .mk { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; padding: 10px; border: 1px solid var(--line-hi); border-radius: var(--radius); background: var(--panel); }
+  .mkname { flex: 1 1 200px; min-width: 0; }
   .tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 8px; }
   .tile { display: grid; grid-template-columns: auto minmax(0, 1fr); grid-template-rows: auto auto; column-gap: 10px; row-gap: 2px; align-items: center; padding: 10px 12px; border-radius: var(--radius); border: 1px solid var(--line); background: var(--panel); text-align: left; transition: border-color 120ms var(--ease-out), background 120ms var(--ease-out); }
   .tile:hover { border-color: var(--line-hi); background: var(--raise); }
@@ -675,6 +687,7 @@
   .row.sel { background: color-mix(in oklab, var(--text) 4%, var(--panel)); }
   .row.onset::before { content: ""; position: absolute; left: 0; top: 8px; bottom: 8px; width: 2px; border-radius: 0 2px 2px 0; background: var(--accent); }
   .idx { font-size: 11px; color: var(--muted); text-align: right; }
+  .ta { display: none; }
   .t { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--text); font-weight: 500; }
   .ar { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--text-2); }
   .num { font-size: 12px; color: var(--text-2); text-align: right; }
@@ -690,7 +703,42 @@
   .empty { display: grid; align-content: center; justify-items: start; gap: 12px; padding: 40px; border: 1px dashed var(--line-hi); border-radius: var(--radius); }
   .empty p { margin: 0; max-width: 56ch; }
   .small { font-size: 12px; margin: 0; }
-  .tiny { font-size: 11px; margin: 0; }
-  .warn { color: var(--danger); }
-  .ta { height: auto; padding: 8px 10px; resize: vertical; font: 13px/1.4 var(--sans); }
+  .browse, .closeb { display: none; }
+  /* Phones: one column. The tree is a page of its own, the songs scroll under their header. */
+  @media (max-width: 760px), (max-height: 500px) {
+    .lib { position: relative; grid-template-columns: minmax(0, 1fr); }
+    .side { display: none; border-right: 0; }
+    .lib.browsing .side { display: grid; grid-template-rows: auto auto auto auto; overflow: auto; align-content: start; }
+    .lib.browsing .main { display: none; }
+    .lib.browsing .treebox, .lib.browsing .diskbox { max-height: none; overflow: visible; }
+    .browse { display: inline-flex; justify-self: start; margin-bottom: 4px; }
+    .closeb { display: inline-flex; }
+    .main { overflow: auto; padding: 12px; gap: 10px; }
+    .main > .rows, .main > .empty { flex: none; }
+    .rows { height: max(240px, calc(100dvh - 190px)); }
+    .empty { padding: 20px; }
+    .top { align-items: start; }
+    .crumbs span { max-width: 60vw; }
+    .renin { width: 100%; }
+    .tiles { display: flex; overflow-x: auto; scrollbar-width: none; }
+    .tile { flex: none; width: 170px; }
+    .search { flex: 1 1 100%; }
+    .search .input { width: 100%; }
+    .tools .sel { flex: 1; min-width: 0; }
+    .bulk { margin-left: 0; padding-left: 0; border-left: 0; flex-wrap: wrap; width: 100%; }
+    /* The table keeps title, artist, BPM, key and the actions; number, genre and time drop. */
+    .row { grid-template-columns: 18px minmax(0, 1fr) 30px 42px auto; gap: 8px; padding: 0 8px; height: 48px; }
+    .row.head { height: 30px; }
+    .row .mh { display: none; }
+    .ta { display: grid; gap: 2px; min-width: 0; }
+    .ta1 { color: var(--text); font-weight: 500; font-size: 14px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .ta2 { color: var(--text-2); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .req { padding: 0 6px; }
+    .row.skel { grid-template-columns: 1fr 80px 60px; }
+    .row.skel > * { display: block !important; }
+  }
+  @media (max-width: 420px) {
+    .row { grid-template-columns: 18px minmax(0, 1fr) 28px 40px auto; gap: 6px; }
+    .req { font-size: 0; gap: 0; }
+  }
 </style>

@@ -233,6 +233,7 @@ export class Announcer {
   }
 
   private tick() {
+    if (!this.app.ownsSound) return; // only where the music is heard, never twice
     const s = this.app.settings;
     const now = Date.now();
     const playing = this.app.playing;

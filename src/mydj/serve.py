@@ -155,6 +155,7 @@ class Session:
         self._learn_wake = threading.Event()
         self._learner: threading.Thread | None = None
         self.creativity = 50
+        self.max_play_s = 0.0                    # full vibe mix: seconds each song plays at most (0 = off)
         self._lyrics = None
         self._optimize = False
         self._fixed: set[str] = set()            # queued songs whose place the set plan already chose
@@ -443,8 +444,8 @@ class Session:
                 "focus": {"kind": kind, "value": value, "next": len(fit), "later": len(rest)}}
 
     def plan(self, paths: list[str], mood: str, keep_order: bool, genres: dict | None = None,
-             creativity: int = 50) -> dict:
-        from .livemix import build_live_mix, plan_order
+             creativity: int = 50, vibe_mix: bool = False) -> dict:
+        from .livemix import VIBE_MIX_S, build_live_mix, plan_order
 
         from .setprep import take
         from .mood import MOODS
@@ -478,10 +479,13 @@ class Session:
             # can start; the rest keep their places and are planned in the background, in order.
             head = paths[:self.HORIZON]
             plans = {}
+            max_play = VIBE_MIX_S if vibe_mix else 0.0
             mix = build_live_mix(tracks[:len(head)], ctx[:len(head)], mood, reuse=plans,
-                                 genres=self._genres(head), creativity=creativity, set_length=len(paths), pool=tracks)
+                                 genres=self._genres(head), creativity=creativity, set_length=len(paths), pool=tracks,
+                                 max_play_s=max_play)
         with self.lock:
             self._plans, self.focus, self.creativity = plans, None, creativity
+            self.max_play_s = max_play
             self._append_q = paths[len(head):]
             self._fixed = set(self._append_q)
             self._optimize = not keep_order
@@ -499,12 +503,14 @@ class Session:
 
     HORIZON = 6       # songs planned before a set can start; the rest join in the background
     CHUNK = 8         # queued songs planned per background step
+    APPEND_TRIES = 3  # failed adds of one song before it is given up on (with a toast)
 
     def _whole(self, order: list[str]) -> dict:
         """The set a replan belongs to: the songs placed so far plus the queued ones, so energy
         and the arc position match the whole set however much of it is planned yet."""
         pool = [self.tracks[p] for p in dict.fromkeys(order + list(self._append_q)) if p in self.tracks]
-        return {"pool": pool, "set_length": len(pool)}
+        # The full vibe mix carries into every replan: added songs, requests, focus, moves.
+        return {"pool": pool, "set_length": len(pool), "max_play_s": self.__dict__.get("max_play_s", 0.0)}
 
     def _tl(self, mix) -> dict:
         """The timeline plus the songs still waiting for their moves, so the queue shows whole."""
@@ -566,6 +572,8 @@ class Session:
             try:
                 if path not in self.ctx:
                     self.analyze([path])
+                if path not in self.ctx:
+                    raise RuntimeError("could not be analyzed")   # was a silent drop
                 if path in self.ctx:
                     with self.lock:
                         if plans is not self._plans or self.mix is None:
@@ -578,8 +586,12 @@ class Session:
                                              moods=self._moods(order), creativity=self.creativity, **self._whole(order))
                     with self.lock:
                         if self.mix is not before:
+                            print(f"append: the set changed during the build, {len(batch)} song(s) retried",
+                                  file=sys.stderr, flush=True)
                             batch = []
                             continue
+                        print(f"append: +{len(order) - len(self.order)} song(s), set is {len(order)}, "
+                              f"{len(self._append_q) - len(batch)} waiting", file=sys.stderr, flush=True)
                         self.order = order
                         self._adopt(mix)
                         tl = self._tl(self.mix)
@@ -587,13 +599,26 @@ class Session:
                     self.prerender(cur, 3)
                     self.out.event("timeline", **tl)
             except Exception as e:  # retry a failed batch one song at a time
+                print(f"append: batch of {len(batch)} failed at {Path(path).name}: {e!r}\n"
+                      f"{traceback.format_exc(limit=6)}", file=sys.stderr, flush=True)
                 if len(batch) > 1:
                     with self.lock:
                         self._optimize = False
                         self._fixed = set()
                     batch = []
                 else:
-                    self.out.event("progress", task="append_failed", path=path, error=str(e))
+                    # A song is only given up on after a few tries; before that it goes to the
+                    # back of the queue, so one bad moment (a reload, a busy machine) loses nothing.
+                    tries = self.__dict__.setdefault("_append_tries", {})
+                    tries[path] = tries.get(path, 0) + 1
+                    if tries[path] < self.APPEND_TRIES:
+                        with self.lock:
+                            if plans is self._plans and path in self._append_q:
+                                self._append_q = [p for p in self._append_q if p != path] + [path]
+                        batch = []
+                        time.sleep(2)
+                    else:
+                        self.out.event("progress", task="append_failed", path=path, error=str(e))
             finally:
                 with self.lock:
                     if plans is self._plans:
@@ -690,6 +715,7 @@ class Session:
         self.__dict__.setdefault("_recovered", set())
         self.__dict__.setdefault("_warm_paths", ())
         self.__dict__.setdefault("_warming", None)
+        self.__dict__.setdefault("max_play_s", 0.0)
 
     # ---- the judge
 
@@ -1243,7 +1269,8 @@ def handle(s: Session, cmd: str, a: dict):
     if cmd == "library.analyze":
         return {"tracks": s.analyze(a["paths"])}
     if cmd == "set.plan":
-        return s.plan(a["paths"], a.get("mood", "normal"), bool(a.get("keep_order", False)), a.get("genres"), a.get("creativity", 50))
+        return s.plan(a["paths"], a.get("mood", "normal"), bool(a.get("keep_order", False)), a.get("genres"), a.get("creativity", 50),
+                      vibe_mix=a.get("vibe_mix") is True)
     if cmd == "set.move":
         with s.lock:
             original = s.mix
@@ -1411,13 +1438,19 @@ def handle(s: Session, cmd: str, a: dict):
             s.out.event("progress", task="deck", stage="import", i=i, n=n, title=title)
 
         return import_deck(a["file"], default_library(), prog)
+    if cmd == "youtube.search":
+        from .ytsource import search
+
+        return {"results": search(str(a.get("query", "")), int(a.get("n", 6)))}
     if cmd == "fetch":
         from .ytsource import fetch
 
         from .ytsource import default_library
 
         folder = Path(a["to"]) if a.get("to") else default_library()
-        files = fetch(a["queries"], folder, on_status=lambda m: s.out.event("progress", task="fetch", message=m))
+        batch = str(a.get("batch") or "")
+        files = fetch(a["queries"], folder, on_status=lambda m: s.out.event("progress", task="fetch", message=m),
+                      on_item=lambda it: s.out.event("fetch", batch=batch, folder=str(folder.resolve()), **it))
         # The folder the songs landed in, so the UI adds it to the library (or rescans it) without
         # guessing it from a file path.
         return {"files": [str(f) for f in files], "folder": str(folder.resolve())}
@@ -1426,7 +1459,7 @@ def handle(s: Session, cmd: str, a: dict):
 
 # Slow, but must not wait behind song analysis: an announcement is due now.
 OWN_THREAD = {"voice.say", "voice.list", "sfx.list", "sfx.decode", "deck.export", "deck.import", "update.fetch",
-              "set.fine"}   # long file work must not wait behind analysis
+              "set.fine", "fetch", "youtube.search"}   # a download takes minutes: never block the deck behind it   # long file work must not wait behind analysis
 
 QUICK = {"ping", "player.position", "stream.stop", "stream.start", "set.state", "set.clear", "move.skip", "move.rate", "move.note", "move.noted"}
 
@@ -1434,7 +1467,7 @@ QUICK = {"ping", "player.position", "stream.stop", "stream.start", "set.state", 
 # Modules that hold no state worth keeping: reloaded in place when their source changes, so a
 # fix to the mixing engine applies without restarting the app. Order matters (dependencies first).
 RELOADABLE = ("keys", "planner", "mood", "words", "tricks", "planner_vocal", "smooth", "render", "ratings", "judge",
-              "remix", "setprep", "movequality", "vocalreply", "movemodel", "ordercache", "ordermodel", "orderworkers", "livemix")
+              "remix", "setprep", "movequality", "vocalreply", "movemodel", "ordercache", "ordermodel", "orderworkers", "livemix", "ytsource")
 
 
 def reload_engine(s: "Session", force: bool = False) -> list[str]:

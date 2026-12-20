@@ -1,0 +1,26 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "mydj-relay",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-01",
+  "routes": [{ "pattern": "mydj.seventhmc.com", "custom_domain": true }],
+  // Only the custom domain: no *.workers.dev address, no preview addresses.
+  "workers_dev": false,
+  "preview_urls": false,
+  // The phone app: the same UI the desktop shows, built by app/ (npm run build).
+  "assets": {
+    "directory": "../app/build",
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": ["/ws/*", "/api/*"]
+  },
+  "durable_objects": {
+    "bindings": [
+      { "name": "ROOMS", "class_name": "Room" },
+      { "name": "CODES", "class_name": "Codes" }
+    ]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Room", "Codes"] }]
+  // Secrets (wrangler secret put): TURN_KEY_ID, TURN_KEY_API_TOKEN. Without them phones get
+  // STUN only: direct links work, networks that block them do not.
+}

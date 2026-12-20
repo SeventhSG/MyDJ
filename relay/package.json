@@ -1,0 +1,14 @@
+{
+  "name": "mydj-relay",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Matchmaking for MyDJ phones and PCs, and the phone app itself (mydj.seventhmc.com)",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy"
+  },
+  "devDependencies": {
+    "wrangler": "4.176.0",
+    "@cloudflare/workers-types": "^4"
+  }
+}

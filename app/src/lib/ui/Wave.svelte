@@ -1,13 +1,18 @@
 <script lang="ts">
+  import { canvasScale, watchVisible } from "./screen";
   import { color } from "../colors";
+  import { onPhone } from "../phone.svelte";
   // A deck's song drawn from the engine's per-bar analysis: loudness as the outer envelope,
   // tonal content inside it, bass as the core, and a lane underneath marking where the vocals are.
   // "zoom" scrolls past a fixed playhead with a beat grid; "overview" shows the whole part this
   // deck plays, with what has already played dimmed.
   import type { DeckPlan } from "../engine";
+  import { untrack } from "svelte";
 
-  let { deck, t, mode = "zoom", span = 24, height = 96, bassSwap, mixIn, mixOut, onseek, onscrub }:
+  let { deck, t, mode = "zoom", span = 24, height = 96, bassSwap, mixIn, mixOut, onseek, onscrub, live }:
     { deck: DeckPlan | null; t: number; mode?: "zoom" | "overview"; span?: number; height?: number;
+      /** The song time right now, read every frame (the phone's playhead glides on it). */
+      live?: () => number;
       bassSwap?: number; mixIn?: number; mixOut?: number; onseek?: (t: number) => void;
       onscrub?: (t: number | null) => void } = $props();
 
@@ -56,7 +61,28 @@
   }
 
   let canvas = $state<HTMLCanvasElement>();
+  // Only redraw while on screen (a phone scrolls the decks away).
+  let shown = $state(true);
+  $effect(() => { if (canvas) return watchVisible(canvas, (v) => (shown = v)); });
   let width = $state(0);
+  /** A phone draws a plain bar wave once and glides a playhead over it: no fine detail, no grid. */
+  const simple = onPhone;
+  let head = $state<HTMLElement>();
+  let veil = $state<HTMLElement>();
+  $effect(() => {
+    if (!simple || mode !== "overview" || !head || !veil || !deck || !shown) return;
+    let id = 0;
+    const d = deck;
+    const tick = () => {
+      const tt = live ? live() : untrack(() => t);
+      const f = Math.max(0, Math.min(1, (tt - d.start) / Math.max(1, d.end - d.start)));
+      head!.style.transform = `translate3d(${(f * width).toFixed(1)}px,0,0)`;
+      veil!.style.transform = `scaleX(${f.toFixed(4)})`;
+      id = requestAnimationFrame(tick);
+    };
+    id = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(id);
+  });
 
   const css = color;
 
@@ -195,7 +221,7 @@
     g.fillRect(0, Math.round(mid), W, Math.max(1, Math.round(dpr / 2)));
     if (!deck || !deck.bars.length) return;
 
-    const step = Math.max(1, Math.round(2 * dpr));
+    const step = Math.max(1, Math.round((simple ? 4 : 2) * dpr));
     const i0 = firstBar(deck.bars, t0);
     const hint = { i: i0 };
     // Each song is measured against itself: its quietest bar is the floor, its loudest the top,
@@ -217,7 +243,7 @@
     // Fine wave (when the engine has measured the song): one thin column per pixel step, height
     // from the loudest moment inside it, colour from its band mix: warm cream, peach where the
     // bass leads, teal where the highs lead.
-    const fine = deck.fine;
+    const fine = simple ? null : deck.fine;
     if (fine && fine.length > 1) {
       let lo = 0, hi = fine.length - 1;
       while (lo < hi) { const m = (lo + hi) >> 1; if (fine[m][0] < t0) lo = m + 1; else hi = m; }
@@ -286,7 +312,7 @@
     g.font = `${Math.round(9 * dpr)}px ui-monospace, monospace`;
     g.textBaseline = "top";
     const low = fine && fine.length > 1 ? quietest(fine, deck.bars) : null;
-    for (const [i, label, n] of [[R[2].iHi, "PEAK", 1], [R[2].iLo, "LOW", 0]] as [number, string, number][]) {
+    for (const [i, label, n] of (simple ? [] : [[R[2].iHi, "PEAK", 1], [R[2].iLo, "LOW", 0]]) as [number, string, number][]) {
       const r = deck.bars[i];
       const xm = px(label === "LOW" && low !== null ? low : (r[0] + r[1]) / 2);
       if (xm < 0 || xm > W) continue;
@@ -330,11 +356,21 @@
   $effect(() => {
     const c = canvas;
     if (!c || !width) return;
-    const dpr = window.devicePixelRatio || 1;
+    if (!shown) return;
+    const dpr = canvasScale();
     const W = Math.round(width * dpr), H = Math.round(height * dpr);
     if (c.width !== W || c.height !== H) { c.width = W; c.height = H; }
     const g = c.getContext("2d")!;
     g.clearRect(0, 0, W, H);
+
+    if (simple && mode === "overview") {
+      // Once per song and size: the playhead is a separate layer, so time never redraws this.
+      if (deck) {
+        const L = overviewLayers(W, H, dpr, deck.start, Math.max(deck.end, deck.start + 1));
+        g.drawImage(L.fresh, 0, 0);
+      }
+      return;
+    }
 
     let t0: number, t1: number;
     if (mode === "zoom") { t0 = t - span / 2; t1 = t + span / 2; }
@@ -393,6 +429,10 @@
   aria-valuenow={Math.round(deck ? Math.max(deck.start, Math.min(t, deck.end)) : 0)}
   tabindex={deck && onseek ? 0 : -1}>
   <canvas bind:this={canvas}></canvas>
+  {#if simple && mode === "overview"}
+    <div class="veil" bind:this={veil}></div>
+    <div class="head" bind:this={head}></div>
+  {/if}
   {#if mode === "zoom"}<span class="vox mono">VOX</span>{/if}
 </div>
 
@@ -401,5 +441,7 @@
   .wave.seekable { cursor: ew-resize; }
   /* Out of flow, so the canvas never holds the column open when the window gets narrower. */
   canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+  .veil { position: absolute; inset: 0; transform-origin: left; transform: scaleX(0); background: color-mix(in oklab, var(--panel) 60%, transparent); pointer-events: none; will-change: transform; }
+  .head { position: absolute; top: 0; bottom: 0; left: -1px; width: 2px; background: var(--text); pointer-events: none; will-change: transform; }
   .vox { position: absolute; left: 4px; bottom: -1px; font-size: 8px; letter-spacing: 0.1em; color: var(--muted); background: var(--well); padding: 0 3px; }
 </style>

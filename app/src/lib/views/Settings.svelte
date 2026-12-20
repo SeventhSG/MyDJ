@@ -9,6 +9,8 @@
   import { languages, voiceLabel, voiceParts, voicePlace } from "../voices";
   import { checkUpdate, currentVersion } from "../update";
   import { openUrl } from "@tauri-apps/plugin-opener";
+  import PhoneSettings from "../ui/PhoneSettings.svelte";
+  import { onPhone } from "../phone.svelte";
 
   const ISSUES = "https://github.com/SeventhSG/MyDJ/issues/new";
   let version = $state("");
@@ -140,6 +142,7 @@
 <section class="prefs settings" bind:this={scroller} onscroll={spy}>
   <aside class="pnav" aria-label="Settings sections">
       <button class="pn" class:on={here === "set-audio-output"} onclick={() => jump("set-audio-output")}>Audio output</button>
+      {#if !onPhone}<button class="pn" class:on={here === "set-phone"} onclick={() => jump("set-phone")}>Phone</button>{/if}
       <button class="pn" class:on={here === "set-theme"} onclick={() => jump("set-theme")}>Theme</button>
       <button class="pn" class:on={here === "set-sets"} onclick={() => jump("set-sets")}>Sets</button>
       <button class="pn" class:on={here === "set-visuals"} onclick={() => jump("set-visuals")}>Visuals</button>
@@ -152,8 +155,9 @@
   <h1 class="h1">Settings</h1>
 
   <div class="group" id="set-audio-output">
-    <div class="gh"><h2 class="h2">Audio output</h2><p class="muted">Where the mix plays. Pick the speakers, the mixer, or the Bluetooth box.</p></div>
+    <div class="gh"><h2 class="h2">Audio output</h2><p class="muted">{onPhone ? "How loud the mix plays on this phone." : "Where the mix plays. Pick the speakers, the mixer, or the Bluetooth box."}</p></div>
     <div class="ctl">
+      {#if !onPhone}
       <div class="inline">
         <select class="input sel" value={app.settings.device ?? ""} onchange={(e) => app.setDevice((e.currentTarget as HTMLSelectElement).value || null)}>
           <option value="">System default</option>
@@ -161,6 +165,7 @@
         </select>
         <button class="btn" onclick={refreshDevices} aria-label="Refresh devices"><ArrowsClockwiseIcon size={15} /></button>
       </div>
+      {/if}
       <label class="range">
         <span class="label">Master</span>
         <input type="range" min="0" max="1" step="0.01" value={app.settings.volume} oninput={(e) => app.setVolume(+(e.currentTarget as HTMLInputElement).value)} />
@@ -168,6 +173,13 @@
       </label>
     </div>
   </div>
+
+  {#if !onPhone}
+  <div class="group" id="set-phone">
+    <div class="gh"><h2 class="h2">Phone</h2><p class="muted">Use MyDJ on your phone, at home or away. This PC still does the mixing; the music plays on the phone.</p></div>
+    <PhoneSettings />
+  </div>
+  {/if}
 
   <div class="group" id="set-theme">
     <div class="gh"><h2 class="h2">Theme</h2><p class="muted">Ten looks and a holiday one, one accent each.</p></div>

@@ -389,15 +389,20 @@ def attach_solo(A, b, p, vmA, vmB, make_b, t_L: float, src1: float, bar_a_g: flo
 
     if tech == "gate_chop":
         nb = max(1, int(p.length_bars))
-        t0 = t_L - nb * bar_a_g
-        step = bar_a_g / 16
-        r = min(0.004, 0.2 * step)
+        # A tempo ramp or a slightly uneven grid can make the two bars different lengths.
+        s = p.a_start_bar
+        bars = A.to_global(a.downbeats[s - nb:s + 1])
+        t0 = float(bars[0])
+        steps = np.diff(bars) / 16
+        r = min(0.004, 0.2 * min(steps))
         pat = "10" * 8 * (nb - 1) + p.extra.get("pat", GATES[0])     # 8ths first, then the groove
         pat = pat[:-2] + "11"                                          # the last eighth runs into the drop
         off = 0.3                                                      # -10 dB: chopped, never a hole
         pts = [(t0 - r, 1.0)]
         for k, ch in enumerate(pat):
-            t = t0 + k * step
+            bar, slot = divmod(k, 16)
+            step = float(steps[bar])
+            t = float(bars[bar]) + slot * step
             v = 1.0 if ch == "1" else off
             pts += [(t, v), (t + step - r, v)]
         pts += [(t_L - 0.002, 1.0 if pat[-1] == "1" else off), (t_L + TAIL, 0.0)]
@@ -408,6 +413,12 @@ def attach_solo(A, b, p, vmA, vmB, make_b, t_L: float, src1: float, bar_a_g: flo
             A.add_env("gain", pts)
             A.add_env("low", [(t0, 1.0), (t_L - beat_a_g, 0.7), (t_L, 0.5)])
             bd = make_b(drop, t_L, float(b.downbeats[max(0, d - nb)]))
+            # Match B's lead-in to the same bar lines. Keep its tempo map after the drop.
+            lead = b.downbeats[d - nb:d + 1]
+            shift = t0 - float(bd.to_global(lead[0]))
+            bd.anchors = ([(t, g + shift) for t, g in bd.anchors if t < lead[0]]
+                          + [(float(t), float(g)) for t, g in zip(lead, bars)]
+                          + [(t, g) for t, g in bd.anchors if t > drop])
             bg = [(t0 - r, 0.0)] + [(t, 0.0 if v >= 1.0 else 0.8) for t, v in pts[1:-2]] + [(t_L - 0.004, 0.8), (t_L, 1.0)]
             bd.add_env("gain", bg)
             bd.add_env("low", [(t_L - 0.004, 0.0), (t_L, 1.0)])

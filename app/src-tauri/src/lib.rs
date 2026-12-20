@@ -1,6 +1,7 @@
 mod addons;
 mod fx;
 mod player;
+mod remote;
 mod setup;
 mod spectrum;
 mod sidecar;
@@ -33,6 +34,7 @@ const AI_COMMANDS: &[&str] = &[
     "set.clear",
     "engine.reload",
     "fetch",
+    "youtube.search",
     "voice.list",
 ];
 
@@ -49,6 +51,112 @@ struct AppState {
 }
 
 const MAX_CLIPS: usize = 6;
+
+type RemoteState = Arc<remote::Remote>;
+
+/// Phone mode (remote.rs): its on switch, address, pairing key and who is connected.
+#[tauri::command]
+fn remote_state(remote: State<'_, RemoteState>) -> Value {
+    remote.state()
+}
+
+#[tauri::command]
+fn remote_enable(remote: State<'_, RemoteState>, on: bool) -> Result<Value, String> {
+    remote.set_enabled(on)?;
+    Ok(remote.state())
+}
+
+/// A fresh pairing key: phones paired before must open the new link.
+#[tauri::command]
+fn remote_new_key(remote: State<'_, RemoteState>) -> Result<Value, String> {
+    remote.new_pairing()?;
+    Ok(remote.state())
+}
+
+/// Phone mode for the desktop window's link to phones: relay, room, secrets (see remote.rs).
+#[tauri::command]
+fn remote_link(remote: State<'_, RemoteState>) -> Result<Value, String> {
+    remote.link()
+}
+
+/// A pairing code for a new phone, shown in Settings for a few minutes.
+#[tauri::command]
+fn remote_pair_code(remote: State<'_, RemoteState>) -> Result<Value, String> {
+    remote.pair_code()
+}
+
+/// The desktop window's settings, so a phone opens with the same library and choices.
+#[tauri::command]
+fn remote_settings_push(remote: State<'_, RemoteState>, settings: Value) {
+    remote.set_settings(settings);
+}
+
+/// Turn the PC's own speakers back on (or off) while a phone has the music.
+#[tauri::command]
+fn remote_pc_speakers(remote: State<'_, RemoteState>, on: bool) {
+    remote.set_pc_speakers(on);
+}
+
+fn de<T: serde::de::DeserializeOwned>(v: Option<&Value>) -> Result<T, String> {
+    serde_json::from_value(v.cloned().unwrap_or(Value::Null)).map_err(|e| format!("bad arguments: {e}"))
+}
+
+/// One UI command sent by a phone: the same commands the window calls, minus those that only
+/// make sense at the PC (installing, file dialogs, keys, devices, folders in Explorer).
+async fn phone_call(h: tauri::AppHandle, cmd: String, a: Value) -> Result<Value, String> {
+    if !remote::PHONE_COMMANDS.contains(&cmd.as_str()) {
+        return Err("That works only on the PC".into());
+    }
+    let st = h.state::<AppState>();
+    let g = |k: &str| a.get(k);
+    let none = Value::Null;
+    match cmd.as_str() {
+        "ai_call" => {
+            let c: String = de(g("cmd"))?;
+            if remote::PC_ONLY_AI.contains(&c.as_str()) {
+                return Err("That works only on the PC".into());
+            }
+            ai_call(st, c, g("args").cloned().unwrap_or(json!({}))).await
+        }
+        "engine_setup" => Ok(json!(engine_setup())),
+        "play_from" => play_from(st, de(g("t"))?, de(g("scratch"))?).await.map(|_| none),
+        "stop" => stop(st).await.map(|_| none),
+        "pause" => {
+            pause(st, de(g("paused"))?);
+            Ok(none)
+        }
+        "fx_set" => {
+            fx_set(
+                st, de(g("filter"))?, de(g("echo"))?, de(g("echoS"))?, de(g("rollS"))?,
+                de(g("scratchBeat"))?, de(g("scratchStyle"))?, de(g("speed"))?, de(g("eq"))?,
+            );
+            Ok(none)
+        }
+        "player_state" => Ok(player_state(st)),
+        "player_bands" => Ok(json!(player_bands(st))),
+        "tts_key_has" => tts_key_has(de(g("provider"))?).map(|b| json!(b)),
+        "voice_say" => voice_say(st, de(g("text"))?, de(g("opts"))?).await,
+        "voice_prepare" => voice_prepare(st, de(g("text"))?, de(g("opts"))?).await,
+        "voice_play" => voice_play(st, de(g("id"))?).map(|v| json!(v)),
+        "voice_drop" => {
+            voice_drop(st, de(g("id"))?);
+            Ok(none)
+        }
+        "voice_duck" => {
+            voice_duck(st, de(g("level"))?);
+            Ok(none)
+        }
+        "sfx_load" => sfx_load(st, de(g("ids"))?).await.map(|n| json!(n)),
+        "sfx_play" => sfx_play(st, de(g("id"))?, de(g("delay"))?, de(g("gain"))?).await.map(|v| json!(v)),
+        "remote_settings" => Ok(h.state::<RemoteState>().settings()),
+        "remote_pc_speakers" => {
+            h.state::<RemoteState>().set_pc_speakers(de(g("on"))?);
+            Ok(none)
+        }
+        "app_version" => Ok(json!(h.package_info().version.to_string())),
+        _ => Err("That works only on the PC".into()),
+    }
+}
 
 impl AppState {
     fn ai(&self) -> Result<Arc<Sidecar>, String> {
@@ -534,6 +642,12 @@ pub fn run() {
                 clip_id: std::sync::atomic::AtomicU64::new(1),
                 sounds: Mutex::new(std::collections::HashMap::new()),
             });
+            let ph = handle.clone();
+            let dispatch: remote::Dispatch = Arc::new(move |cmd, args| {
+                let h = ph.clone();
+                Box::pin(phone_call(h, cmd, args))
+            });
+            app.manage::<RemoteState>(remote::Remote::new(handle.clone(), player.shared.clone(), dispatch));
 
             // Start the AI engine; route its audio chunks to the player, the rest to the UI. If it
             // stops (a crash, a killed process), it is started again on its own.
@@ -613,7 +727,14 @@ pub fn run() {
             sfx_folder,
             sfx_play,
             voice_duck,
-            update_install
+            update_install,
+            remote_state,
+            remote_enable,
+            remote_new_key,
+            remote_settings_push,
+            remote_pc_speakers,
+            remote_pair_code,
+            remote_link
         ])
         .run(tauri::generate_context!())
         .expect("error while running MyDJ");

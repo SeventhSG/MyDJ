@@ -34,6 +34,9 @@ class Mood:
     # right"). A song may leave once its biggest hook has played, and aims for the end of this
     # many choruses from there. 99 keeps the old rule: play to the outro.
     hooks_before_exit: int = 99
+    # Full vibe mix (experimental): every song leaves at most this many seconds after it lands.
+    # 0 is off: songs play as long as the mood says.
+    max_play_s: float = 0.0
     fade_bars: int = 2             # length of a fade (no beatmatch), in A's bars
     bend_bars: int = 4             # length of a tempo bend on a loop, in A's bars
     # Time budgets: a transition is sized in seconds, then rounded down to 1, 2, 4 or 8 bars,

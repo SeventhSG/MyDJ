@@ -12,21 +12,29 @@ from __future__ import annotations
 import os
 import re
 import subprocess
-import time
+import tempfile
 from pathlib import Path
 
 import numpy as np
 
 RATE = 44_100
 MAX_S = 12.0
-PEAK = 0.7              # every pad peaks here; the music dips 3 dB under it in the audio core
+PEAK = 0.7
+MAX_RMS = 0.22          # ceiling for a sustained 100 ms hit, about -13 dBFS
 EXTS = {".mp3", ".wav", ".ogg", ".flac", ".m4a", ".aac", ".opus", ".aiff", ".aif"}
 # What a pad is, from its file name: the deck uses this to pick a colour and an icon, and MyDJ
 # (later) to pick a sound that suits the genre.
 KINDS = (("horn", "horn"), ("siren", "siren"), ("boom", "boom"), ("impact", "boom"), ("explo", "boom"),
          ("cymbal", "sweep"), ("riser", "sweep"), ("sweep", "sweep"), ("crowd", "crowd"), ("cheer", "crowd"),
          ("laser", "laser"), ("zap", "laser"), ("whistle", "whistle"), ("scratch", "scratch"),
-         ("rewind", "rewind"), ("clap", "crowd"), ("shout", "shout"), ("hey", "shout"))
+         ("rewind", "rewind"), ("applause", "crowd"), ("shout", "shout"), ("hey", "shout"),
+         ("vinyl", "scratch"), ("swoosh", "sweep"),
+         *((word, "percussion") for word in ("clap", "snap", "kick", "snare", "conga", "tambourine")))
+
+# Keep familiar recordings on the first twelve keys as more files are added.
+HOT = ("Air horn", "Group hey", "Woo yeah shout", "Crowd cheer",
+       "Hand clap", "Finger snap", "Live kick", "Live snare",
+       "Record scratch", "Vinyl stop", "Dub siren", "Sub drop boom")
 
 
 def sounds_dir() -> Path:
@@ -111,8 +119,9 @@ def board() -> dict:
     d = sounds_dir()
     _ensure_own(d)
     items = []
-    for f in sorted(d.iterdir(), key=lambda p: (not p.name.startswith("MyDJ "), p.name.lower())):
-        if f.is_file() and f.suffix.lower() in EXTS:
+    ranks = {name.casefold(): i for i, name in enumerate(HOT)}
+    for f in sorted(d.iterdir(), key=lambda p: (p.name in OWN, ranks.get(p.stem.casefold(), len(HOT)), p.name.lower())):
+        if f.is_file() and not f.is_symlink() and f.suffix.lower() in EXTS:
             items.append({"id": f.name, "name": _pretty(f.stem), "kind": _kind(f.stem)})
     return {"sounds": items, "folder": str(d)}
 
@@ -121,7 +130,8 @@ def _path(sound_id: str) -> Path:
     """A sound by its file name, only from the sounds folder (never a path from the caller)."""
     name = Path(str(sound_id)).name
     f = sounds_dir() / name
-    if name != str(sound_id) or f.suffix.lower() not in EXTS or not f.is_file():
+    if (name != str(sound_id) or ":" in name or f.suffix.lower() not in EXTS or not f.is_file()
+            or f.is_symlink() or f.resolve().parent != sounds_dir().resolve()):
         raise ValueError(f"No sound called {sound_id!r} in the sounds folder")
     return f
 
@@ -132,20 +142,33 @@ def decode(sound_id: str, out_dir: Path) -> dict:
 
     f = _path(sound_id)
     proc = subprocess.run(
-        [_ffmpeg(), "-nostdin", "-hide_banner", "-loglevel", "error", "-i", f"file:{f.resolve()}",
+        [_ffmpeg(), "-nostdin", "-hide_banner", "-loglevel", "error", "-protocol_whitelist", "file",
+         "-format_whitelist", "mp3,wav,ogg,flac,mov,aac,aiff", "-i", f"file:{f.resolve()}",
          "-vn", "-f", "f32le", "-acodec", "pcm_f32le", "-ac", "2", "-ar", str(RATE), "-t", str(MAX_S), "pipe:1"],
-        capture_output=True, check=False)
+        capture_output=True, check=False, timeout=15)
     if proc.returncode != 0:
         raise RuntimeError(f"Could not read {f.name}")
     y = np.frombuffer(proc.stdout, dtype=np.float32).reshape(-1, 2)
-    loud = np.flatnonzero(np.abs(y).max(axis=1) > 0.01)
-    if loud.size == 0:
+    if not np.isfinite(y).all():
+        raise RuntimeError(f"{f.name} contains invalid samples")
+    level = np.abs(y).max(axis=1)
+    peak = float(level.max(initial=0))
+    loud = np.flatnonzero(level > max(1e-5, peak * 0.01))
+    if peak <= 0.01 or loud.size == 0:
         raise RuntimeError(f"{f.name} is silent")
-    y = y[max(0, loud[0] - int(0.002 * RATE)):]                # hit the moment the pad is pressed
-    y = y * (PEAK / max(1e-6, float(np.abs(y).max())))
+    # Leave room for the attack and decay. Silent padding would keep the music ducked.
+    y = y[max(0, loud[0] - int(0.002 * RATE)):loud[-1] + int(0.15 * RATE)]
+    y = y * (PEAK / peak)
+    # Sliding RMS catches sustained horns and sirens without flattening drum transients.
+    window = min(len(y), RATE // 10)
+    power = np.concatenate(([0.0], np.cumsum(np.mean(y * y, axis=1), dtype=np.float64)))
+    rms = np.sqrt(np.max(power[window:] - power[:-window]) / window)
+    ceiling = 0.12 if _kind(f.stem) == "whistle" else MAX_RMS
+    if rms > ceiling:
+        y *= ceiling / rms
     n_fade = min(len(y), int(0.02 * RATE))                       # no click if the file was cut short
     y[-n_fade:] *= np.linspace(1, 0, n_fade)[:, None]
     out_dir.mkdir(parents=True, exist_ok=True)
-    out = out_dir / f"sfx_{int(time.time() * 1000)}_{os.getpid()}.f32"
-    np.ascontiguousarray(y, dtype=np.float32).tofile(out)
-    return {"path": str(out), "seconds": round(len(y) / RATE, 2), "rate": RATE}
+    with tempfile.NamedTemporaryFile(dir=out_dir, prefix="sfx_", suffix=".f32", delete=False) as out:
+        np.ascontiguousarray(y, dtype=np.float32).tofile(out)
+    return {"path": out.name, "seconds": round(len(y) / RATE, 2), "rate": RATE}

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { canvasScale, watchVisible } from "./screen";
   import { color } from "../colors";
   // A record on a platter, wrapped in a radial waveform of the song. 12 o'clock is now: the
   // ring shows the next stretch of the song coming round clockwise from the right and what just
@@ -40,6 +41,9 @@
 
   const SPAN = 36; // seconds once round the ring
   let canvas = $state<HTMLCanvasElement>();
+  // Only redraw while on screen (a phone scrolls the decks away).
+  let shown = $state(true);
+  $effect(() => { if (canvas) return watchVisible(canvas, (v) => (shown = v)); });
   let size = $state(0);
 
   const elapsed = $derived(deck ? Math.max(0, t - deck.start) : 0);
@@ -65,7 +69,8 @@
   $effect(() => {
     const c = canvas;
     if (!c || !size) return;
-    const dpr = window.devicePixelRatio || 1;
+    if (!shown) return;
+    const dpr = canvasScale();
     const S = Math.round(size * dpr);
     if (c.width !== S) { c.width = S; c.height = S; }
     const g = c.getContext("2d")!;

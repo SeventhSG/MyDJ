@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { phone, onPhone } from "$lib/phone.svelte";
   // Height of the deck area: the layout tightens on shorter windows so it fits without scrolling.
   let boardH = $state(0);
   // Below this height even the tight layout would overlap, so the whole view scales down a little
@@ -40,11 +41,13 @@
   import { envAt } from "../board";
 
   let host = $state<HTMLElement>();
+  let showSounds = $state(false);
   const reduce = typeof matchMedia !== "undefined" && matchMedia("(prefers-reduced-motion: reduce)").matches;
 
   // While you drag a waveform or turn a record, the board previews that moment; release jumps.
   let scrubT = $state<number | null>(null);
-  const T = $derived(scrubT ?? app.t);
+  // On a phone the sound runs a moment behind the PC's clock: draw what is heard.
+  const T = $derived(scrubT ?? Math.max(0, app.t - phone.lag));
   const board = $derived(boardAt(app.timeline, T));
   const handover = $derived(board.live ?? board.next);
   const phase = $derived(board.live && board.left.deck && board.right.deck
@@ -274,6 +277,7 @@
   {@const audibleBpm = s.playing ? setBpm * app.outputSpeed : setBpm}
   {@const plannedBpm = s.playing && d ? tempoAt(d, Math.min(d.end, T + 1.5)) * app.targetOutputSpeed : setBpm}
   {@const bpmChange = plannedBpm - audibleBpm}
+  {@const showNext = app.playing && s.playing && !s.scratching && !s.looping && Math.abs(bpmChange) >= 0.3}
   {@const energy = s.playing ? (bar(d, T)?.[2] ?? 0) : 0}
   <div class="side" class:on={s.playing}>
     <header class="dhead">
@@ -296,11 +300,9 @@
         <div class="ro tempo" title={d ? `Source ${d.bpm.toFixed(1)} BPM` : undefined}>
           <span class="silk">{s.scratching ? "Scratch" : s.looping ? "Loop BPM" : "BPM"}</span>
           <span class="v mono">{d && !s.scratching ? audibleBpm.toFixed(1) : "--.-"}</span>
-          {#if app.playing && s.playing && !s.scratching && !s.looping && Math.abs(bpmChange) >= 0.3}
-            <span class="bpm-next mono" title="Near-term tempo">
-              {bpmChange > 0 ? "↑" : "↓"} {plannedBpm.toFixed(1)}
-            </span>
-          {/if}
+          <span class="bpm-next mono" class:hide={!showNext} title="Near-term tempo" aria-hidden={!showNext}>
+            {bpmChange > 0 ? "↑" : "↓"} {showNext ? plannedBpm.toFixed(1) : "000.0"}
+          </span>
         </div>
         <div class="ro" title={keyTip(d?.key)}><span class="silk">Key</span><span class="v mono">{#if d?.key}<i class="kdot" style:background={keyHue(d.key)}></i>{/if}{d?.key ?? "--"}</span></div>
         <div class="ro wide"><span class="silk">Remain</span><span class="v mono">{d ? `-${clock(s.playing ? s.remaining : d.end - d.start)}` : "-:--"}</span></div>
@@ -357,6 +359,36 @@
         </div>
       </div>
       <div class="slot"><Platter still side="right" /><span class="silk">Deck B</span></div>
+    </div>
+  </section>
+{:else if onPhone && nowDeck}
+  {@const nd = nowDeck}
+  {@const nc = credit(nd.title)}
+  <section class="pd" aria-label="Now playing">
+    <div class="pd-now">
+      <span class="pd-state" class:live={app.playing && !waiting}>{waiting ? "Getting ready" : app.playing ? "On air" : "Paused"}</span>
+      <h1 class="pd-title">{nc.title}</h1>
+      <div class="pd-artist">{nc.artist || "Unknown artist"}</div>
+      <div class="pd-meta mono">{nd.bpm.toFixed(0)} BPM{nd.key ? `  ${nd.key}` : ""}  song {nd.index + 1} of {tl?.decks.length}</div>
+    </div>
+    <div class="pd-wave"><Wave deck={nd} t={T} mode="overview" height={72} onseek={seek} onscrub={scrub} live={() => scrubT ?? Math.max(0, app.smoothNow() - phone.lag)} /></div>
+    <div class="pd-time mono"><span>{clock(Math.max(0, T - nd.start))}</span><span>-{clock(Math.max(0, nd.end - T))}</span></div>
+    <div class="pd-btns">
+      <button class="pd-skip" onclick={() => skip(-1)} aria-label="Back to the start of this song"><SkipBackIcon size={24} weight="fill" /></button>
+      <button class="pd-play" class:busy={waiting} onclick={() => app.togglePause()} aria-label={app.playing ? "Pause" : "Play"}>
+        {#if app.playing}<PauseIcon size={32} weight="fill" />{:else}<PlayIcon size={32} weight="fill" />{/if}
+      </button>
+      <button class="pd-skip" onclick={() => skip(1)} aria-label="Skip to the next mix"><SkipForwardIcon size={24} weight="fill" /></button>
+    </div>
+    <div class="pd-next">
+      <span class="silk">Up next</span>
+      {#each upNext.slice(0, 8) as d, i (d.path)}
+        {@const dc = credit(d.title)}
+        <div class="pd-row"><span class="mono muted">{i + 1}</span><span class="pd-rt"><span class="pd-r1">{dc.title}</span><span class="pd-r2">{dc.artist}</span></span></div>
+      {:else}
+        {#if !tl?.queue?.length}<p class="muted">That is the last song. Request one from the library.</p>{/if}
+      {/each}
+      {#if upNext.length > 8}<p class="muted">and {upNext.length - 8 + (tl?.queue?.length ?? 0)} more</p>{/if}
     </div>
   </section>
 {:else}
@@ -515,8 +547,14 @@
         {/if}
       </div>
       <div class="card"><FxPad {beat} /></div>
-      <div class="card"><Launchpad {beat} deck={fxDeck} ai={aiPad} /></div>
-      <div class="card sounds"><Soundboard {beat} deck={fxDeck} /></div>
+      <div class="card pads" class:away={showSounds}>
+        <button class="swap-panel" onclick={() => (showSounds = true)}>Sounds</button>
+        <Launchpad {beat} deck={fxDeck} ai={aiPad} />
+      </div>
+      <div class="card sounds" class:away={!showSounds}>
+        <button class="swap-panel" onclick={() => (showSounds = false)}>Pads</button>
+        <Soundboard {beat} deck={fxDeck} />
+      </div>
       <div class="card queue">
         <div class="qhead">
           <div class="ctitle">Up next</div>
@@ -561,18 +599,41 @@
       </div>
     </div>
   </section>
-  {#if app.aiMode && !app.lite}<Hands {board} {host} {reduce} t={T} />{/if}
+  {#if app.aiMode && !app.lite}<div class="hl"><Hands {board} {host} {reduce} t={T} /></div>{/if}
   </div>
   </div>
 {/if}
 
 <style>
+  /* The phone: one calm column. The song, a wave that glides, three buttons, what comes next. */
+  .pd { display: grid; gap: 14px; padding: 16px 16px 24px; align-content: start; max-width: 560px; margin: 0 auto; width: 100%; box-sizing: border-box; }
+  .pd-now { display: grid; gap: 4px; min-width: 0; }
+  .pd-state { font-size: 11px; letter-spacing: 0.1em; text-transform: uppercase; color: var(--muted); }
+  .pd-state.live { color: var(--accent); }
+  .pd-title { margin: 0; font-size: 24px; line-height: 1.15; font-weight: 600; letter-spacing: -0.02em; overflow-wrap: anywhere; display: -webkit-box; -webkit-line-clamp: 2; line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+  .pd-artist { font-size: 16px; color: var(--text-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .pd-meta { font-size: 12px; color: var(--muted); white-space: pre; }
+  .pd-wave { border-radius: var(--radius); overflow: hidden; background: var(--well); }
+  .pd-time { display: flex; justify-content: space-between; font-size: 12px; color: var(--text-2); margin-top: -8px; }
+  .pd-btns { display: flex; align-items: center; justify-content: center; gap: 28px; padding: 4px 0; }
+  .pd-skip { width: 56px; height: 56px; border-radius: 50%; border: 1px solid var(--line); background: var(--panel); color: var(--text); display: grid; place-items: center; }
+  .pd-play { width: 76px; height: 76px; border-radius: 50%; border: 0; background: var(--accent); color: var(--accent-ink); display: grid; place-items: center; }
+  .pd-play.busy { opacity: 0.6; }
+  .pd-next { display: grid; gap: 2px; }
+  .pd-next .silk { margin-bottom: 4px; }
+  .pd-next p { margin: 6px 0 0; font-size: 12px; }
+  .pd-row { display: grid; grid-template-columns: 22px minmax(0, 1fr); gap: 8px; align-items: center; padding: 8px 0; border-bottom: 1px solid var(--line); }
+  .pd-rt { display: grid; gap: 2px; min-width: 0; }
+  .pd-r1 { font-size: 14px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .pd-r2 { font-size: 12px; color: var(--text-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
   /* Empty booth: the two decks waiting either side, the invitation where the mixer would be. */
   .empty { flex: 1; display: grid; place-items: center; padding: 40px; }
   .booth { display: grid; grid-template-columns: minmax(160px, 280px) minmax(0, 400px) minmax(160px, 280px); gap: 48px; align-items: center; width: min(1200px, 100%); }
   .slot { display: grid; justify-items: center; gap: 16px; opacity: 0.7; }
   .empty-copy { display: grid; gap: 12px; justify-items: center; text-align: center; padding: 28px 24px; background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); }
   .empty-copy p { margin: 0; max-width: 44ch; line-height: 1.55; }
+  @media (max-width: 640px) { .empty { padding: 16px; grid-template-columns: minmax(0, 1fr); } .empty-copy { flex-wrap: wrap; } }
   .row { display: flex; gap: 8px; margin-top: 8px; }
   @media (max-width: 1100px) { .booth { grid-template-columns: minmax(0, 420px); justify-content: center; } .slot { display: none; } }
 
@@ -622,7 +683,8 @@
   .ro + .ro { box-shadow: -1px 0 0 var(--line); }
   .ro.wide { min-width: 84px; }
   .tempo { min-width: 84px; }
-  .bpm-next { font-size: 10px; color: var(--text-2); white-space: nowrap; }
+  .bpm-next { font-size: 10px; line-height: 12px; height: 12px; color: var(--text-2); white-space: nowrap; }
+  .bpm-next.hide { visibility: hidden; }
   .kdot { display: inline-block; width: 6px; height: 6px; border-radius: 50%; margin-right: 6px; vertical-align: 2px; }
   .v { font-size: 20px; font-weight: 500; line-height: 1; letter-spacing: -0.03em; }
   .side.on .ro.wide .v { color: var(--accent); }
@@ -706,10 +768,46 @@
   .reset.armed { border-color: var(--danger); color: var(--danger); }
 
   .info { height: clamp(158px, 19vh, 200px); display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(0, 1.2fr) minmax(0, 1.05fr) minmax(0, 1fr) minmax(0, 0.9fr); gap: 8px; }
-  /* Narrow windows: the soundboard card steps aside (its keys still fire), the rest keep their room. */
+  .swap-panel { display: none; }
+  .hl { display: contents; }
+  /* Phones on their side: the board fits the height as on a small laptop; the AI's hands stay
+     out of the way, there is no room for them next to the controls. */
+  @media (max-height: 500px) { .hl { display: none; } }
+  /* Phones held upright: one column you scroll. Transport, waveforms, deck A, deck B, the mixer,
+     then the cards. Every part keeps its full controls, nothing is squeezed side by side. */
+  @media (max-width: 640px) {
+    .hl { display: none; }
+    .stage { zoom: 1 !important; height: auto !important; min-height: 0; }
+    .top, .rhythm { padding-left: 8px; padding-right: 8px; }
+    .transport { display: flex; flex-wrap: wrap; gap: 8px 10px; height: auto; padding: 6px 8px; }
+    .transport .clock { flex: 1 1 150px; min-width: 0; }
+    .transport > :global(.keys) { margin-left: auto; }
+    .transport > :global(.strip) { order: 9; flex: 1 1 100%; }
+    .reset .bl { display: none; }
+    .deck { flex: none; grid-template-columns: minmax(0, 1fr); padding: 8px 8px 0; }
+    .deck > .side { height: 270px; }
+    .deck > .mixer { order: 3; height: 330px; }
+    .strip { justify-content: center; }
+    .lower { padding: 8px 8px 16px; }
+    .lower .info { height: auto; grid-template-columns: minmax(0, 1fr); }
+    .lower .info > :global(*) { height: 230px; }
+    .lower .info .away { display: block; }
+    .swap-panel { display: none; }
+    .info .pads :global(.head), .info .sounds :global(.head) { padding-right: 12px; }
+  }
+  /* Keep both keyboard handlers mounted when the pads share one column. */
   @media (max-width: 1520px) {
     .info { grid-template-columns: minmax(0, 1fr) minmax(0, 1.45fr) minmax(0, 1.1fr) minmax(0, 0.85fr); }
-    .info .sounds { display: none; }
+    .info .away { display: none; }
+    .pads, .sounds { position: relative; }
+    .info .pads :global(.head) { padding-right: 76px; }
+    .info .sounds :global(.head) { padding-right: 54px; }
+    .swap-panel {
+      display: block; position: absolute; top: 5px; right: 7px; height: 22px;
+      border: 1px solid var(--line-hi); border-radius: 4px; background: var(--raise);
+      color: var(--text-2); padding: 0 7px; font-size: 11px;
+    }
+    .swap-panel:hover { color: var(--accent); }
   }
   /* Short decks: the side readouts give way before anything overlaps the record. */
   @container (max-height: 210px) { .stats div:nth-child(n + 3) { display: none; } }

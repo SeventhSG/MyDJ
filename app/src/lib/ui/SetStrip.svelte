@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { canvasScale } from "./screen";
   import { color } from "../colors";
   // The whole night on one line: each song's loudness envelope (times its fader) in two lanes like
   // the two decks, transitions as ticks, the playhead, and click-to-jump.
@@ -55,7 +56,7 @@
   $effect(() => {
     const c = canvas;
     if (!c || !width) return;
-    const dpr = window.devicePixelRatio || 1;
+    const dpr = canvasScale();
     const W = Math.round(width * dpr), Hp = Math.round(H * dpr);
     if (c.width !== W || c.height !== Hp) { c.width = W; c.height = Hp; }
     const key = `${W}:${tl.duration}:${tl.decks.length}:${tl.transitions.length}:${document.documentElement.style.getPropertyValue("--accent")}`;

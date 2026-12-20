@@ -163,7 +163,13 @@ label.switch:hover { color: var(--text); }
 .prefs .led.up { background: #5ad17a; box-shadow: 0 0 0 2px color-mix(in oklab, #5ad17a 20%, transparent); }
 .prefs .link { border: none; background: none; padding: 0 0 0 4px; color: var(--text); text-decoration: underline; text-decoration-color: var(--line-hi); text-underline-offset: 3px; font-size: 12px; }
 .prefs .link:hover { text-decoration-color: var(--text); }
-@media (max-width: 980px) { .prefs .group { grid-template-columns: 1fr; } }
+@media (max-width: 980px) { .prefs .group { grid-template-columns: minmax(0, 1fr); } }
+/* Phones, upright and sideways: tighter panels, controls that fit the width. */
+@media (max-width: 640px), (max-height: 500px) {
+  .prefs-in { padding: 16px 12px 32px; }
+  .prefs .group { padding: 16px; gap: 12px; }
+  .prefs .range { grid-template-columns: minmax(56px, auto) minmax(0, 1fr) 40px; }
+}
 
 /* Range inputs as hardware sliders: a thin slot and a flat cap, never the browser's blue pill. */
 input[type="range"] { -webkit-appearance: none; appearance: none; height: 18px; background: transparent; margin: 0; }

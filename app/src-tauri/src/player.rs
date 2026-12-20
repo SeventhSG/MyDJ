@@ -65,6 +65,7 @@ fn scratch_intro(src: &[f32]) -> Vec<f32> {
     out
 }
 const RING_SECONDS: f32 = 4.0;
+const TAP_SECONDS: f32 = 2.0; // the phone streamer empties it every few ms
 
 #[derive(Serialize, Clone)]
 pub struct OutputDevice {
@@ -93,6 +94,13 @@ pub struct Shared {
     /// Soundboard triggers. One sound plays at a time: a new one replaces the one playing.
     pub sfx: std::sync::Mutex<Option<rtrb::Producer<Sfx>>>,
     pub duck: AtomicU32, // f32 bits: music level under a voice (0..1)
+    /// Phone listening (remote.rs): while on, the callback copies the finished mix (before the
+    /// PC volume) into the tap ring, whose other end the streamer takes from `tap`.
+    pub tap_on: AtomicBool,
+    pub tap: std::sync::Mutex<Option<rtrb::Consumer<f32>>>,
+    pub tap_gen: AtomicU64, // bumped when a new device makes a new tap ring
+    /// The PC's own speakers are silent (the music plays on a phone). Stays on until turned off.
+    pub pc_mute: AtomicBool,
 }
 
 impl Shared {
@@ -164,6 +172,10 @@ impl Player {
             voice: std::sync::Mutex::new(None),
             sfx: std::sync::Mutex::new(None),
             duck: AtomicU32::new(DUCK.to_bits()),
+            tap_on: AtomicBool::new(false),
+            tap: std::sync::Mutex::new(None),
+            tap_gen: AtomicU64::new(0),
+            pc_mute: AtomicBool::new(false),
         });
         let (cmd_tx, cmd_rx) = mpsc::channel::<Cmd>();
         let (chunk_tx, chunk_rx) = mpsc::channel::<Chunk>();
@@ -430,6 +442,9 @@ fn open_stream(
     *shared.voice.lock().unwrap() = Some(voice_prod); // a new device starts with no voice queued
     let (sfx_prod, mut sfx_in) = rtrb::RingBuffer::<Sfx>::new(8);
     *shared.sfx.lock().unwrap() = Some(sfx_prod);
+    let (mut tap, tap_out) = rtrb::RingBuffer::<f32>::new((rate as f32 * TAP_SECONDS) as usize * 2);
+    *shared.tap.lock().unwrap() = Some(tap_out);
+    shared.tap_gen.fetch_add(1, Ordering::SeqCst);
     // The sound playing: buffer, read position (in samples), frames still to wait, gain.
     let mut sfx_now: Option<(Arc<Vec<f32>>, usize, usize, f32)> = None;
     let mut sfx_duck = 1.0f32;
@@ -466,6 +481,8 @@ fn open_stream(
                     return;
                 }
                 let vol = f32::from_bits(sh.volume.load(Ordering::Relaxed));
+                let tap_on = sh.tap_on.load(Ordering::Relaxed);
+                let mute = sh.pc_mute.load(Ordering::Relaxed);
                 let duck_to = f32::from_bits(sh.duck.load(Ordering::Relaxed));
                 while let Ok(t) = sfx_in.pop() {
                     if t.rate == rate {
@@ -502,6 +519,13 @@ fn open_stream(
                         if channels > 1 {
                             o[1] = (r + sr) * vol;
                         }
+                        if tap_on && tap.slots() >= 2 {
+                            let _ = tap.push(l + sl);
+                            let _ = tap.push(r + sr);
+                        }
+                    }
+                    if mute {
+                        out.fill(0.0);
                     }
                     return;
                 }
@@ -555,14 +579,22 @@ fn open_stream(
                         let (sl, sr, sounding) = sfx_frame();
                         sfx_duck += if sounding { (SFX_DUCK - sfx_duck) * attack } else { (1.0 - sfx_duck) * release };
                         let m = duck.min(sfx_duck);
-                        o[0] = (tmp[2 * k] * m + vl + sl) * vol;
+                        let (l, r) = (tmp[2 * k] * m + vl + sl, tmp[2 * k + 1] * m + vr + sr);
+                        o[0] = l * vol;
                         if channels > 1 {
-                            o[1] = (tmp[2 * k + 1] * m + vr + sr) * vol;
+                            o[1] = r * vol;
+                        }
+                        if tap_on && tap.slots() >= 2 {
+                            let _ = tap.push(l);
+                            let _ = tap.push(r);
                         }
                     }
                     done += m;
                 }
                 analyzer.publish(&sh.spectrum);
+                if mute {
+                    out.fill(0.0); // the phone has the music; the tap above already took it
+                }
                 sh.effective_speed.store((spd as f32).to_bits(), Ordering::Relaxed);
                 if starved {
                     sh.underruns.fetch_add(1, Ordering::Relaxed);

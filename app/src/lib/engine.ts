@@ -3,6 +3,8 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
+export type YtResult = { id: string; title: string; channel: string; duration?: number | null; url: string; thumb?: string | null };
+
 export type Track = {
   path: string;
   title: string;
@@ -106,8 +108,8 @@ export const engine = {
   setupRetry: () => invoke<boolean>("engine_setup_retry"),
   scan: (folders: string[]) => ai<{ files: string[]; added?: Record<string, number | null> }>("library.scan", { folders }),
   analyze: (paths: string[]) => ai<{ tracks: Track[] }>("library.analyze", { paths }),
-  plan: (paths: string[], mood: string, keepOrder: boolean, genres: Record<string, string> = {}, creativity = 50) =>
-    ai<Timeline>("set.plan", { paths, mood, keep_order: keepOrder, genres, creativity }),
+  plan: (paths: string[], mood: string, keepOrder: boolean, genres: Record<string, string> = {}, creativity = 50, vibeMix = false) =>
+    ai<Timeline>("set.plan", { paths, mood, keep_order: keepOrder, genres, creativity, vibe_mix: vibeMix }),
   chooseMove: (index: number, current: string, move: string, paths: string[]) =>
     ai("set.move", { index, current, move, paths }),
   skipMove: (index: number, move: string, paths: string[]) => ai("move.skip", { index, move, paths }),
@@ -130,7 +132,8 @@ export const engine = {
   noted: () => ai<Noted>("move.noted"),
   fx: (o: { filter?: number; echo?: boolean; echoS?: number; rollS?: number; scratchBeat?: number; scratchStyle?: number; speed?: number; eq?: [number, number, number] }) =>
     invoke<void>("fx_set", { filter: o.filter, echo: o.echo, echoS: o.echoS, rollS: o.rollS, scratchBeat: o.scratchBeat, scratchStyle: o.scratchStyle, speed: o.speed, eq: o.eq }),
-  fetch: (queries: string[], to?: string) => ai<{ files: string[]; folder: string }>("fetch", { queries, to }),
+  searchYouTube: (query: string, n = 6) => ai<{ results: YtResult[] }>("youtube.search", { query, n }),
+  fetch: (queries: string[], to?: string, batch?: string) => ai<{ files: string[]; folder: string }>("fetch", { queries, to, batch }),
   playFrom: (t: number, scratch?: boolean) => invoke<void>("play_from", { t, scratch }),
   fine: (want: { index: number; key: string }[]) => ai<{ fine: Record<string, number[][]> }>("set.fine", { want }),
   state: () => ai<{ timeline: Timeline | null; streaming: boolean; mood: string; ready: number[] }>("set.state"),
@@ -192,3 +195,23 @@ export function onPlayerError(cb: (msg: string) => void): Promise<UnlistenFn> {
 }
 
 export type Noted = { noted: number; super: number; train_at: number };
+
+/** Phone mode (remote.rs): where a phone reaches this PC, its pairing key, and who is connected. */
+export type RemoteInfo = {
+  enabled: boolean; port: number; key: string; error: string | null;
+  clients: { ip: string; listening: boolean; saver: boolean }[];
+  listening: boolean; pcMuted: boolean; phones?: number;
+};
+
+export const remote = {
+  state: () => invoke<RemoteInfo>("remote_state"),
+  enable: (on: boolean) => invoke<RemoteInfo>("remote_enable", { on }),
+  newKey: () => invoke<RemoteInfo>("remote_new_key"),
+  pushSettings: (settings: unknown) => invoke<void>("remote_settings_push", { settings }),
+  pcSpeakers: (on: boolean) => invoke<void>("remote_pc_speakers", { on }),
+  pairCode: () => invoke<{ code: string; seconds: number }>("remote_pair_code"),
+};
+
+export function onRemoteChanged(cb: (s: { listening: boolean; pcMuted: boolean; phones?: number }) => void): Promise<UnlistenFn> {
+  return listen<{ listening: boolean; pcMuted: boolean; phones?: number }>("remote://changed", (e) => cb(e.payload));
+}
