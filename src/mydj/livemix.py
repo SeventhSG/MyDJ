@@ -83,7 +83,7 @@ LAND_FLOOR_DB = -32.0    # B never lands on a bar whose quietest half beat (no v
 DEBUG_CANDS: list | None = None   # set to a list to collect every pair's ranked candidates
 EASE_CREEP = True        # ease: B's last two lead-in beats creep in quietly under A     # only when no other move can be planned for the pair
 GENRE_OF: dict[str, str] = {}         # song path -> its genre tag, set for each plan
-VOX_WAIT_MAX = 6.0                    # longest B's voice may stay held back after B comes in (s)
+VOX_WAIT_MAX = 2.5                    # longest B's voice may stay held back after B comes in (s)
 # Club tricks a soft song (a ballad, a chill track) should not get when anything smoother works.
 HARD_MOVES = ("roll_drop", "trade", "lyric_loop", "loop_roll", "echo_cut", "cut", "acapella_drop",
               "drop_swap", "stutter_in", "gate_chop", "scratch_out", "juggle")
