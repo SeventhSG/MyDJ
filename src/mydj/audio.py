@@ -34,6 +34,44 @@ def _ffmpeg() -> str:
         raise AudioError("ffmpeg was not found. Install it and try again.") from None
 
 
+PIPE_BYTES = 8 << 20
+
+
+def _run(cmd: list[str]) -> tuple[int, bytes, bytes]:
+    """Run a command and collect its output: (exit code, stdout, stderr).
+
+    Windows pipes hold 4 KB, so an 80 MB song took 20,000 reads, and each one waits about 5 ms for
+    its turn whenever another thread is busy: 0.7 s became 90 s a song (2026-12-24). A big pipe
+    and big reads bring that down to about 5 s."""
+    if os.name != "nt":
+        p = subprocess.run(cmd, capture_output=True, check=False)
+        return p.returncode, p.stdout, p.stderr
+    import _winapi
+    import msvcrt
+    import tempfile
+
+    r, w = _winapi.CreatePipe(None, PIPE_BYTES)
+    rfd, wfd = msvcrt.open_osfhandle(r, os.O_RDONLY | os.O_BINARY), msvcrt.open_osfhandle(w, os.O_BINARY)
+    parts = []
+    with tempfile.TemporaryFile() as err:
+        try:
+            try:
+                proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=wfd, stderr=err)
+            finally:
+                os.close(wfd)
+            with proc:
+                try:
+                    while chunk := os.read(rfd, PIPE_BYTES):
+                        parts.append(chunk)
+                except BaseException:
+                    proc.kill()
+                    raise
+        finally:
+            os.close(rfd)
+        err.seek(0)
+        return proc.returncode, b"".join(parts), err.read()
+
+
 def load(path: str | Path, sr: int = SR) -> np.ndarray:
     """Decode a file to float32 stereo, shape (2, samples), at the given rate."""
     path = Path(path).resolve()
@@ -45,11 +83,11 @@ def load(path: str | Path, sr: int = SR) -> np.ndarray:
         "-i", f"file:{path}",
         "-vn", "-f", "f32le", "-acodec", "pcm_f32le", "-ac", "2", "-ar", str(sr), "pipe:1",
     ]
-    proc = subprocess.run(cmd, capture_output=True, check=False)
-    if proc.returncode != 0:
-        msg = proc.stderr.decode("utf-8", "replace").strip().splitlines()
+    code, raw, err = _run(cmd)
+    if code != 0:
+        msg = err.decode("utf-8", "replace").strip().splitlines()
         raise AudioError(f"Could not decode {path.name}: {msg[-1] if msg else 'unknown ffmpeg error'}")
-    data = np.frombuffer(proc.stdout, dtype=np.float32)
+    data = np.frombuffer(raw, dtype=np.float32)
     if data.size < sr:
         raise AudioError(f"{path.name} is shorter than one second or has no audio stream.")
     return np.ascontiguousarray(data.reshape(-1, 2).T)
