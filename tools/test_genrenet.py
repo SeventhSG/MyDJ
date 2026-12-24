@@ -2,7 +2,7 @@ import unittest
 
 import numpy as np
 
-from mydj import genre, genrenet, words
+from mydj import genre, genrenet
 
 
 class GenreNet(unittest.TestCase):
@@ -20,18 +20,22 @@ class GenreNet(unittest.TestCase):
         self.assertIsNone(genrenet.embed(np.zeros(1000, np.float32)))
 
 
-class MidSentence(unittest.TestCase):
-    def setUp(self):
-        self.w = [words.Word(10 + 0.3 * i, 10.25 + 0.3 * i, "word", 0.9) for i in range(20)]
+class Alike(unittest.TestCase):
+    def test_same_opposite_and_missing(self):
+        m = genrenet._data()["mean"][:256]
+        x = np.random.default_rng(1).normal(size=256)
+        s = genrenet.alike([list(m + x), list(m + 2 * x), list(m - x), None])
+        self.assertAlmostEqual(s[0, 1], 1.0, places=5)
+        self.assertAlmostEqual(s[0, 2], -1.0, places=5)
+        self.assertTrue(np.isnan(s[0, 3]))
 
-    def test_inside_a_sentence(self):
-        self.assertTrue(words.mid_sentence(self.w, 13.0))
+    def test_no_embedding_costs_nothing(self):
+        from types import SimpleNamespace as NS
+        from unittest import mock
 
-    def test_start_pickup_and_silence_are_fine(self):
-        self.assertFalse(words.mid_sentence(self.w, 10.0))
-        self.assertFalse(words.mid_sentence(self.w, 10.4))
-        self.assertFalse(words.mid_sentence(self.w, 30.0))
-        self.assertFalse(words.mid_sentence(None, 13.0))
+        from mydj import genre, setprep
+        with mock.patch.object(genre, "features", return_value={}):
+            self.assertEqual(setprep.unlike_costs([NS(), NS()], [NS(vm=None)] * 2).max(), 0.0)
 
 
 if __name__ == "__main__":

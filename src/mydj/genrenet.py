@@ -77,3 +77,16 @@ def label(d: dict, lang: str) -> str | None:
     if len(x) != len(m["mean"]):
         return None
     return str(m["genres"][int(np.argmax(m["coef"] @ ((x - m["mean"]) / m["scale"]) + m["bias"]))])
+
+
+def alike(embs: list) -> np.ndarray:
+    """How alike songs sound, from their embeddings: 1 the same, 0 unrelated, below 0 opposite.
+    A pair with a missing embedding gets NaN."""
+    m, n = _data(), len(embs)
+    out = np.full((n, n), np.nan)
+    ok = [i for i, e in enumerate(embs) if m is not None and e and len(e) == 256]
+    if ok:
+        x = np.array([embs[i] for i in ok], float) - m["mean"][:256]
+        x /= np.linalg.norm(x, axis=1, keepdims=True) + 1e-9
+        out[np.ix_(ok, ok)] = x @ x.T
+    return out
