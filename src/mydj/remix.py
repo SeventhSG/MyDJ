@@ -56,6 +56,10 @@ BOOM = {"normal": 0.22, "hype": 0.28}
 # Hype sets (2026-12-12, "big drops sometimes, and other methods too"): songs between two big
 # moments, by how hype the song itself is. The songs in between get the small moments.
 BIG_EVERY = {"hype": 2, "groove": 3}
+# Rolls share one ration with the handovers ("we use roll a lot", 2026-12-24: 48 rolls in 117
+# songs, half of them here): none in a song within this many songs of another roll.
+ROLL_GAP = 4
+ROLL_MOVES = ("roll_drop", "loop_roll")
 RUN_BACK_EVERY = 3       # songs between two run-backs (hype only): a showpiece, not a habit
 
 
@@ -498,6 +502,7 @@ def remix_set(decks, transitions, ctx, mood_name: str, energy=None) -> int:
     last_run = -RUN_BACK_EVERY
     last_big = -2
     last_small = -99
+    last_roll = -99
     # Which songs are hype themselves (against the rest of this set): in a normal set only they
     # get a big drop; in a hype set every song with a beat can.
     try:
@@ -540,6 +545,8 @@ def remix_set(decks, transitions, ctx, mood_name: str, energy=None) -> int:
         except Exception:  # noqa: BLE001
             gentle = False
         big = 0
+        near = transitions[max(0, k - ROLL_GAP):k + ROLL_GAP]
+        rolled = k - last_roll < ROLL_GAP or any(t.plan.technique in ROLL_MOVES for t in near)
         _breakdowns(d, c, lo_bar, hi_bar)
         allowed = (mood == "hype" and vibes[k] in BIG_EVERY and k - last_big >= BIG_EVERY[vibes[k]]) or \
                   (mood == "normal" and vibes[k] == "hype" and k - last_big >= 5)
@@ -553,9 +560,13 @@ def remix_set(decks, transitions, ctx, mood_name: str, energy=None) -> int:
                 done = False
                 for q in range(len(STYLES)):
                     style = STYLES[(style_turn + q) % len(STYLES)]
+                    if style == "roll" and rolled:
+                        continue
                     if _big(kind, d, c, h, mood, lo_bar, style) or (
                             kind != "big_drop" and _big("big_drop", d, c, h, mood, lo_bar, style)):
                         style_turn = (style_turn + q + 1) % len(STYLES)
+                        if style == "roll":
+                            last_roll, rolled = k, True
                         done = True
                         break
                 if not done:
@@ -586,14 +597,22 @@ def remix_set(decks, transitions, ctx, mood_name: str, energy=None) -> int:
                 break
             if any(abs(h - u) < GAP_BARS for u in used):
                 continue
+            if rolled and kinds[turn % len(kinds)] == "roll_in":
+                turn += 1                # leave the song alone, not one more dropped beat or bass
+                last_small = k
+                break
             for q in range(len(kinds)):
                 kind = kinds[(turn + q) % len(kinds)]
+                if kind == "roll_in" and rolled:
+                    continue
                 if _apply(kind, d, c, h, mood):
                     used.append(h)
                     d.remix.append((round(float(d.to_global(db[h])), 3), kind, round(float(d.to_global(db[max(0, h - 2)])), 3), ""))
                     turn += 1
                     placed += 1
                     last_small = k
+                    if kind == "roll_in":
+                        last_roll, rolled = k, True
                     break
         if d.remix and tr_out is not None:
             d.remix.sort()
