@@ -102,6 +102,9 @@ def features(ta, vm=None, measure: bool = True) -> dict:
     try:
         d = json.loads(f.read_text(encoding="utf-8"))
         if d.get("v") == GENRE_VERSION:
+            if measure and "emb" not in d:
+                _hear(ta, d)
+                f.write_text(json.dumps(d), encoding="utf-8")
             _memo[fp] = d
             return d
     except (OSError, ValueError):
@@ -113,12 +116,23 @@ def features(ta, vm=None, measure: bool = True) -> dict:
         d.update(_measure(ta))
     except Exception:  # noqa: BLE001 - a song that cannot be read just has fewer clues
         pass
+    _hear(ta, d)
     try:
         f.write_text(json.dumps(d), encoding="utf-8")
     except OSError:
         pass
     _memo[fp] = d
     return d
+
+
+def _hear(ta, d: dict) -> None:
+    """Add the genre network's embedding to a song's numbers (genrenet), when it can be had."""
+    from . import audio, genrenet
+
+    try:
+        d["emb"] = genrenet.embed(audio.load(ta.path, sr=genrenet.SR).mean(0))
+    except Exception:  # noqa: BLE001 - the measured rules still work without it
+        pass
 
 
 def _measure(ta) -> dict:
@@ -202,7 +216,12 @@ def style(ta, vm, measure: bool = True) -> str:
 
 
 def auto_genre(ta, vm, measure: bool = True) -> str:
+    from .genrenet import label
+
     lang = language(ta, measure)
+    heard = label(features(ta, vm, measure), lang)
+    if heard:
+        return heard
     st = style(ta, vm, measure)
     if lang == "bg":
         return "Bulgarian rap" if st == "rap" else "Pop folk"
