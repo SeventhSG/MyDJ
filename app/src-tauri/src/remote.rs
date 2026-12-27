@@ -39,6 +39,8 @@ const FAIL_WINDOW: Duration = Duration::from_secs(60);
 const FAIL_LIMIT: usize = 5;
 /// A pairing code shown in Settings works once, for this long.
 const CODE_LIFE: Duration = Duration::from_secs(300);
+/// How long a new phone has to say whether it is a remote before it counts as the speaker.
+const MODE_WAIT: Duration = Duration::from_secs(2);
 /// Audio frames per packet: about 43 ms at 48 kHz, small enough to start fast.
 const PACKET_FRAMES: usize = 2048;
 /// Messages queued for one phone before audio is dropped for it (a slow link): about 3 s.
@@ -78,6 +80,9 @@ struct Client {
     dropped: u64,
     /// A phone's link (not this PC's own audio tap). While any is connected the PC stays silent.
     phone: bool,
+    /// What a phone said it is: Some(true) a remote for the PC's speakers, Some(false) the speaker
+    /// itself. None until it says so (older phone apps never do).
+    remote: Option<bool>,
 }
 
 pub struct Remote {
@@ -352,8 +357,9 @@ impl Remote {
         self.ensure_key().ok()
     }
 
+    /// Phones that have the music. A phone used as a remote does not count.
     pub fn phones(&self) -> usize {
-        self.clients.lock().unwrap().values().filter(|c| c.phone).count()
+        self.clients.lock().unwrap().values().filter(|c| c.phone && c.remote != Some(true)).count()
     }
 
     pub fn listening(&self) -> bool {
@@ -369,7 +375,7 @@ impl Remote {
     }
 
     pub fn set_pc_speakers(&self, on: bool) {
-        // Never while a phone is connected: then the music plays on the phone only.
+        // Never while a phone has the music: then it plays on the phone only.
         let on = on && self.phones() == 0;
         self.shared.pc_mute.store(!on, Ordering::SeqCst);
         self.changed();
@@ -589,18 +595,14 @@ impl Remote {
                 let _ = ws.close(None);
                 return;
             }
-            cs.insert(id, Client { tx: tx.clone(), ip, listen: 0, dropped: 0, phone: field("role") == "phone" });
-        }
-        if field("role") == "phone" {
-            // A phone is connected: the music plays only there. The PC goes silent at once and
-            // stays silent until every phone is gone and someone turns its speakers back on.
-            self.shared.pc_mute.store(true, Ordering::SeqCst);
+            cs.insert(id, Client { tx: tx.clone(), ip, listen: 0, dropped: 0, phone: field("role") == "phone", remote: None });
         }
         let hello = json!({
             "t": "auth", "ok": true,
             "version": self.handle.package_info().version.to_string(),
             "settings": self.settings(),
             "rate": self.shared.out_rate.load(Ordering::SeqCst),
+            "features": ["mode", "offline"],
         });
         if ws.send(Message::text(hello.to_string())).is_ok() {
             self.changed();
@@ -619,7 +621,20 @@ impl Remote {
     fn session(self: &Arc<Self>, ws: &mut WebSocket<TcpStream>, id: u64, tx: SyncSender<Out>, rx: Receiver<Out>) {
         let _ = ws.get_mut().set_read_timeout(Some(Duration::from_millis(4)));
         let mut last_heard = Instant::now();
+        // Unless it is a remote, a connected phone has the music and the PC stays silent until every
+        // such phone is gone and someone turns the speakers back on. A phone says which it is right
+        // away; one that does not is an older app, and those always take the music.
+        let joined = Instant::now();
+        let mut settled = false;
         loop {
+            if !settled && joined.elapsed() > MODE_WAIT {
+                settled = true;
+                let silent = self.clients.lock().unwrap().get(&id).is_some_and(|c| c.phone && c.remote.is_none());
+                if silent {
+                    self.shared.pc_mute.store(true, Ordering::SeqCst);
+                    self.changed();
+                }
+            }
             match ws.read() {
                 Ok(Message::Text(t)) => {
                     last_heard = Instant::now();
@@ -705,6 +720,14 @@ impl Remote {
                 }
                 self.shared.tap_on.store(self.listening(), Ordering::SeqCst);
                 self.changed();
+            }
+            Some("mode") => {
+                let is_remote = v.get("remote").and_then(Value::as_bool).unwrap_or(false);
+                match self.clients.lock().unwrap().get_mut(&id) {
+                    Some(c) if c.phone => c.remote = Some(is_remote),
+                    _ => return,
+                }
+                self.set_pc_speakers(is_remote);
             }
             Some("ping") => {
                 let _ = tx.try_send(Out::Text(r#"{"t":"pong"}"#.into()));
@@ -835,7 +858,7 @@ fn packet(rate: u32, t_end: f64, samples: &[f32]) -> Vec<u8> {
 pub const PHONE_COMMANDS: &[&str] = &[
     "ai_call", "engine_setup", "play_from", "stop", "pause", "fx_set", "player_state", "player_bands",
     "tts_key_has", "voice_say", "voice_prepare", "voice_play", "voice_drop", "voice_duck",
-    "sfx_load", "sfx_play", "remote_settings", "remote_pc_speakers", "app_version",
+    "sfx_load", "sfx_play", "remote_settings", "remote_pc_speakers", "app_version", "remote_pc_volume",
 ];
 
 /// Engine commands that stay at the PC: they read or write files the phone names, or install.

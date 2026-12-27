@@ -36,6 +36,7 @@ const AI_COMMANDS: &[&str] = &[
     "fetch",
     "youtube.search",
     "voice.list",
+    "offline.make", "offline.list", "offline.read", "offline.drop", "offline.cancel",
 ];
 
 struct AppState {
@@ -119,6 +120,14 @@ async fn phone_call(h: tauri::AppHandle, cmd: String, a: Value) -> Result<Value,
             ai_call(st, c, g("args").cloned().unwrap_or(json!({}))).await
         }
         "engine_setup" => Ok(json!(engine_setup())),
+        // The PC's own volume, from a phone in Remote mode. The window shows it and saves it.
+        "remote_pc_volume" => {
+            let v: f32 = de(g("volume"))?;
+            let v = v.clamp(0.0, 1.0);
+            st.player.set_volume(v);
+            let _ = h.emit("remote://volume", v);
+            Ok(none)
+        }
         "play_from" => play_from(st, de(g("t"))?, de(g("scratch"))?).await.map(|_| none),
         "stop" => stop(st).await.map(|_| none),
         "pause" => {

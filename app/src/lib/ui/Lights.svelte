@@ -2,16 +2,15 @@
   // String lights along the bottom edge of the top bar, for the holiday theme: a wire in three
   // swags with bulbs hanging off it. They twinkle slowly (opacity only, so the GPU does it);
   // `still` stops that, for light visuals. The berry bulbs are a deep wine, well apart from the red that means an error.
-  let { still = false }: { still?: boolean } = $props();
+  let { still = false, N = 30 }: { still?: boolean; N?: number } = $props();
 
-  const N = 30;
   const SWAGS = 3;
   const H = 18;        // px: the strip's height, also the wire's viewBox height
   const COLORS = ["var(--accent)", "var(--berry)", "#fff3d6", "var(--pine)"];
   const sag = (x: number) => 1.5 + 9 * Math.sin(Math.PI * ((x * SWAGS) % 1));
 
   // Each bulb sits on the wire, tipped a little one way or the other like a real string.
-  const bulbs = Array.from({ length: N }, (_, i) => {
+  const bulbs = $derived(Array.from({ length: N }, (_, i) => {
     const x = (i + 0.5) / N;
     return {
       left: x * 100,
@@ -21,7 +20,7 @@
       delay: -((i * 1.618) % 1) * 7,
       dur: 4.5 + ((i * 7) % 5) * 0.6,
     };
-  });
+  }));
   const wire = Array.from({ length: 121 }, (_, k) => {
     const x = k / 120;
     return `${k ? "L" : "M"}${(x * 300).toFixed(1)} ${sag(x).toFixed(2)}`;

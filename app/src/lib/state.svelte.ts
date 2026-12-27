@@ -1,6 +1,6 @@
 // App state. Settings persist in localStorage; everything else is live.
 
-import { engine, onAddonCall, addons, type AddonCall, onAi, onPlayerError, onPosition, type Device, type EngineSetup, type Timeline, type Track, remote, onRemoteChanged } from "./engine";
+import { engine, onAddonCall, addons, type AddonCall, onAi, onPlayerError, onPosition, type Device, type EngineSetup, type Timeline, type Track, remote, onRemoteChanged, onRemoteVolume } from "./engine";
 import { onPhone, phone } from "./phone.svelte";
 import { checkUpdate, type Update } from "./update";
 import { matchSongs, songId } from "./match";
@@ -220,6 +220,12 @@ export class App {
     requestAnimationFrame(step);
   }
 
+  /** The saved settings and theme, before anything else: a phone may wait long for its PC. */
+  dress() {
+    this.settings = load();
+    applyTheme(this.themeNow());
+  }
+
   async init() {
     this.settings = load();
     applyTheme(this.themeNow());
@@ -245,6 +251,7 @@ export class App {
       // A connected phone has the music, whether or not it is playing yet: the PC stays quiet.
       await onRemoteChanged((r) => { this.phoneOnAir = r.listening || !!r.phones; this.pcMuted = r.pcMuted; });
       remote.state().then((r) => { this.phoneOnAir = r.listening || !!r.phones; this.pcMuted = r.pcMuted; }).catch(() => {});
+      await onRemoteVolume((v) => { this.settings.volume = v; this.save(); });
       remote.pushSettings(this.settings).catch(() => {});
     }
     if (!import.meta.env.DEV && !onPhone) checkUpdate().then((u) => { this.update = u; this.autoUpdate(); }).catch(() => {});
@@ -267,11 +274,13 @@ export class App {
     this.autoSounds.start();
     if (this.settings.folders.length) this.rescan();
     // New files show up on their own: when the window comes back, and every two minutes.
-    const fresh = () => {
+    const fresh = async () => {
+      if (onPhone && await this.followPc()) return;
       if (this.settings.folders.length && !this.scanning && Date.now() - this.lastScan > 15_000) this.rescan();
     };
-    window.addEventListener("focus", fresh);
-    setInterval(fresh, 120_000);
+    window.addEventListener("focus", () => void fresh());
+    if (onPhone) document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") void fresh(); });
+    setInterval(() => void fresh(), 120_000);
     // Keep detail for the two visible decks. The bar overview is available as soon as the set is planned.
     let fineBusy = false;
     setInterval(async () => {
@@ -597,8 +606,27 @@ export class App {
   }
 
   /** Phone mode: catch up with the set after the connection to the PC came back. */
-  resync() {
-    return this.rejoin();
+  async resync() {
+    await this.rejoin();
+    await this.followPc();
+  }
+
+  private pcMusic = "";
+  /** On a phone: take over the PC's folders and playlists when they changed there. The app can
+   *  stay open for days in the background, so reading them only at the start is not enough.
+   *  True when something changed and the songs were read again. */
+  async followPc(): Promise<boolean> {
+    const pc = await remote.settings().catch(() => null);
+    if (!pc || typeof pc !== "object" || !Array.isArray(pc.folders)) return false;
+    const music = { folders: pc.folders as string[], playlists: Array.isArray(pc.playlists) ? pc.playlists as Playlist[] : [],
+      songGenre: (pc.songGenre && typeof pc.songGenre === "object" ? pc.songGenre : {}) as Settings["songGenre"] };
+    const now = JSON.stringify(music);
+    if (now === this.pcMusic) return false;
+    this.pcMusic = now;
+    Object.assign(this.settings, music);
+    this.save();
+    await this.rescan();
+    return true;
   }
 
   setTheme(id: string) {

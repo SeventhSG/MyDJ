@@ -1464,14 +1464,28 @@ def handle(s: Session, cmd: str, a: dict):
         # The folder the songs landed in, so the UI adds it to the library (or rescans it) without
         # guessing it from a file path.
         return {"files": [str(f) for f in files], "folder": str(folder.resolve())}
+    if cmd.startswith("offline."):
+        # The set as one finished mix for a phone to keep (offline.py).
+        from . import offline
+
+        if cmd == "offline.make":
+            return offline.make(s, str(a.get("name", "")))
+        if cmd == "offline.list":
+            return offline.listing()
+        if cmd == "offline.read":
+            return offline.read(a.get("id"), a.get("part"), a.get("offset"))
+        if cmd == "offline.drop":
+            return offline.drop(a.get("id"))
+        if cmd == "offline.cancel":
+            return offline.cancel()
     raise ValueError(f"unknown command {cmd!r}")
 
 
 # Slow, but must not wait behind song analysis: an announcement is due now.
 OWN_THREAD = {"voice.say", "voice.list", "sfx.list", "sfx.decode", "deck.export", "deck.import", "update.fetch",
-              "set.fine", "fetch", "youtube.search"}   # a download takes minutes: never block the deck behind it   # long file work must not wait behind analysis
+              "set.fine", "fetch", "youtube.search", "offline.make", "offline.list", "offline.read", "offline.drop"}   # a download takes minutes: never block the deck behind it   # long file work must not wait behind analysis
 
-QUICK = {"ping", "player.position", "stream.stop", "stream.start", "set.state", "set.clear", "move.skip", "move.rate", "move.note", "move.noted"}
+QUICK = {"ping", "player.position", "stream.stop", "stream.start", "set.state", "set.clear", "move.skip", "move.rate", "move.note", "move.noted", "offline.cancel"}
 
 
 # Modules that hold no state worth keeping: reloaded in place when their source changes, so a

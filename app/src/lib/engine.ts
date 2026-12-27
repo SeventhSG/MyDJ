@@ -211,9 +211,16 @@ export const remote = {
   enable: (on: boolean) => invoke<RemoteInfo>("remote_enable", { on }),
   newKey: () => invoke<RemoteInfo>("remote_new_key"),
   pushSettings: (settings: unknown) => invoke<void>("remote_settings_push", { settings }),
+  /** On a phone: the PC's settings as they are now. */
+  settings: () => invoke<Record<string, unknown> | null>("remote_settings"),
   pcSpeakers: (on: boolean) => invoke<void>("remote_pc_speakers", { on }),
   pairCode: () => invoke<{ code: string; seconds: number }>("remote_pair_code"),
 };
+
+/** On the PC: a phone in Remote mode moved this PC's volume. */
+export function onRemoteVolume(cb: (v: number) => void): Promise<UnlistenFn> {
+  return listen<number>("remote://volume", (e) => cb(e.payload));
+}
 
 export function onRemoteChanged(cb: (s: { listening: boolean; pcMuted: boolean; phones?: number }) => void): Promise<UnlistenFn> {
   return listen<{ listening: boolean; pcMuted: boolean; phones?: number }>("remote://changed", (e) => cb(e.payload));

@@ -10,7 +10,7 @@
   import { checkUpdate, currentVersion } from "../update";
   import { openUrl } from "@tauri-apps/plugin-opener";
   import PhoneSettings from "../ui/PhoneSettings.svelte";
-  import { onPhone } from "../phone.svelte";
+  import { onPhone, phone } from "../phone.svelte";
 
   const ISSUES = "https://github.com/SeventhSG/MyDJ/issues/new";
   let version = $state("");
@@ -137,6 +137,10 @@
     for (const g of scroller.querySelectorAll<HTMLElement>(".group[id]")) if (g.getBoundingClientRect().top <= top) cur = g.id;
     here = cur;
   }
+  import PhoneSound from "$lib/ui/PhoneSound.svelte";
+  import PhonePair from "$lib/ui/PhonePair.svelte";
+  import { haptics } from "$lib/phoneNative.svelte";
+  import { tour } from "$lib/phoneTour.svelte";
 </script>
 
 <section class="prefs settings" bind:this={scroller} onscroll={spy}>
@@ -154,9 +158,32 @@
   <div class="prefs-in">
   <h1 class="h1">Settings</h1>
 
+  {#if onPhone}
+    <PhoneSound />
+    <div class="group">
+      <div class="gh"><h2 class="h2">Your PC</h2><p class="muted">{phone.status === "live" ? "Connected." : "Not connected right now."} To use another PC, press Pair a phone there, in Settings, Phone, and type the code.</p></div>
+      <div class="ctl"><PhonePair onpaired={() => app.toast("Paired with your PC")} /></div>
+    </div>
+    {#if haptics.here}
+      <div class="group">
+        <div class="gh"><h2 class="h2">Haptic feedback</h2><p class="muted">Small vibrations when you tap or drag. If you feel nothing, turn on touch feedback in Android's sound and vibration settings.</p></div>
+        <div class="ctl"><label class="switch">
+          <input type="checkbox" checked={haptics.on} onchange={(e) => haptics.set((e.currentTarget as HTMLInputElement).checked)} />
+          <span class="tg"></span><span>Vibrate on touch</span>
+        </label></div>
+      </div>
+    {/if}
+  {/if}
   <div class="group" id="set-audio-output">
     <div class="gh"><h2 class="h2">Audio output</h2><p class="muted">{onPhone ? "How loud the mix plays on this phone." : "Where the mix plays. Pick the speakers, the mixer, or the Bluetooth box."}</p></div>
     <div class="ctl">
+      {#if onPhone}
+        <label class="switch">
+          <input type="checkbox" checked={phone.saver} onchange={(e) => phone.setSaver((e.currentTarget as HTMLInputElement).checked)} />
+          <span class="tg"></span>
+          <span>Use less data, with a little less detail in the sound</span>
+        </label>
+      {/if}
       {#if !onPhone}
       <div class="inline">
         <select class="input sel" value={app.settings.device ?? ""} onchange={(e) => app.setDevice((e.currentTarget as HTMLSelectElement).value || null)}>
@@ -167,7 +194,7 @@
       </div>
       {/if}
       <label class="range">
-        <span class="label">Master</span>
+        <span class="label">{onPhone ? "Volume" : "Master"}</span>
         <input type="range" min="0" max="1" step="0.01" value={app.settings.volume} oninput={(e) => app.setVolume(+(e.currentTarget as HTMLInputElement).value)} />
         <span class="mono muted">{Math.round(app.settings.volume * 100)}</span>
       </label>
@@ -214,7 +241,7 @@
             <span class="tg"></span><span>New Year countdown</span>
           </label>
         </div>
-        <p class="small muted">Lights along the top bar. Snow stops on the deck while a set plays. From 26 December the top bar counts down to midnight, and at midnight confetti falls for a few seconds without getting in the way of the decks. With light visuals or reduced motion, nothing moves.</p>
+        <p class="small muted">{#if onPhone}Snow falls and piles up. Tap a tab at the bottom to knock some off. The snowman dances to the beat while a set plays. With light visuals or reduced motion, nothing moves.{:else}Lights along the top bar. Snow stops on the deck while a set plays. From 26 December the top bar counts down to midnight, and at midnight confetti falls for a few seconds without getting in the way of the decks. With light visuals or reduced motion, nothing moves.{/if}</p>
       {/if}
     </div>
   </div>
@@ -384,6 +411,7 @@
           <button class="btn" disabled={checking} onclick={checkNow}>{checking ? "Checking" : "Check for updates"}</button>
         {/if}
         <button class="btn ghost" onclick={report}>Report a problem</button>
+        {#if onPhone}<button class="btn ghost" onclick={() => (tour.open = true)}>Show the get started cards</button>{/if}
       </div>
       {#if updMsg}<p class="small muted">{updMsg}</p>{/if}
       <label class="switch">
