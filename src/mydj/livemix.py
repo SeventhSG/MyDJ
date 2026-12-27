@@ -83,7 +83,7 @@ LAND_FLOOR_DB = -32.0    # B never lands on a bar whose quietest half beat (no v
 DEBUG_CANDS: list | None = None   # set to a list to collect every pair's ranked candidates
 EASE_CREEP = True        # ease: B's last two lead-in beats creep in quietly under A     # only when no other move can be planned for the pair
 GENRE_OF: dict[str, str] = {}         # song path -> its genre tag, set for each plan
-VOX_WAIT_MAX = 6.0                    # longest B's voice may stay held back after B comes in (s)
+VOX_WAIT_MAX = 2.5                    # longest B's voice may stay held back after B comes in (s)
 # Club tricks a soft song (a ballad, a chill track) should not get when anything smoother works.
 HARD_MOVES = ("roll_drop", "trade", "lyric_loop", "loop_roll", "echo_cut", "cut", "acapella_drop",
               "drop_swap", "stutter_in", "gate_chop", "scratch_out", "juggle")
@@ -1014,6 +1014,8 @@ def plan_move(a: TrackContext, b: TrackContext, history: list[TransitionPlan], J
         if p.b_vox_on is not None and not _near(startsB, p.b_vox_on, 0.4):
             p.score -= 3.0
             p.reasons.append("(B's rapper would come in partway through a verse)")
+    from . import taste
+    taste.adjust(cands, ta, tb, st_b.label, lambda d: bang(tb, d) >= BANG_DB or _power_lift(tb, d) > 0, fit)
     # Real DJs (tools/mixlearn): keep the set's mix of handover kinds near what DJs of the genre
     # use, and do not let one move win every near tie (Ozan, 2026-12-12: "it got repetitive").
     from . import djprior
@@ -2288,11 +2290,16 @@ def attach(A, b, p: TransitionPlan, vmB, vmA, b_rate_in, b_rate_out, b_ramp, J):
             A.add_env("gain", [(t_L - F, 1.0)] + _power_curve(t_L - 0.3 * F, t_L, rising=False))
         bd.add_env("gain", _power_curve(t_L - F, t_L, rising=True))
         bd.add_env("low", [(t_L - eps, 0.0), (t_L, 1.0)])
-        a_end_g = float(A.to_global(p.a_vox_end)) if p.a_vox_end is not None else t_L - F
+        # A is gone at t_L, so a line it would sing later never holds B's voice back: the fallback
+        # fade carried the end of A's whole song, and B played 20 s with no voice (2026-12-24).
+        a_end = p.a_vox_end if p.a_vox_end is None or float(A.to_global(p.a_vox_end)) <= t_L else None
+        a_end_g = float(A.to_global(a_end)) if a_end is not None else t_L - F
         b_from = max(a_end_g + 0.1, t_L - F)
+        if p.a_vox_end is not None and a_end is None:
+            b_from = max(b_from, t_L - 0.02)            # A may sing right up to its exit bar
         if p.b_vox_on is not None:
             b_from = max(b_from, _vox_floor(bd, b, p))
-        _hand_voice(A, bd, vmA, vmB, p.a_vox_end, b_from)
+        _hand_voice(A, bd, vmA, vmB, a_end, b_from)
         return bd, t_L - F, t_L
 
     if tech in ("spinback", "brake"):

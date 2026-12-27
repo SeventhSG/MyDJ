@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The MyDJ mark (app/src/lib/ui/Logo.svelte), inside the safe zone of an adaptive icon. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
+    <group android:scaleX="0.25" android:scaleY="0.25" android:translateX="22" android:translateY="22">
+        <path android:fillColor="#FFFF6A2B" android:fillType="evenOdd"
+            android:pathData="M170.27,30.79A106,106 0 1,0 191.05,42.79L162.39,92.43L141.61,80.43ZM128,110a18,18 0 1,0 0,36a18,18 0 1,0 0,-36z" />
+    </group>
+</vector>

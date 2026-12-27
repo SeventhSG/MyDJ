@@ -1,6 +1,7 @@
 <script lang="ts">
   // Announcements: write something, then say it now or pick when it plays. Scheduled ones are
   // listed with when they play next; song intros name the next song between songs.
+  import { OWN_VOICE } from "../platform";
   import { app } from "../state.svelte";
   import { TOKENS, describe, today, type AnnounceWhen, type Announcement } from "../announce.svelte";
   import { voiceShort } from "../voices";
@@ -44,7 +45,7 @@
 
   const voice = $derived(
     app.settings.ttsProvider === "edge" ? voiceShort(app.settings.ttsVoiceEdge)
-      : app.settings.ttsProvider === "windows" ? "Windows voice"
+      : app.settings.ttsProvider === "windows" ? OWN_VOICE
       : app.settings.ttsVoice || "the provider's default voice",
   );
   const list = $derived(app.settings.announcements);

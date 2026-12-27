@@ -1,5 +1,4 @@
 <script lang="ts">
-  import YouTubeBox from "../ui/YouTubeBox.svelte";
   // The library works like a file explorer: playlists are folders you open, nest, rename and
   // delete. Each playlist can carry a genre; its songs are tagged with it, so MyDJ keeps a genre
   // together in the set and marks a change of genre with a clean move.
@@ -168,12 +167,10 @@
 
   // Phones: the collection tree opens over the songs instead of beside them.
   let browsing = $state(false);
-  let ytOpen = $state(false);
-  /** The download box: in the side column on the PC, on the playlists page on a phone. */
+  const arriving = $derived(app.fetches.filter((x) => !["done", "error", "cancelled"].includes(x.status)).length);
+  /** The Get songs window, set to the folder or playlist on screen. */
   function openYouTube() {
-    ytOpen = true;
-    browsing = true;
-    requestAnimationFrame(() => document.querySelector(".side .yt")?.scrollIntoView({ block: "start", behavior: "smooth" }));
+    app.getSongs = { folder: where.kind === "disk" ? where.dir : undefined, playlist: cur?.id ?? null };
   }
 
   function go(w: Where) {
@@ -412,10 +409,7 @@
       </div>
     </div>
 
-    <details class="group yt" bind:open={ytOpen}>
-      <summary class="silk"><CaretRightIcon size={10} /> Get songs from YouTube</summary>
-      <YouTubeBox folder={where.kind === "disk" ? where.dir : undefined} playlist={cur?.id ?? null} playlistName={cur?.name ?? ""} />
-    </details>
+    <button class="btn yt" onclick={openYouTube}><DownloadSimpleIcon size={15} /> {arriving ? `Getting ${arriving} song${arriving === 1 ? "" : "s"}` : "Get songs from YouTube"}</button>
   </aside>
 
   <div class="main">
@@ -637,10 +631,7 @@
   .chip { height: 18px; padding: 0 6px; font-size: 10px; max-width: 80px; overflow: hidden; text-overflow: ellipsis; }
   .newin { height: 28px; width: 100%; font-size: 13px; }
   .pad { padding: 4px 8px; margin: 0; }
-  .yt { gap: 8px; padding: 10px 12px; border-bottom: 0; }
-  .yt summary { display: flex; align-items: center; gap: 6px; height: 20px; }
-  .yt summary :global(svg) { transition: transform 140ms var(--ease-out); }
-  .yt[open] summary :global(svg) { transform: rotate(90deg); }
+  .yt { margin: 10px 12px; justify-content: center; }
 
   .main { min-width: 0; min-height: 0; display: flex; flex-direction: column; gap: 12px; padding: 16px 20px; }
   .main > .rows, .main > .empty { flex: 1 1 0; }

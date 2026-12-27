@@ -45,7 +45,7 @@ impl Sidecar {
         src: PathBuf,
         on_event: impl Fn(String, Value) + Send + 'static,
     ) -> Result<Arc<Self>, String> {
-        let python = root.join(".venv").join("Scripts").join("python.exe");
+        let python = crate::platform::venv_python(&root);
         if !python.is_file() {
             return Err(format!("The AI engine was not found at {}", root.display()));
         }
@@ -54,6 +54,8 @@ impl Sidecar {
             .current_dir(&root)
             .env("PYTHONPATH", &src)
             .env("PYTHONIOENCODING", "utf-8")
+            // A Mac app is signed as a whole: Python must not write its caches inside it.
+            .envs(cfg!(target_os = "macos").then(|| ("PYTHONPYCACHEPREFIX", root.join("pycache"))))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(engine_log());
@@ -61,7 +63,7 @@ impl Sidecar {
         // the same private Python (yt-dlp and Deno are in the lock), with Deno on PATH.
         let yt = src.parent().map(|e| e.join("YT7th")).filter(|d| d.join("main.py").is_file());
         if let (Some(yt), None) = (yt, std::env::var_os("MYDJ_YT7TH_DIR")) {
-            let scripts = root.join(".venv").join("Scripts");
+            let scripts = crate::platform::venv_bin(&root);
             let path = std::env::var_os("PATH").unwrap_or_default();
             let mut paths = vec![scripts];
             paths.extend(std::env::split_paths(&path));
@@ -69,7 +71,9 @@ impl Sidecar {
                 cmd.env("PATH", joined);
             }
             let plain = |p: &std::path::Path| p.display().to_string().trim_start_matches(r"\\?\").to_string();
-            cmd.env("YT7TH_ENGINE_CMD", format!("{} {} --serve", plain(&python), plain(&yt.join("main.py"))));
+            // Off Windows the command is split like a shell does, and "Application Support" has a space.
+            let q = if cfg!(windows) { "" } else { "'" };
+            cmd.env("YT7TH_ENGINE_CMD", format!("{q}{}{q} {q}{}{q} --serve", plain(&python), plain(&yt.join("main.py"))));
             cmd.env("MYDJ_YT7TH_DIR", yt);
         }
         #[cfg(windows)]

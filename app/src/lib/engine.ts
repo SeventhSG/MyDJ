@@ -5,6 +5,8 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
 export type EnergyPoint = [position: number, energy: number];
 
+export type YtSong = { id: string; title: string; channel: string };
+export type YtList = { title: string; by: string; songs: (YtResult & { name: string })[]; hidden: number; more: boolean };
 export type YtResult = { id: string; title: string; channel: string; duration?: number | null; url: string; thumb?: string | null };
 
 export type Track = {
@@ -85,6 +87,12 @@ export type AddonsState = {
 /** A call from an addon, for the UI to carry out and answer. */
 export type AddonCall = { id: number; addon: string; name: string; action: string; args: Record<string, unknown> };
 
+/** One transition, cut for a video: the sound levels per frame and what the picture needs. */
+export type ClipData = {
+  id: string; t0: number; seconds: number; fps: number; drop: number; frames: number; levels: string;
+  decks: DeckPlan[]; transition: { a: number; b: number; start: number; end: number; move: string }; folder: string;
+};
+
 export const addons = {
   state: () => invoke<AddonsState>("addons_state"),
   enable: (id: string, on: boolean) => invoke<void>("addon_enable", { id, on }),
@@ -136,9 +144,16 @@ export const engine = {
   fx: (o: { filter?: number; echo?: boolean; echoS?: number; rollS?: number; scratchBeat?: number; scratchStyle?: number; speed?: number; eq?: [number, number, number] }) =>
     invoke<void>("fx_set", { filter: o.filter, echo: o.echo, echoS: o.echoS, rollS: o.rollS, scratchBeat: o.scratchBeat, scratchStyle: o.scratchStyle, speed: o.speed, eq: o.eq }),
   searchYouTube: (query: string, n = 6) => ai<{ results: YtResult[] }>("youtube.search", { query, n }),
-  fetch: (queries: string[], to?: string, batch?: string) => ai<{ files: string[]; folder: string }>("fetch", { queries, to, batch }),
+  listYouTube: (url: string) => ai<YtList>("youtube.list", { url }),
+  fetch: (queries: string[], songs: YtSong[], to?: string, sub?: string, batch?: string) =>
+    ai<{ files: string[]; folder: string }>("fetch", { queries, songs, to, sub, batch }),
+  fetchCancel: (batch: string, i?: number) => ai<unknown>("fetch.cancel", { batch, i }),
   playFrom: (t: number, scratch?: boolean) => invoke<void>("play_from", { t, scratch }),
   fine: (want: { index: number; key: string }[]) => ai<{ fine: Record<string, number[][]> }>("set.fine", { want }),
+  clipMake: (i: number, a: string, b: string) => ai<ClipData>("clip.make", { i, a, b }),
+  clipWrite: (id: string, at: number, data: string) => ai<{ size: number }>("clip.write", { id, at, data }),
+  clipFinish: (id: string, name: string, folder?: string) => ai<{ file: string; size: number }>("clip.finish", { id, name, folder }),
+  clipDrop: (id: string) => ai<unknown>("clip.drop", { id }),
   state: () => ai<{ timeline: Timeline | null; streaming: boolean; mood: string; ready: number[] }>("set.state"),
   playerState: () => invoke<{ playing: boolean; t: number; speed?: number; targetSpeed?: number }>("player_state"),
   ttsKeySet: (provider: string, key: string) => invoke<void>("tts_key_set", { provider, key }),
@@ -146,6 +161,7 @@ export const engine = {
   ttsKeyClear: (provider: string) => invoke<void>("tts_key_clear", { provider }),
   stop: () => invoke<void>("stop"),
   pause: (paused: boolean) => invoke<void>("pause", { paused }),
+  eq: (on: boolean, gains: number[]) => invoke<void>("eq_set", { on, gains }),
   volume: (volume: number) => invoke<void>("set_volume", { volume }),
   bands: () => invoke<number[]>("player_bands"),
   devices: () => invoke<Device[]>("audio_devices"),
@@ -211,9 +227,16 @@ export const remote = {
   enable: (on: boolean) => invoke<RemoteInfo>("remote_enable", { on }),
   newKey: () => invoke<RemoteInfo>("remote_new_key"),
   pushSettings: (settings: unknown) => invoke<void>("remote_settings_push", { settings }),
+  /** On a phone: the PC's settings as they are now. */
+  settings: () => invoke<Record<string, unknown> | null>("remote_settings"),
   pcSpeakers: (on: boolean) => invoke<void>("remote_pc_speakers", { on }),
   pairCode: () => invoke<{ code: string; seconds: number }>("remote_pair_code"),
 };
+
+/** On the PC: a phone in Remote mode moved this PC's volume. */
+export function onRemoteVolume(cb: (v: number) => void): Promise<UnlistenFn> {
+  return listen<number>("remote://volume", (e) => cb(e.payload));
+}
 
 export function onRemoteChanged(cb: (s: { listening: boolean; pcMuted: boolean; phones?: number }) => void): Promise<UnlistenFn> {
   return listen<{ listening: boolean; pcMuted: boolean; phones?: number }>("remote://changed", (e) => cb(e.payload));

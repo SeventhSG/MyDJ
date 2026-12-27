@@ -1,5 +1,7 @@
 <script lang="ts">
   import Creativity from "../ui/Creativity.svelte";
+  import Equalizer from "../ui/Equalizer.svelte";
+  import { isMac, KEY_STORE, OWN_VOICE } from "../platform";
   import { app } from "../state.svelte";
   import { engine } from "../engine";
   import { THEMES } from "../themes";
@@ -8,9 +10,10 @@
   import type { EdgeVoice } from "../engine";
   import { languages, voiceLabel, voiceParts, voicePlace } from "../voices";
   import { checkUpdate, currentVersion } from "../update";
+  import { open as pickFolder } from "@tauri-apps/plugin-dialog";
   import { openUrl } from "@tauri-apps/plugin-opener";
   import PhoneSettings from "../ui/PhoneSettings.svelte";
-  import { onPhone } from "../phone.svelte";
+  import { onPhone, phone } from "../phone.svelte";
 
   const ISSUES = "https://github.com/SeventhSG/MyDJ/issues/new";
   let version = $state("");
@@ -37,8 +40,8 @@
   }
 
   const PROVIDERS: { id: TtsProvider; name: string; note: string; key: boolean }[] = [
-    { id: "edge", name: "Microsoft online voices (free)", note: "Natural voices in about 75 languages. Needs internet; offline, text in Latin letters falls back to the Windows voice.", key: false },
-    { id: "windows", name: "Windows voice (offline)", note: "Always works, no internet. English only on most PCs: it cannot read Cyrillic.", key: false },
+    { id: "edge", name: "Microsoft online voices (free)", note: `Natural voices in about 75 languages. Needs internet; offline, text in Latin letters falls back to the ${OWN_VOICE}.`, key: false },
+    { id: "windows", name: `${OWN_VOICE} (offline)`, note: isMac ? "Always works, no internet." : "Always works, no internet. English only on most PCs: it cannot read Cyrillic.", key: false },
     { id: "openai", name: "OpenAI speech API", note: "Your own OpenAI API key. Billed by OpenAI.", key: true },
     { id: "elevenlabs", name: "ElevenLabs", note: "Not wired yet: the Microsoft online voices speak for now.", key: true },
     { id: "azure", name: "Azure Speech", note: "Not wired yet: the Microsoft online voices speak for now.", key: true },
@@ -107,7 +110,7 @@
     try {
       await engine.ttsKeySet(app.settings.ttsProvider, keyInput);
       keyInput = "";
-      app.toast("Key saved to Windows Credential Manager");
+      app.toast(`Key saved to ${KEY_STORE}`);
     } catch (e) {
       app.toast(String(e), "error");
     }
@@ -137,15 +140,26 @@
     for (const g of scroller.querySelectorAll<HTMLElement>(".group[id]")) if (g.getBoundingClientRect().top <= top) cur = g.id;
     here = cur;
   }
+  async function clipFolder() {
+    const dir = await pickFolder({ directory: true, multiple: false, title: "Where should the videos go?", defaultPath: app.settings.clips.folder || undefined }).catch(() => null);
+    if (typeof dir === "string") { app.settings.clips.folder = dir; app.save(); }
+  }
+
+  import PhoneSound from "$lib/ui/PhoneSound.svelte";
+  import PhonePair from "$lib/ui/PhonePair.svelte";
+  import { haptics } from "$lib/phoneNative.svelte";
+  import { tour } from "$lib/phoneTour.svelte";
 </script>
 
 <section class="prefs settings" bind:this={scroller} onscroll={spy}>
   <aside class="pnav" aria-label="Settings sections">
       <button class="pn" class:on={here === "set-audio-output"} onclick={() => jump("set-audio-output")}>Audio output</button>
+      {#if !onPhone}<button class="pn" class:on={here === "set-equalizer"} onclick={() => jump("set-equalizer")}>Equalizer</button>{/if}
       {#if !onPhone}<button class="pn" class:on={here === "set-phone"} onclick={() => jump("set-phone")}>Phone</button>{/if}
       <button class="pn" class:on={here === "set-theme"} onclick={() => jump("set-theme")}>Theme</button>
       <button class="pn" class:on={here === "set-sets"} onclick={() => jump("set-sets")}>Sets</button>
       <button class="pn" class:on={here === "set-visuals"} onclick={() => jump("set-visuals")}>Visuals</button>
+      {#if !onPhone}<button class="pn" class:on={here === "set-clips"} onclick={() => jump("set-clips")}>Transition videos</button>{/if}
       <button class="pn" class:on={here === "set-announcements"} onclick={() => jump("set-announcements")}>Announcements</button>
       <button class="pn" class:on={here === "set-non-commercial-use"} onclick={() => jump("set-non-commercial-use")}>Non-commercial use</button>
       <button class="pn" class:on={here === "set-ai-engine"} onclick={() => jump("set-ai-engine")}>AI engine</button>
@@ -154,9 +168,32 @@
   <div class="prefs-in">
   <h1 class="h1">Settings</h1>
 
+  {#if onPhone}
+    <PhoneSound />
+    <div class="group">
+      <div class="gh"><h2 class="h2">Your PC</h2><p class="muted">{phone.status === "live" ? "Connected." : "Not connected right now."} To use another PC, press Pair a phone there, in Settings, Phone, and type the code.</p></div>
+      <div class="ctl"><PhonePair onpaired={() => app.toast("Paired with your PC")} /></div>
+    </div>
+    {#if haptics.here}
+      <div class="group">
+        <div class="gh"><h2 class="h2">Haptic feedback</h2><p class="muted">Small vibrations when you tap or drag. If you feel nothing, turn on touch feedback in Android's sound and vibration settings.</p></div>
+        <div class="ctl"><label class="switch">
+          <input type="checkbox" checked={haptics.on} onchange={(e) => haptics.set((e.currentTarget as HTMLInputElement).checked)} />
+          <span class="tg"></span><span>Vibrate on touch</span>
+        </label></div>
+      </div>
+    {/if}
+  {/if}
   <div class="group" id="set-audio-output">
     <div class="gh"><h2 class="h2">Audio output</h2><p class="muted">{onPhone ? "How loud the mix plays on this phone." : "Where the mix plays. Pick the speakers, the mixer, or the Bluetooth box."}</p></div>
     <div class="ctl">
+      {#if onPhone}
+        <label class="switch">
+          <input type="checkbox" checked={phone.saver} onchange={(e) => phone.setSaver((e.currentTarget as HTMLInputElement).checked)} />
+          <span class="tg"></span>
+          <span>Use less data, with a little less detail in the sound</span>
+        </label>
+      {/if}
       {#if !onPhone}
       <div class="inline">
         <select class="input sel" value={app.settings.device ?? ""} onchange={(e) => app.setDevice((e.currentTarget as HTMLSelectElement).value || null)}>
@@ -167,7 +204,7 @@
       </div>
       {/if}
       <label class="range">
-        <span class="label">Master</span>
+        <span class="label">{onPhone ? "Volume" : "Master"}</span>
         <input type="range" min="0" max="1" step="0.01" value={app.settings.volume} oninput={(e) => app.setVolume(+(e.currentTarget as HTMLInputElement).value)} />
         <span class="mono muted">{Math.round(app.settings.volume * 100)}</span>
       </label>
@@ -175,6 +212,10 @@
   </div>
 
   {#if !onPhone}
+  <div class="group" id="set-equalizer">
+    <div class="gh"><h2 class="h2">Equalizer</h2><p class="muted">Shape the sound for your speakers or headphones. The mix itself does not change.</p></div>
+    <div class="ctl"><Equalizer /></div>
+  </div>
   <div class="group" id="set-phone">
     <div class="gh"><h2 class="h2">Phone</h2><p class="muted">Use MyDJ on your phone, at home or away. This PC still does the mixing; the music plays on the phone.</p></div>
     <PhoneSettings />
@@ -214,7 +255,7 @@
             <span class="tg"></span><span>New Year countdown</span>
           </label>
         </div>
-        <p class="small muted">Lights along the top bar. Snow stops on the deck while a set plays. From 26 December the top bar counts down to midnight, and at midnight confetti falls for a few seconds without getting in the way of the decks. With light visuals or reduced motion, nothing moves.</p>
+        <p class="small muted">{#if onPhone}Snow falls and piles up. Tap a tab at the bottom to knock some off. The snowman dances to the beat while a set plays. With light visuals or reduced motion, nothing moves.{:else}Lights along the top bar. Snow stops on the deck while a set plays. From 26 December the top bar counts down to midnight, and at midnight confetti falls for a few seconds without getting in the way of the decks. With light visuals or reduced motion, nothing moves.{/if}</p>
       {/if}
     </div>
   </div>
@@ -263,10 +304,23 @@
     </div>
   </div>
 
+  {#if !onPhone}
+    <div class="group" id="set-clips">
+      <div class="gh"><h2 class="h2">Transition videos</h2><p class="muted">Where the videos you make from the deck are saved.</p></div>
+      <div class="ctl">
+        <div class="row" style="align-items: center">
+          <span class="clipdir">{app.settings.clips.folder || `MyDJ, in your ${isMac ? "Movies" : "Videos"} folder`}</span>
+          <button class="btn" onclick={clipFolder}>Choose folder</button>
+          {#if app.settings.clips.folder}<button class="btn ghost" onclick={() => { app.settings.clips.folder = ""; app.save(); }}>Use the default</button>{/if}
+        </div>
+      </div>
+    </div>
+  {/if}
+
   <div class="group" id="set-announcements">
     <div class="gh">
       <h2 class="h2">Announcements</h2>
-      <p class="muted">The voice that speaks announcements and song intros. Paid voice APIs need your own key, which stays in Windows Credential Manager on this PC.</p>
+      <p class="muted">The voice that speaks announcements and song intros. Paid voice APIs need your own key, which stays in {KEY_STORE} on this computer.</p>
       <button class="btn ghost open" onclick={() => (app.view = "announce")}>Open announcements</button>
     </div>
     <div class="ctl">
@@ -384,6 +438,7 @@
           <button class="btn" disabled={checking} onclick={checkNow}>{checking ? "Checking" : "Check for updates"}</button>
         {/if}
         <button class="btn ghost" onclick={report}>Report a problem</button>
+        {#if onPhone}<button class="btn ghost" onclick={() => (tour.open = true)}>Show the get started cards</button>{/if}
       </div>
       {#if updMsg}<p class="small muted">{updMsg}</p>{/if}
       <label class="switch">

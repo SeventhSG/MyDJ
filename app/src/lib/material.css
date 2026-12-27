@@ -1,0 +1,95 @@
+/* The phone app's look: Material 3 shapes, sizes and tonal surfaces, hand written on MyDJ's own
+   themes (not Google's package). html.phone carries the colours; html.phone restyles the shared
+   controls.
+   One shape rule: buttons and chips are pills, fields 16px, containers 24px, sheets 28px. */
+html.phone body {
+  --s1: color-mix(in oklab, var(--bg) 95%, var(--text));
+  --s2: color-mix(in oklab, var(--bg) 91%, var(--text));
+  --s3: color-mix(in oklab, var(--bg) 85%, var(--text));
+  --tonal: color-mix(in oklab, var(--accent) 24%, var(--bg));
+  --on-tonal: color-mix(in oklab, var(--accent) 30%, var(--text));
+  --outline: color-mix(in oklab, var(--bg) 72%, var(--text));
+  -webkit-tap-highlight-color: transparent;
+}
+html.phone ::-webkit-scrollbar { width: 0; height: 0; }
+html.phone body { --panel: var(--s1); --raise: var(--s3); --well: var(--s2); --radius: 24px; --radius-sm: 16px; font-size: 14px; }
+
+html.phone .h1 { font-size: 24px; }
+html.phone .h2, html.phone .prefs .gh .h2 { font-size: 16px; }
+html.phone .label, html.phone .prefs .small, html.phone .prefs .gh p { font-size: 13px; }
+html.phone .silk { font: 600 13px/1.4 var(--sans); letter-spacing: 0; text-transform: none; color: var(--text-2); }
+html.phone .muted { color: var(--text-2); }
+
+html.phone .btn { height: 44px; padding: 0 20px; border: 0; border-radius: 22px; background: var(--s3); color: var(--text); font-size: 14px; font-weight: 600; }
+html.phone .btn.primary { background: var(--accent); color: var(--accent-ink); }
+html.phone .btn.ghost { background: transparent; color: var(--on-tonal); padding: 0 14px; }
+html.phone .btn.sm { height: 38px; padding: 0 14px; font-size: 13px; }
+html.phone .btn.danger { color: var(--danger); }
+html.phone .btn:active:not(:disabled) { transform: scale(0.97); }
+html.phone .iconbtn { width: 44px; height: 44px; border-radius: 50%; border: 0; color: var(--text-2); }
+
+html.phone .input { height: 52px; padding: 0 16px; border: 2px solid transparent; border-radius: 16px; background: var(--s2); font-size: 16px; }
+html.phone .input:focus { border-color: var(--accent); }
+html.phone .input::placeholder { color: var(--text-2); }
+html.phone textarea.input { height: auto; padding: 14px 16px; }
+
+html.phone .seg { padding: 4px; gap: 4px; border-radius: 24px; background: var(--s2); box-shadow: none; }
+html.phone .seg > button { height: 40px; padding: 0 16px; border-radius: 20px; font-size: 14px; color: var(--text-2); }
+html.phone .seg > button.on, html.phone .seg > button[aria-pressed="true"], html.phone .seg > button[aria-checked="true"] { background: var(--tonal); color: var(--on-tonal); box-shadow: none; font-weight: 600; }
+
+html.phone label.switch { width: 100%; min-height: 48px; flex-direction: row-reverse; justify-content: space-between; gap: 16px; font-size: 15px; color: var(--text); }
+html.phone .tg { width: 52px; height: 32px; border-radius: 16px; background: var(--s3); box-shadow: inset 0 0 0 2px var(--outline); }
+html.phone .tg::after { top: 8px; left: 8px; width: 16px; height: 16px; background: var(--outline); }
+html.phone .switch > input:checked + .tg::after, html.phone [aria-pressed="true"] > .tg::after { transform: translateX(20px) scale(1.5); }
+
+/* Slider: a thick rounded track with a bar for a handle and a gap around it. The handle's border
+   image paints the track, so the filled part needs no script. The clear border is touch area. */
+html.phone .mslider, html.phone input[type="range"]:not(.seekin) { box-sizing: border-box; width: 100%; height: 48px; border: 12px solid transparent; border-width: 12px 0; border-radius: 12px / 24px; overflow: hidden; background: none; }
+html.phone .mslider::-webkit-slider-runnable-track, html.phone input[type="range"]:not(.seekin)::-webkit-slider-runnable-track { height: 24px; background: none; box-shadow: none; }
+html.phone .mslider::-webkit-slider-thumb, html.phone input[type="range"]:not(.seekin)::-webkit-slider-thumb {
+  width: 5px; height: 24px; margin: 0; border: 0; border-radius: 3px; background: var(--text); box-shadow: none;
+  border-image: linear-gradient(90deg, var(--accent) 50%, var(--s3) 0) 0 1 / 0 100vw / 0 calc(100vw + 5px);
+}
+html.phone input[type="checkbox"]:not(.switch > input) { width: 20px; height: 20px; border-radius: 4px; border-width: 2px; }
+
+/* Settings and Announce: the page title is in the app bar. */
+html.phone .prefs-in { padding: 4px 16px 24px; gap: 12px; }
+html.phone .prefs-in > .h1 { display: none; }
+html.phone .prefs .group { padding: 20px; border: 0; }
+html.phone .prefs .link { font-size: 14px; min-height: 44px; }
+
+/* Dialogs come up from the bottom edge. */
+html.phone .scrim { place-items: end stretch; padding: 0; z-index: 90; }
+html.phone .scrim .dlg { width: 100%; max-height: 92dvh; border: 0; border-radius: 28px 28px 0 0; background: var(--s1); box-shadow: none; padding: 0 20px 20px; }
+html.phone .scrim .dlg header { height: 64px; border: 0; background: var(--s1); }
+html.phone .scrim .dlg .persona .name { font-size: 18px; }
+html.phone .scrim .dlg .x { width: 44px; height: 44px; border-radius: 50%; }
+html.phone .scrim .dlg footer { border: 0; background: var(--s1); }
+html.phone .scrim .dlg .opt { border-color: transparent; background: var(--s2); padding-block: 16px; }
+html.phone .scrim .dlg .opt.on { background: var(--tonal); border-color: transparent; }
+html.phone .scrim .dlg .choice { border-radius: 24px; padding: 4px; }
+html.phone .scrim .dlg .choice button { border-radius: 20px; }
+html.phone .scrim .dlg .choice [aria-pressed="true"] { background: var(--tonal); color: var(--on-tonal); }
+html.phone .scrim .dlg .small { font-size: 13px; line-height: 1.45; }
+
+/* Announce: its title is in the app bar, and its panels are plain tonal containers. */
+html.phone .ann { padding: 0 16px 24px; gap: 16px; }
+html.phone .ann .head > .h1 { display: none; }
+html.phone .ann .head p { margin: 0 8px; }
+html.phone .ann .voice { min-height: 60px; padding: 8px 20px; border: 0; border-radius: 24px; background: var(--s1); font-size: 15px; }
+html.phone .ann .voice .chg { color: var(--on-tonal); font-size: 14px; font-weight: 600; }
+html.phone .panel { border: 0; }
+html.phone .phead { height: 60px; padding: 0 20px; border: 0; }
+html.phone .phead .ptitle { font-size: 18px; color: var(--text); }
+html.phone .phead label.switch { width: auto; }
+html.phone .phead label.switch > span:last-child { display: none; }
+html.phone .pbody { padding: 0 20px 20px; }
+html.phone .ann .empty, html.phone .ann .small { font-size: 14px; }
+html.phone .tokens button.chip { height: 36px; margin: 0; padding: 0 14px; border-radius: 18px; background: none; box-shadow: inset 0 0 0 1px var(--outline); color: var(--text); font-size: 13px; }
+html.phone .tokens .label { width: 100%; }
+html.phone .ann .icon { width: 44px; height: 44px; border: 0; border-radius: 50%; }
+
+/* The theme swatches keep a tighter corner than the container they sit in. */
+html.phone .theme { border-radius: 16px; }
+html.phone .theme .sw { border-radius: 10px; }
+html.phone .ann .voice .v { text-align: left; }

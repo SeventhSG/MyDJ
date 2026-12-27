@@ -44,16 +44,29 @@ class Tap {
 
   async track(): Promise<MediaStreamTrack> {
     if (!this.ctx) {
-      this.ctx = new AudioContext({ sampleRate: 48000, latencyHint: "interactive" });
-      await this.ctx.audioWorklet.addModule("/phone-tap.js");
-      this.node = new AudioWorkletNode(this.ctx, "mydj-tap", { numberOfInputs: 0, outputChannelCount: [2] });
-      this.dest = this.ctx.createMediaStreamDestination();
-      this.dest.channelCount = 2;
-      this.node.connect(this.dest);
-      this.node.port.onmessage = (e) => { this.diag = e.data; };
+      // Kept only once it is whole: a failed load must not block every phone after it.
+      this.making ??= this.make().finally(() => { this.making = null; });
+      await this.making;
     }
-    if (this.ctx.state !== "running") await this.ctx.resume().catch(() => {});
+    if (this.ctx!.state !== "running") await this.ctx!.resume().catch(() => {});
     return this.dest!.stream.getAudioTracks()[0];
+  }
+
+  private making: Promise<void> | null = null;
+  private async make() {
+    const ctx = new AudioContext({ sampleRate: 48000, latencyHint: "interactive" });
+    try {
+      await ctx.audioWorklet.addModule("/phone-tap.js");
+    } catch (e) {
+      void ctx.close();
+      throw e;
+    }
+    this.node = new AudioWorkletNode(ctx, "mydj-tap", { numberOfInputs: 0, outputChannelCount: [2] });
+    this.dest = ctx.createMediaStreamDestination();
+    this.dest.channelCount = 2;
+    this.node.connect(this.dest);
+    this.node.port.onmessage = (e) => { this.diag = e.data; };
+    this.ctx = ctx;
   }
 
   /** Listen to the engine's mix while any phone listens. */
@@ -73,7 +86,7 @@ class Tap {
     ws.onmessage = (e) => {
       if (typeof e.data === "string") {
         const m = JSON.parse(e.data);
-        if (m.t === "auth" && m.ok) ws.send(JSON.stringify({ t: "listen", on: true, saver: false, pcOff: true }));
+        if (m.t === "auth" && m.ok) ws.send(JSON.stringify({ t: "listen", on: true, saver: false, pcOff: false }));
         return;
       }
       const buf = e.data as ArrayBuffer;

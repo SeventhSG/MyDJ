@@ -18,6 +18,8 @@ import importlib.util
 import json
 import os
 import re
+import shutil
+import subprocess
 import time
 import urllib.parse
 import urllib.request
@@ -68,8 +70,24 @@ def _client_module():
     return mod
 
 
+def _ffmpeg_on_path() -> None:
+    """The downloader looks for a program named ffmpeg. A Mac has none, so MyDJ's own copy, which
+    has its version in the name, is linked under that name."""
+    if shutil.which("ffmpeg"):
+        return
+    from .audio import _ffmpeg
+
+    link = settings_path().parent / "bin" / "ffmpeg"
+    link.parent.mkdir(parents=True, exist_ok=True)
+    link.unlink(missing_ok=True)
+    link.symlink_to(_ffmpeg())
+    os.environ["PATH"] = f"{link.parent}{os.pathsep}{os.environ.get('PATH', '')}"
+
+
 def _ensure_launcher() -> None:
     """In a source checkout there is no bundled engine binary: run YT7th's main.py --serve."""
+    if os.name != "nt":
+        _ffmpeg_on_path()
     if os.getenv("YT7TH_ENGINE_CMD"):
         return
     root = yt7th_dir()
@@ -176,6 +194,143 @@ def search(query: str, n: int = 6) -> list[dict]:
     return out
 
 
+LIST_MAX = 1000          # songs read from one playlist
+MIX_MAX = 100            # an endless radio mix stops here
+_YT_HOSTS = ("youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com", "youtu.be")
+_VIDEO_ID = re.compile(r"[\w-]{11}")
+_NOISE = re.compile(r"\s*[\[(](?:the\s+)?(?:official|lyrics?|audio|visuali[sz]er|m/?v|hd|hq|4k|video)"
+                    r"(?:[\s/&-]+(?:official|music|lyrics?|video|audio|visuali[sz]er|m/?v|clip|hd|hq|4k))*[\])]", re.I)
+
+
+def list_link(url: str) -> tuple[str, int] | None:
+    """The address to read a YouTube playlist, album or channel from, and how many songs to read at
+    most. None for anything else. The address is built here: only ids are taken from the link."""
+    try:
+        u = urllib.parse.urlsplit(str(url).strip())
+        host = (u.hostname or "").lower()
+    except ValueError:
+        return None
+    if u.scheme not in ("http", "https") or host not in _YT_HOSTS:
+        return None
+    q = urllib.parse.parse_qs(u.query)
+    lid, vid = (q.get("list") or [""])[0], (q.get("v") or [""])[0]
+    if host == "youtu.be":
+        vid = u.path.strip("/")
+    site = "https://music.youtube.com" if host == "music.youtube.com" else "https://www.youtube.com"
+    if re.fullmatch(r"[\w-]{2,100}", lid):
+        if lid.startswith("RD") and not lid.startswith("RDCLAK"):      # a radio mix grows from one song
+            return (f"https://www.youtube.com/watch?v={vid}&list={lid}", MIX_MAX) if _VIDEO_ID.fullmatch(vid) else None
+        return f"{site}/playlist?list={lid}", LIST_MAX
+    m = re.match(r"/browse/([\w-]{4,100})/?$", u.path)
+    if m and host == "music.youtube.com":
+        return f"{site}/browse/{m.group(1)}", LIST_MAX
+    m = re.match(r"/(@[\w.%-]{1,100}|channel/[\w-]{4,60}|c/[\w.%-]{1,100}|user/[\w.%-]{1,100})(?:/|$)", u.path)
+    if m:
+        return f"https://www.youtube.com/{m.group(1)}/videos", LIST_MAX
+    return None
+
+
+def song_name(title: str, artist: str) -> str:
+    """'Artist - Song' for a file name: YouTube Music titles leave the artist out."""
+    title = _NOISE.sub("", title).strip(" -|") or title.strip()
+    if not artist or " - " in title or "\u2013" in title or artist.lower() in title.lower():
+        return title
+    return f"{artist} - {title}"
+
+
+def playlist(url: str) -> dict:
+    """What is in a YouTube or YouTube Music playlist, album or channel, to pick songs from.
+    Names and lengths only, nothing is downloaded."""
+    import yt_dlp
+
+    found = list_link(url)
+    if found is None:
+        raise RuntimeError("That is not a YouTube playlist, album or channel link.")
+    target, most = found
+    opts = {"quiet": True, "no_warnings": True, "extract_flat": "in_playlist", "skip_download": True,
+            "socket_timeout": 20, "playlistend": most}
+    try:
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(target, download=False) or {}
+            entries = list(info.get("entries") or [])
+    except yt_dlp.utils.DownloadError as e:
+        low = str(e).lower()
+        if any(w in low for w in ("private", "does not exist", "unviewable", "sign in", "not found", "404")):
+            raise RuntimeError("YouTube does not show this playlist. If it is yours, set it to Unlisted or Public "
+                               "and try again.") from None
+        raise RuntimeError("YouTube did not answer. Check the connection and try again.") from None
+    songs, seen, hidden = [], set(), 0
+    for e in entries:
+        vid, title = str((e or {}).get("id") or ""), str((e or {}).get("title") or "").strip()
+        if not _VIDEO_ID.fullmatch(vid) or title.lower() in ("", "[private video]", "[deleted video]"):
+            hidden += 1
+            continue
+        if vid in seen:
+            continue
+        seen.add(vid)
+        artist = re.sub(r"\s+-\s+Topic$", "", str(e.get("channel") or e.get("uploader") or "")).strip()
+        songs.append({"id": vid, "title": title, "channel": artist, "name": song_name(title, artist),
+                      "duration": e.get("duration"), "url": f"https://www.youtube.com/watch?v={vid}",
+                      "thumb": f"https://i.ytimg.com/vi/{vid}/mqdefault.jpg"})
+    title = re.sub(r"^Album - ", "", str(info.get("title") or "Playlist"))
+    return {"title": title, "by": info.get("channel") or info.get("uploader") or "", "songs": songs, "hidden": hidden,
+            "more": len(entries) >= most}
+
+
+def safe_name(name: str, most: int = 140) -> str:
+    """A name every file system takes, never a path."""
+    name = re.sub(r'[<>:"/\\|?*\x00-\x1f\x7f]+', " ", str(name))
+    name = " ".join(name.split())[:most].strip(" .")
+    if re.fullmatch(r"(?i)(con|prn|aux|nul|com\d|lpt\d)(\..*)?", name):
+        name = "_" + name
+    return name or "Song"
+
+
+def _shelve(src: Path, library: Path, name: str, tags: dict | None) -> Path:
+    """Move a finished download into the library in one step, so a scan never sees half a file.
+    The same song again takes the place it has; another song of the same name gets its own."""
+    part = library / f".{os.getpid()}-{time.time_ns()}.part"
+    try:
+        made = False
+        if tags:
+            from .audio import _ffmpeg
+
+            cmd = [_ffmpeg(), "-nostdin", "-y", "-loglevel", "error", "-i", str(src), "-map", "0", "-c", "copy",
+                   "-id3v2_version", "3", *(x for k, v in tags.items() if v for x in ("-metadata", f"{k}={v}")),
+                   "-f", "mp3", str(part)]
+            flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            try:
+                made = subprocess.run(cmd, capture_output=True, timeout=120, creationflags=flags).returncode == 0
+            except (OSError, subprocess.SubprocessError):
+                made = False
+        if not made:
+            shutil.copyfile(src, part)
+        size, stem = part.stat().st_size, safe_name(name)
+        for k in range(1, 100):
+            out = library / f"{stem}{f' ({k})' if k > 1 else ''}{src.suffix.lower()}"
+            if not out.exists():
+                part.replace(out)
+                return out
+            if abs(out.stat().st_size - size) <= 0.02 * size:
+                return out
+        raise RuntimeError("too many songs with that name in the folder")
+    finally:
+        part.unlink(missing_ok=True)
+
+
+_stop: dict[str, set[int] | None] = {}      # batch -> songs to cancel, None for all of them
+
+
+def cancel(batch: str, i: int | None = None) -> None:
+    """Stop a running batch, or one song of it. Songs already there stay."""
+    if batch not in _stop:
+        return
+    if i is None:
+        _stop[batch] = None
+    elif _stop[batch] is not None:
+        _stop[batch].add(int(i))
+
+
 def _connect():
     """One YT7th client for the whole session: starting the engine is the slow part."""
     global _client
@@ -191,82 +346,157 @@ def _connect():
     return ec, _client
 
 
-def fetch(queries, library: Path | None = None, on_status=print, on_item=None, timeout: float = 900.0) -> list[Path]:
-    """Download songs as MP3 into the library: links from almost any site, or song names searched
-    on YouTube. All of them start at once; on_item reports each one as it moves (status, percent,
-    title) and the moment its file is there, so it can join the library and the set right away.
-    Returns every file that arrived."""
+def fetch(queries, library: Path | None = None, on_status=print, on_item=None, timeout: float = 900.0,
+          songs=None, batch: str = "") -> list[Path]:
+    """Download songs as MP3 into the library: links from almost any site, song names searched on
+    YouTube, or songs picked from a list ({id, title, channel}). They run one after another;
+    on_item reports each one as it moves (status, percent, title) and the moment its file is there,
+    so it can join the library and the set right away. Returns every file that arrived."""
     if not noncommercial():
         raise RuntimeError("YouTube downloads need the non-commercial setting on.")
     library = Path(library or default_library())
     library.mkdir(parents=True, exist_ok=True)
-    items = [{"i": i, "query": q, "status": "starting", "percent": 0.0, "title": "", "files": [], "error": ""}
-             for i, q in enumerate(parse_queries(queries))]
+    items = [{"i": 0, "query": q, "status": "starting", "percent": 0.0, "title": "", "files": [], "error": ""}
+             for q in parse_queries(queries or [])]
+    for x in (songs or [])[:LIST_MAX]:
+        vid = str(x.get("id") or "")
+        if not _VIDEO_ID.fullmatch(vid):
+            continue
+        title, artist = str(x.get("title") or "")[:300], str(x.get("channel") or "")[:200]
+        items.append({"i": 0, "query": f"https://www.youtube.com/watch?v={vid}", "status": "starting", "percent": 0.0,
+                      "title": song_name(title, artist), "files": [], "error": "",
+                      "song": {"id": vid, "title": title, "channel": artist}})
+    for i, it in enumerate(items):
+        it["i"] = i
     report = on_item or (lambda it: None)
     for it in items:
         report(dict(it))
     if not items:
         return []
-    on_status(NOTICE)
-    ec, client = _connect()
-    settings = {"audio_only": True, "format": "MP3", "download_dir": str(library), "subtitles": False}
-    jobs: dict[int, dict] = {}
+    batch = batch or f"b{time.time_ns()}"
+    _stop[batch] = set()
+    # Each song lands in a folder of its own first: YouTube titles repeat ("Intro"), and the
+    # library must never see a file that is still being written.
+    work = settings_path().parent / "downloads" / f"{os.getpid()}-{time.time_ns()}"
+    files: list[Path] = []
+    try:
+        on_status(NOTICE)
+        _, client = _connect()
+        _run_batch(items, client, library, work, batch, report, timeout, files)
+    finally:
+        _stop.pop(batch, None)
+        shutil.rmtree(work, ignore_errors=True)
+    done = sum(1 for it in items if it["status"] == "done")
+    on_status(f"{done} of {len(items)} downloaded")
+    return files
+
+
+OVER = ("done", "error", "cancelled")
+
+
+def _run_batch(items, client, library: Path, work: Path, batch: str, report, timeout: float, files: list[Path]) -> None:
+    jobs: dict[int, str] = {}
+    begun: dict[int, float] = {}       # when a song left the queue: waiting behind others is no failure
+    tries = {it["i"]: 1 for it in items}
 
     def submit(it):
-        try:
-            url, name = _target(it["query"])
-            it["title"] = name if name != it["query"] else ""
-            it["url"] = url
-            jobs[it["i"]] = client.submit(url, settings)
-            it["status"], it["started"] = "queued", time.time()
-        except Exception as e:  # noqa: BLE001 - one bad line must not stop the rest
-            it["status"], it["error"] = "error", str(e)
-        report(dict(it))
+        client_dir = work / str(it["i"])
+        jobs[it["i"]] = client.submit(it["url"], {"audio_only": True, "format": "MP3", "download_dir": str(client_dir),
+                                                  "subtitles": False})["id"]
+        begun.pop(it["i"], None)
+
+    def stopped(it) -> bool:
+        st = _stop.get(batch, set())
+        return st is None or it["i"] in st
+
+    def drop(it):
+        if it["i"] in jobs:
+            try:
+                client.cancel(jobs[it["i"]])
+            except Exception:  # noqa: BLE001 - it is over for us either way
+                pass
 
     for it in items:
-        submit(it)
-    files: list[Path] = []
-    attempts = {it["i"]: 1 for it in items}
-    while any(it["status"] not in ("done", "error", "cancelled") for it in items):
-        time.sleep(0.7)
-        for it in items:
-            if it["status"] in ("done", "error", "cancelled") or it["i"] not in jobs:
-                continue
+        if stopped(it):
+            it["status"] = "cancelled"
+        else:
             try:
-                job = client.get_job(jobs[it["i"]]["id"])
-            except Exception as e:  # noqa: BLE001
-                it["status"], it["error"] = "error", f"lost the download engine ({e})"
+                it["url"], name = _target(it["query"])
+                if "song" not in it:
+                    it["title"] = name if name != it["query"] else ""
+                submit(it)
+                it["status"] = "queued"
+            except Exception as e:  # noqa: BLE001 - one bad line must not stop the rest
+                it["status"], it["error"] = "error", str(e)
+        report(dict(it))
+    lost = 0
+    while any(it["status"] not in OVER for it in items):
+        time.sleep(0.7)
+        try:
+            now = {j.get("id"): j for j in client.list_jobs()}
+            lost = 0
+        except Exception as e:  # noqa: BLE001 - one missed answer is no reason to give up
+            lost += 1
+            if lost < 10:
+                continue
+            for it in items:
+                if it["status"] not in OVER:
+                    it["status"], it["error"] = "error", f"lost the download engine ({e})"
+                    report(dict(it))
+            return
+        for it in items:
+            if it["status"] in OVER:
+                continue
+            job = now.get(jobs.get(it["i"]))
+            if stopped(it) and (job or {}).get("status") != "done":     # one just finished is kept
+                drop(it)
+                it["status"], it["error"] = "cancelled", ""
+                report(dict(it))
+                continue
+            if job is None:
+                it["status"], it["error"] = "error", "the download engine lost this song"
                 report(dict(it))
                 continue
             before = (it["status"], round(it["percent"]), it["title"])
             it["percent"] = float(job.get("percent") or 0)
-            it["title"] = job.get("title") or it["title"]
+            if "song" not in it:
+                it["title"] = job.get("title") or it["title"]
             st = job.get("status") or "queued"
             if st == "done":
                 got = [Path(f) for f in (job.get("files") or ([job["filepath"]] if job.get("filepath") else []))]
                 got = [f for f in got if f.is_file()]
-                if got:
-                    it["status"], it["percent"], it["files"] = "done", 100.0, [str(f) for f in got]
-                    files += got
+                try:
+                    song = it.get("song")
+                    kept = [_shelve(f, library, it["title"] if song else f.stem,
+                                    {"title": song["title"], "artist": song["channel"]} if song else None) for f in got]
+                except (OSError, RuntimeError) as e:
+                    it["status"], it["error"] = "error", f"could not save it in the folder ({e})"
                 else:
-                    it["status"], it["error"] = "error", ("nothing on YouTube matches that name" if it.get("url", "").startswith("ytsearch")
-                                                         else "that link had no song to download")
-            elif st in ("error", "cancelled") or time.time() - it.get("started", time.time()) > timeout:
+                    if kept:
+                        it["status"], it["percent"], it["files"] = "done", 100.0, [str(f) for f in kept]
+                        files += kept
+                    else:
+                        it["status"], it["error"] = "error", ("nothing on YouTube matches that name" if it["url"].startswith("ytsearch")
+                                                             else "that link had no song to download")
+                shutil.rmtree(work / str(it["i"]), ignore_errors=True)
+            elif st in ("error", "cancelled") or time.time() - begun.get(it["i"], time.time()) > timeout:
                 err = job.get("error") or ("timed out" if st not in ("error", "cancelled") else st)
+                drop(it)
                 # YouTube now and then refuses a download (HTTP 403) that works a moment later.
-                if st != "cancelled" and attempts[it["i"]] < ATTEMPTS:
-                    attempts[it["i"]] += 1
-                    it["status"], it["error"] = "retrying", f"try {attempts[it['i']]} of {ATTEMPTS}: {err}"
+                if st != "cancelled" and tries[it["i"]] < ATTEMPTS:
+                    tries[it["i"]] += 1
+                    it["status"], it["error"] = "retrying", f"try {tries[it['i']]} of {ATTEMPTS}: {err}"
+                    try:
+                        submit(it)
+                    except Exception as e:  # noqa: BLE001
+                        it["status"], it["error"] = "error", str(e)
                     report(dict(it))
-                    time.sleep(1.5)
-                    jobs[it["i"]] = client.submit(it["url"], settings)
-                    it["started"] = time.time()
                     continue
                 it["status"], it["error"] = ("cancelled" if st == "cancelled" else "error"), str(err)
-            else:
-                it["status"] = "downloading" if st in ("downloading", "running", "processing", "converting") or it["percent"] > 0 else "queued"
-            if (it["status"], round(it["percent"]), it["title"]) != before or it["status"] in ("done", "error", "cancelled"):
+            elif st in ("downloading", "running", "processing", "converting") or it["percent"] > 0:
+                begun.setdefault(it["i"], time.time())
+                it["status"] = "downloading"
+            elif it["status"] != "retrying":
+                it["status"] = "queued"
+            if (it["status"], round(it["percent"]), it["title"]) != before or it["status"] in OVER:
                 report(dict(it))
-    done = sum(1 for it in items if it["status"] == "done")
-    on_status(f"{done} of {len(items)} downloaded")
-    return files

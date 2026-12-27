@@ -213,4 +213,6 @@ def _serve() -> None:
 
 
 if __name__ == "__main__":
+    if os.name != "nt":
+        os.nice(5)       # what BELOW_NORMAL_PRIORITY_CLASS does on Windows
     _serve()

@@ -5,6 +5,7 @@
 // and the mix arrives as an Opus audio track. The PC does all the work. The relay only introduces
 // the two; see lib/link/proto.ts for why it can neither listen in nor pose as either side.
 
+import { sound } from "./phoneSound.svelte";
 import { mockIPC } from "@tauri-apps/api/mocks";
 import { emit } from "@tauri-apps/api/event";
 import { LINK_VERSION, hmac, musicOpus, sendFramed, sign, same, unframer } from "./link/proto";
@@ -17,6 +18,8 @@ const RELAY = "wss://mydj.seventhmc.com";
 const CODE = /^[23456789ABCDEFGHJKMNPQRSTUVWXYZ]{10}$/;
 /** Seconds the PC adds before the mix leaves it (its jitter buffer, phone-tap.js). */
 const PC_SIDE_S = 0.35;
+/** Seconds of sound this phone keeps in hand. */
+const BUFFER_S = 1;
 
 type Pending = { resolve: (v: unknown) => void; reject: (e: unknown) => void };
 type Saved = { pc: string; key: string };
@@ -30,6 +33,16 @@ class PhoneLink {
   status = $state<"pair" | "connecting" | "offline" | "live" | "lost" | "old">("connecting");
   listening = $state(false);
   saver = $state(false);
+  /** listen: the music plays on this phone. remote: it plays on the PC and this phone controls it. */
+  mode = $state<"listen" | "remote">("listen");
+  /** The mode is changing hands: both sides sound for a moment. */
+  switching = $state(false);
+  /** The PC's own volume, for Remote. */
+  pcVolume = $state(0.8);
+  /** What the PC's MyDJ can do for a phone (older versions send nothing). */
+  features: string[] = [];
+  /** A saved deck is playing here: a PC that connects must not start the live set over it. */
+  hold = false;
   pcMuted = $state(false);
   /** Stop was pressed: do not start the music again by ourselves on the next reconnect. */
   private userStopped = false;
@@ -49,10 +62,10 @@ class PhoneLink {
   private dc: RTCDataChannel | null = null;
   private stream: MediaStream | null = null;
   private audio: HTMLAudioElement | null = null;
-  private volume = 0.8;
+  volume = 0.8;
   private nonce = "";
   private secret = "";
-  private mode: "key" | "pair" = "key";
+  private how: "key" | "pair" = "key";
   private lookup = "";
   private nextId = 1;
   private pending = new Map<number, Pending>();
@@ -64,6 +77,11 @@ class PhoneLink {
   private onBack: (() => void) | null = null;
   private booted: (() => void) | null = null;
   private pairDone: ((err: string) => void) | null = null;
+  /** The pairing that worked before a new code was typed: a code that fails must not lose it. */
+  private before: Saved | null = null;
+  private pairTimer: ReturnType<typeof setTimeout> | undefined;
+  /** A typed code is being tried. */
+  pairing = $state(false);
 
   private get relayBase(): string {
     const q = new URLSearchParams(location.search).get("relay");
@@ -86,6 +104,7 @@ class PhoneLink {
     try {
       const p = JSON.parse(localStorage.getItem(PREFS) ?? "{}");
       this.saver = !!p.saver;
+      if (p.mode === "remote") this.mode = "remote";
       if (typeof p.volume === "number") this.volume = p.volume;
     } catch { /* defaults */ }
     try {
@@ -111,13 +130,34 @@ class PhoneLink {
     const r = await fetch(`${base}/api/pair`, { method: "POST", body: JSON.stringify({ lookup }) })
       .then((r) => r.json()).catch(() => ({ error: "Cannot reach mydj.seventhmc.com. Check the phone's internet." }));
     if (!r.pc) return r.error ?? "No PC is showing that code";
+    if (this.saved?.key) this.before = this.saved;
     this.saved = { pc: r.pc, key: "" };
     this.secret = code;
     this.lookup = lookup;
+    this.pairing = true;
+    clearTimeout(this.pairTimer);
+    this.pairTimer = setTimeout(() => this.pairFailed("The PC did not answer. Check that MyDJ is open there, then try a new code"), 30_000);
     return new Promise((res) => {
       this.pairDone = res;
       this.connect("pair");
     });
+  }
+
+  private pairFailed(why: string) {
+    if (!this.pairing) return;
+    this.pairEnd(why);
+    this.teardown();
+    this.saved = this.before;
+    this.before = null;
+    if (this.saved) this.connect("key");
+    else this.status = "pair";
+  }
+
+  private pairEnd(err: string) {
+    clearTimeout(this.pairTimer);
+    this.pairing = false;
+    this.pairDone?.(err);
+    this.pairDone = null;
   }
 
   /** Forget this PC (Settings, or the PC signed every phone out). */
@@ -145,7 +185,7 @@ class PhoneLink {
   private connect(mode: "key" | "pair") {
     this.teardown();
     if (!this.saved) return;
-    this.mode = mode;
+    this.how = mode;
     if (mode === "key") this.secret = this.saved.key;
     if (this.status !== "live") this.status = this.everLive ? "lost" : "connecting";
     const ws = new WebSocket(`${this.relayBase}/ws/phone?id=${this.saved.pc}`);
@@ -162,7 +202,7 @@ class PhoneLink {
     this.status = this.everLive ? "lost" : this.status === "offline" ? "offline" : "connecting";
     clearTimeout(this.retryTimer);
     this.retry++;
-    this.retryTimer = setTimeout(() => this.connect(this.mode), Math.min(10_000, 500 * 2 ** Math.min(this.retry, 5)));
+    this.retryTimer = setTimeout(() => this.connect(this.how), Math.min(10_000, 500 * 2 ** Math.min(this.retry, 5)));
   }
 
   private toRelay(m: unknown) {
@@ -171,18 +211,14 @@ class PhoneLink {
 
   private async onRelay(m: any) {
     if (m.t === "online") {
-      this.toRelay({ t: "hi", v: LINK_VERSION, mode: this.mode, lookup: this.mode === "pair" ? this.lookup : undefined });
+      this.toRelay({ t: "hi", v: LINK_VERSION, mode: this.how, lookup: this.how === "pair" ? this.lookup : undefined });
     } else if (m.t === "offline") {
-      if (this.dc?.readyState !== "open") this.status = "offline";
+      if (this.pairing) this.pairFailed("That PC went offline. Open MyDJ there and try a new code");
+      else if (this.dc?.readyState !== "open") this.status = "offline";
     } else if (m.t === "refused") {
       this.teardown();
-      if (m.why === "version") { this.status = "old"; return; }
-      if (this.mode === "pair") {
-        this.status = "pair";
-        this.pairDone?.("That code did not work. Make a new one on the PC and try again");
-        this.pairDone = null;
-        return;
-      }
+      if (m.why === "version") { this.pairEnd("MyDJ on that PC needs an update first"); this.status = "old"; return; }
+      if (this.pairing) { this.pairFailed("That code did not work. Make a new one on the PC and try again"); return; }
       this.forget(); // the PC signed this phone out
     } else if (m.t === "challenge") {
       this.nonce = String(m.n);
@@ -192,9 +228,11 @@ class PhoneLink {
       peer.onicecandidate = (e) => { if (e.candidate) this.toRelay({ t: "cand", c: e.candidate.toJSON() }); };
       peer.ontrack = (e) => {
         this.stream = e.streams[0] ?? new MediaStream([e.track]);
-        // Music, not a call: a bit more buffer for steadier sound on a shaky network.
-        try { (e.receiver as RTCRtpReceiver & { jitterBufferTarget?: number }).jitterBufferTarget = 400; } catch { /* older */ }
+        // Music, not a call: a full second of buffer. With the screen off Android lets Wi-Fi doze
+        // between packets (no lock prevents that from Android 14), and this rides it out.
+        try { (e.receiver as RTCRtpReceiver & { jitterBufferTarget?: number }).jitterBufferTarget = BUFFER_S * 1000; } catch { /* older */ }
         if (this.audio) this.audio.srcObject = this.stream;
+        if (this.audio && this.listening) sound.live(this.audio, this.stream);
       };
       peer.ondatachannel = (e) => this.onChannel(e.channel);
       peer.onconnectionstatechange = () => {
@@ -238,7 +276,7 @@ class PhoneLink {
     if (msg.t === "paired") {
       this.saved = { pc: String(msg.pc), key: String(msg.key) };
       localStorage.setItem(LINK, JSON.stringify(this.saved));
-      this.mode = "key";
+      this.how = "key";
       this.secret = this.saved.key;
     } else if (msg.t === "auth") {
       if (!msg.ok) { this.forget(); return; }
@@ -247,14 +285,19 @@ class PhoneLink {
       this.retry = 0;
       this.status = "live";
       this.version = msg.version ?? "";
+      this.features = Array.isArray(msg.features) ? msg.features : [];
+      if (typeof msg.settings?.volume === "number") this.pcVolume = msg.settings.volume;
+      // An older PC cannot keep its speakers on for a phone.
+      if (this.mode === "remote" && !this.features.includes("mode")) this.mode = "listen";
+      this.sayMode();
       this.seedSettings(msg.settings);
       this.watchStats();
       if (this.listening) this.send({ t: "listen", on: true, saver: this.saver });
       // Connected means the music is here: the PC has gone silent. Start playing on our own,
       // unless the user stopped it. (A browser may refuse sound before a tap: then the button.)
-      else if (!this.userStopped) void this.listen(true).catch(() => {});
-      this.pairDone?.("");
-      this.pairDone = null;
+      else if (!this.userStopped && !this.hold && this.mode === "listen") void this.listen(true).catch(() => {});
+      this.before = null;
+      this.pairEnd("");
       this.booted?.();
       this.booted = null;
       if (back) this.onBack?.();
@@ -347,7 +390,7 @@ class PhoneLink {
     switch (cmd) {
       case "set_volume":
         this.volume = Math.max(0, Math.min(1, Number(args.volume ?? 0.8)));
-        if (this.audio) this.audio.volume = this.volume;
+        this.level(this.volume);
         this.savePrefs();
         return null;
       case "audio_devices": return [];
@@ -368,7 +411,7 @@ class PhoneLink {
   }
 
   private savePrefs() {
-    localStorage.setItem(PREFS, JSON.stringify({ saver: this.saver, volume: this.volume }));
+    localStorage.setItem(PREFS, JSON.stringify({ saver: this.saver, volume: this.volume, mode: this.mode }));
   }
 
   /** Play the set on this phone. Run it from a tap: phones only start sound from one. */
@@ -383,10 +426,13 @@ class PhoneLink {
       this.audio.volume = this.volume;
       if (this.stream) this.audio.srcObject = this.stream;
       await this.audio.play();
-      if ("mediaSession" in navigator) {
+      sound.live(this.audio, this.stream);
+      // The Android app has its own media session (phoneMedia.svelte.ts); this is for browsers.
+      if ("mediaSession" in navigator && !("MyDJApp" in window)) {
         navigator.mediaSession.metadata = new MediaMetadata({ title: "MyDJ", artist: "Playing from your PC" });
       }
     } else {
+      sound.live(null, null);
       this.audio?.pause();
     }
     this.listening = on;
@@ -402,8 +448,61 @@ class PhoneLink {
     if (this.listening) this.send({ t: "listen", on: true, saver: on });
   }
 
-  pcSpeakers(on: boolean) {
-    return this.call("remote_pc_speakers", { on });
+  private sayMode() {
+    if (this.features.includes("mode")) this.send({ t: "mode", remote: this.mode === "remote" });
+  }
+
+  /** Move the music between this phone and the PC. The new side starts before the old one fades,
+   *  so there is no silence between them. Run it from a tap, like listen(). */
+  async setMode(mode: "listen" | "remote") {
+    if (mode === this.mode || this.switching) return;
+    if (this.status !== "live") throw "Not connected to the PC";
+    if (!this.features.includes("mode")) throw "Update MyDJ on the PC to use this phone as a remote";
+    this.switching = true;
+    try {
+      if (mode === "remote") {
+        this.mode = mode;
+        this.sayMode();
+        if (this.listening) {
+          await this.fade(0, 600);
+          await this.listen(false);
+        }
+      } else {
+        await this.listen(true, true);
+        this.level(0);
+        // The first sound needs the PC's buffer and this phone's to fill.
+        await new Promise((r) => setTimeout(r, (PC_SIDE_S + BUFFER_S) * 1000));
+        this.mode = mode;
+        this.sayMode();
+        await this.fade(this.volume, 400);
+      }
+      this.savePrefs();
+    } finally {
+      this.switching = false;
+      this.level(this.volume);
+    }
+  }
+
+  /** How loud this phone plays right now. The chosen volume stays in `volume`. */
+  level(v: number) {
+    const x = Math.max(0, Math.min(1, v));
+    if (this.audio) this.audio.volume = x;
+    sound.level(x);
+  }
+
+  private async fade(to: number, ms: number) {
+    const a = this.audio;
+    if (!a) return;
+    const from = a.volume, steps = 12;
+    for (let i = 1; i <= steps; i++) {
+      this.level(from + ((to - from) * i) / steps);
+      await new Promise((r) => setTimeout(r, ms / steps));
+    }
+  }
+
+  setPcVolume(v: number) {
+    this.pcVolume = Math.max(0, Math.min(1, v));
+    return this.call("remote_pc_volume", { volume: this.pcVolume });
   }
 }
 

@@ -1,5 +1,7 @@
 mod addons;
+mod eq;
 mod fx;
+mod platform;
 mod player;
 mod remote;
 mod setup;
@@ -33,9 +35,11 @@ const AI_COMMANDS: &[&str] = &[
     "update.fetch",
     "set.clear",
     "engine.reload",
-    "fetch",
-    "youtube.search",
+    "fetch", "fetch.cancel",
+    "youtube.search", "youtube.list",
     "voice.list",
+    "clip.make", "clip.write", "clip.finish", "clip.drop",
+    "offline.make", "offline.list", "offline.read", "offline.drop", "offline.cancel",
 ];
 
 struct AppState {
@@ -101,6 +105,14 @@ fn de<T: serde::de::DeserializeOwned>(v: Option<&Value>) -> Result<T, String> {
     serde_json::from_value(v.cloned().unwrap_or(Value::Null)).map_err(|e| format!("bad arguments: {e}"))
 }
 
+/// The voice a phone asks for. The address of a custom voice service comes from the PC's own
+/// settings: the saved key is sent there, so a phone must not choose it.
+fn phone_voice(h: &tauri::AppHandle, opts: Option<&Value>) -> Result<VoiceOpts, String> {
+    let mut o: VoiceOpts = de(opts)?;
+    o.endpoint = h.state::<RemoteState>().settings().get("ttsEndpoint").and_then(Value::as_str).unwrap_or_default().into();
+    Ok(o)
+}
+
 /// One UI command sent by a phone: the same commands the window calls, minus those that only
 /// make sense at the PC (installing, file dialogs, keys, devices, folders in Explorer).
 async fn phone_call(h: tauri::AppHandle, cmd: String, a: Value) -> Result<Value, String> {
@@ -113,12 +125,18 @@ async fn phone_call(h: tauri::AppHandle, cmd: String, a: Value) -> Result<Value,
     match cmd.as_str() {
         "ai_call" => {
             let c: String = de(g("cmd"))?;
-            if remote::PC_ONLY_AI.contains(&c.as_str()) {
-                return Err("That works only on the PC".into());
-            }
-            ai_call(st, c, g("args").cloned().unwrap_or(json!({}))).await
+            let args = remote::phone_ai(&h.state::<RemoteState>().settings(), &c, g("args").cloned().unwrap_or(json!({})))?;
+            ai_call(st, c, args).await
         }
         "engine_setup" => Ok(json!(engine_setup())),
+        // The PC's own volume, from a phone in Remote mode. The window shows it and saves it.
+        "remote_pc_volume" => {
+            let v: f32 = de(g("volume"))?;
+            let v = v.clamp(0.0, 1.0);
+            st.player.set_volume(v);
+            let _ = h.emit("remote://volume", v);
+            Ok(none)
+        }
         "play_from" => play_from(st, de(g("t"))?, de(g("scratch"))?).await.map(|_| none),
         "stop" => stop(st).await.map(|_| none),
         "pause" => {
@@ -135,8 +153,8 @@ async fn phone_call(h: tauri::AppHandle, cmd: String, a: Value) -> Result<Value,
         "player_state" => Ok(player_state(st)),
         "player_bands" => Ok(json!(player_bands(st))),
         "tts_key_has" => tts_key_has(de(g("provider"))?).map(|b| json!(b)),
-        "voice_say" => voice_say(st, de(g("text"))?, de(g("opts"))?).await,
-        "voice_prepare" => voice_prepare(st, de(g("text"))?, de(g("opts"))?).await,
+        "voice_say" => voice_say(st, de(g("text"))?, phone_voice(&h, g("opts"))?).await,
+        "voice_prepare" => voice_prepare(st, de(g("text"))?, phone_voice(&h, g("opts"))?).await,
         "voice_play" => voice_play(st, de(g("id"))?).map(|v| json!(v)),
         "voice_drop" => {
             voice_drop(st, de(g("id"))?);
@@ -278,6 +296,12 @@ async fn open_visualizer(app: tauri::AppHandle) -> Result<(), String> {
 #[tauri::command]
 fn set_volume(state: State<'_, AppState>, volume: f32) {
     state.player.set_volume(volume);
+}
+
+/// The equalizer on this computer's speakers: six bands in dB. A phone has its own.
+#[tauri::command]
+fn eq_set(state: State<'_, AppState>, on: bool, gains: [f32; eq::BANDS]) {
+    state.player.shared.eq.set(on, gains);
 }
 
 /// Where playback is, so a reloaded UI can rejoin the set that is already running.
@@ -494,8 +518,7 @@ fn sfx_folder() -> Result<(), String> {
     let base = std::env::var("LOCALAPPDATA").map_err(|_| "no local app data folder".to_string())?;
     let dir = std::path::Path::new(&base).join("MyDJ").join("sounds");
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    std::process::Command::new("explorer").arg(&dir).spawn().map_err(|e| e.to_string())?;
-    Ok(())
+    platform::show_folder(&dir)
 }
 
 /// Forget a prepared announcement that will not play (its cue was skipped or it was cancelled).
@@ -520,11 +543,7 @@ fn audio_devices() -> Vec<OutputDevice> {
 fn open_logs() -> Result<(), String> {
     let dir = sidecar::log_dir();
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    std::process::Command::new("explorer.exe")
-        .arg(&dir)
-        .spawn()
-        .map(|_| ())
-        .map_err(|e| format!("Could not open the logs folder: {e}"))
+    platform::show_folder(&dir)
 }
 
 /// Where the first-launch engine setup is, if it is running or has run in this session.
@@ -645,6 +664,7 @@ fn update_install(app: tauri::AppHandle, state: State<'_, AppState>, path: Strin
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    platform::init();
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
@@ -740,6 +760,7 @@ pub fn run() {
             stop,
             pause,
             set_volume,
+            eq_set,
             fx_set,
             audio_devices,
             audio_device,

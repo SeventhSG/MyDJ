@@ -39,6 +39,8 @@ const FAIL_WINDOW: Duration = Duration::from_secs(60);
 const FAIL_LIMIT: usize = 5;
 /// A pairing code shown in Settings works once, for this long.
 const CODE_LIFE: Duration = Duration::from_secs(300);
+/// How long a new phone has to say whether it is a remote before it counts as the speaker.
+const MODE_WAIT: Duration = Duration::from_secs(2);
 /// Audio frames per packet: about 43 ms at 48 kHz, small enough to start fast.
 const PACKET_FRAMES: usize = 2048;
 /// Messages queued for one phone before audio is dropped for it (a slow link): about 3 s.
@@ -78,6 +80,9 @@ struct Client {
     dropped: u64,
     /// A phone's link (not this PC's own audio tap). While any is connected the PC stays silent.
     phone: bool,
+    /// What a phone said it is: Some(true) a remote for the PC's speakers, Some(false) the speaker
+    /// itself. None until it says so (older phone apps never do).
+    remote: Option<bool>,
 }
 
 pub struct Remote {
@@ -352,8 +357,9 @@ impl Remote {
         self.ensure_key().ok()
     }
 
+    /// Phones that have the music. A phone used as a remote does not count.
     pub fn phones(&self) -> usize {
-        self.clients.lock().unwrap().values().filter(|c| c.phone).count()
+        self.clients.lock().unwrap().values().filter(|c| c.phone && c.remote != Some(true)).count()
     }
 
     pub fn listening(&self) -> bool {
@@ -369,7 +375,7 @@ impl Remote {
     }
 
     pub fn set_pc_speakers(&self, on: bool) {
-        // Never while a phone is connected: then the music plays on the phone only.
+        // Never while a phone has the music: then it plays on the phone only.
         let on = on && self.phones() == 0;
         self.shared.pc_mute.store(!on, Ordering::SeqCst);
         self.changed();
@@ -589,18 +595,14 @@ impl Remote {
                 let _ = ws.close(None);
                 return;
             }
-            cs.insert(id, Client { tx: tx.clone(), ip, listen: 0, dropped: 0, phone: field("role") == "phone" });
-        }
-        if field("role") == "phone" {
-            // A phone is connected: the music plays only there. The PC goes silent at once and
-            // stays silent until every phone is gone and someone turns its speakers back on.
-            self.shared.pc_mute.store(true, Ordering::SeqCst);
+            cs.insert(id, Client { tx: tx.clone(), ip, listen: 0, dropped: 0, phone: field("role") == "phone", remote: None });
         }
         let hello = json!({
             "t": "auth", "ok": true,
             "version": self.handle.package_info().version.to_string(),
             "settings": self.settings(),
             "rate": self.shared.out_rate.load(Ordering::SeqCst),
+            "features": ["mode", "offline"],
         });
         if ws.send(Message::text(hello.to_string())).is_ok() {
             self.changed();
@@ -619,7 +621,20 @@ impl Remote {
     fn session(self: &Arc<Self>, ws: &mut WebSocket<TcpStream>, id: u64, tx: SyncSender<Out>, rx: Receiver<Out>) {
         let _ = ws.get_mut().set_read_timeout(Some(Duration::from_millis(4)));
         let mut last_heard = Instant::now();
+        // Unless it is a remote, a connected phone has the music and the PC stays silent until every
+        // such phone is gone and someone turns the speakers back on. A phone says which it is right
+        // away; one that does not is an older app, and those always take the music.
+        let joined = Instant::now();
+        let mut settled = false;
         loop {
+            if !settled && joined.elapsed() > MODE_WAIT {
+                settled = true;
+                let silent = self.clients.lock().unwrap().get(&id).is_some_and(|c| c.phone && c.remote.is_none());
+                if silent {
+                    self.shared.pc_mute.store(true, Ordering::SeqCst);
+                    self.changed();
+                }
+            }
             match ws.read() {
                 Ok(Message::Text(t)) => {
                     last_heard = Instant::now();
@@ -705,6 +720,14 @@ impl Remote {
                 }
                 self.shared.tap_on.store(self.listening(), Ordering::SeqCst);
                 self.changed();
+            }
+            Some("mode") => {
+                let is_remote = v.get("remote").and_then(Value::as_bool).unwrap_or(false);
+                match self.clients.lock().unwrap().get_mut(&id) {
+                    Some(c) if c.phone => c.remote = Some(is_remote),
+                    _ => return,
+                }
+                self.set_pc_speakers(is_remote);
             }
             Some("ping") => {
                 let _ = tx.try_send(Out::Text(r#"{"t":"pong"}"#.into()));
@@ -835,11 +858,88 @@ fn packet(rate: u32, t_end: f64, samples: &[f32]) -> Vec<u8> {
 pub const PHONE_COMMANDS: &[&str] = &[
     "ai_call", "engine_setup", "play_from", "stop", "pause", "fx_set", "player_state", "player_bands",
     "tts_key_has", "voice_say", "voice_prepare", "voice_play", "voice_drop", "voice_duck",
-    "sfx_load", "sfx_play", "remote_settings", "remote_pc_speakers", "app_version",
+    "sfx_load", "sfx_play", "remote_settings", "remote_pc_speakers", "app_version", "remote_pc_volume",
 ];
 
-/// Engine commands that stay at the PC: they read or write files the phone names, or install.
-pub const PC_ONLY_AI: &[&str] = &["update.fetch", "deck.export", "deck.import", "engine.reload"];
+/// The engine commands a phone may run. Anything else stays at the PC: what installs, or reads and
+/// writes files anywhere (deck files, transition videos).
+pub const PHONE_AI: &[&str] = &[
+    "ping", "library.scan", "library.analyze", "set.plan", "set.state", "set.fine", "set.request", "set.append",
+    "set.focus", "set.saved", "set.clear", "move.rate", "move.note", "move.noted", "sfx.list", "voice.list",
+    "fetch", "fetch.cancel", "youtube.search", "youtube.list",
+    "offline.make", "offline.list", "offline.read", "offline.drop", "offline.cancel",
+];
+
+/// The folders with music on this PC: the ones in its settings, and where downloads go.
+fn music_folders(settings: &Value) -> Vec<String> {
+    let mut out: Vec<String> = settings.get("folders").and_then(Value::as_array).into_iter().flatten()
+        .chain(settings.get("getFolder"))
+        .filter_map(Value::as_str).filter(|f| !f.trim().is_empty()).map(str::to_string).collect();
+    // The engine's own download folder (ytsource.default_library).
+    let own = std::env::var_os("LOCALAPPDATA")
+        .and_then(|d| std::fs::read_to_string(PathBuf::from(d).join("MyDJ").join("settings.json")).ok())
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .and_then(|v| v.get("library").and_then(Value::as_str).map(PathBuf::from))
+        .or_else(|| std::env::home_dir().map(|h| h.join("Music").join("MyDJ")));
+    out.extend(own.map(|p| p.to_string_lossy().into_owned()));
+    out
+}
+
+/// Whether a path is one of these folders or lies in one. Compared as text: nothing is opened.
+fn inside(path: &str, folders: &[String]) -> bool {
+    let plain = |p: &str| if cfg!(windows) { p.replace('/', "\\").to_lowercase() } else { p.to_string() };
+    let sep = if cfg!(windows) { '\\' } else { '/' };
+    let p = plain(path);
+    !p.split(sep).any(|part| part == "..")
+        && folders.iter().any(|f| {
+            let f = plain(f);
+            let f = f.trim_end_matches(sep);
+            !f.is_empty() && p.strip_prefix(f).is_some_and(|rest| rest.is_empty() || rest.starts_with(sep))
+        })
+}
+
+/// Check an engine command from a phone against the PC's settings, and give the arguments to run
+/// it with. A phone can name only songs and folders of the PC's own library.
+pub fn phone_ai(settings: &Value, cmd: &str, mut args: Value) -> Result<Value, String> {
+    if !PHONE_AI.contains(&cmd) {
+        return Err("That works only on the PC".into());
+    }
+    let strings = |v: &Value| -> Option<Vec<String>> {
+        v.as_array()?.iter().map(|x| x.as_str().map(str::to_string)).collect()
+    };
+    match cmd {
+        "library.scan" => {
+            let mine = settings.get("folders").and_then(strings).ok_or("MyDJ on the PC is still starting")?;
+            let all = music_folders(settings);
+            // Always with the PC's own folders: a scan also clears what the engine no longer needs.
+            let mut list = mine;
+            for f in args.get("folders").and_then(strings).unwrap_or_default() {
+                if inside(&f, &all) && !list.contains(&f) {
+                    list.push(f);
+                }
+            }
+            args = json!({ "folders": list });
+        }
+        "library.analyze" | "set.plan" | "set.append" | "set.request" => {
+            let songs = match cmd {
+                "set.request" => args.get("path").and_then(Value::as_str).map(|p| vec![p.to_string()]),
+                _ => args.get("paths").and_then(strings),
+            }
+            .ok_or("bad arguments")?;
+            let all = music_folders(settings);
+            if !songs.iter().all(|p| inside(p, &all)) {
+                return Err("That song is not in a folder of MyDJ on the PC".into());
+            }
+        }
+        "fetch" => match args.get("to") {
+            None | Some(Value::Null) => {}
+            Some(Value::String(t)) if t.is_empty() || inside(t, &music_folders(settings)) => {}
+            _ => return Err("Pick a folder that is already in MyDJ on the PC".into()),
+        },
+        _ => {}
+    }
+    Ok(args)
+}
 
 #[cfg(test)]
 mod tests {
@@ -882,6 +982,39 @@ mod tests {
         h.run(&hi, &mut out2);
         let peak = out2[200..].iter().fold(0f32, |m, v| m.max(v.abs()));
         assert!(peak < 0.01, "{peak}");
+    }
+
+    #[test]
+    fn phones_stay_in_the_music_folders() {
+        let root = if cfg!(windows) { "D:\\Music" } else { "/Music" };
+        let sep = if cfg!(windows) { "\\" } else { "/" };
+        let at = |p: &[&str]| format!("{root}{sep}{}", p.join(sep));
+        let s = json!({ "folders": [root], "getFolder": "" });
+        let song = at(&["Party", "a.mp3"]);
+        for cmd in ["set.plan", "library.analyze", "set.append"] {
+            assert!(phone_ai(&s, cmd, json!({ "paths": [song] })).is_ok());
+            for bad in [at(&["..", "x.mp3"]), format!("{root}2{sep}a.mp3"), "C:\\x.mp3".into(), "\\\\host\\share\\a.mp3".into()] {
+                assert!(phone_ai(&s, cmd, json!({ "paths": [song, bad] })).is_err(), "{bad}");
+            }
+            assert!(phone_ai(&s, cmd, json!({ "paths": [1] })).is_err());
+            assert!(phone_ai(&s, cmd, json!({})).is_err());
+        }
+        assert!(phone_ai(&s, "set.request", json!({ "path": song })).is_ok());
+        assert!(phone_ai(&s, "set.request", json!({ "path": "C:\\x.mp3" })).is_err());
+        // A scan always covers the PC's folders, and drops the ones the phone made up.
+        let sub = at(&["New"]);
+        let got = phone_ai(&s, "library.scan", json!({ "folders": ["C:\\", sub] })).unwrap();
+        assert_eq!(got, json!({ "folders": [root, sub] }));
+        assert!(phone_ai(&Value::Null, "library.scan", json!({ "folders": [root] })).is_err());
+        for ok in [json!({}), json!({ "to": null }), json!({ "to": "" }), json!({ "to": sub })] {
+            assert!(phone_ai(&s, "fetch", ok.clone()).is_ok(), "{ok}");
+        }
+        for bad in [json!({ "to": "C:\\Windows" }), json!({ "to": [root] })] {
+            assert!(phone_ai(&s, "fetch", bad.clone()).is_err(), "{bad}");
+        }
+        for cmd in ["clip.finish", "clip.write", "deck.export", "deck.import", "update.fetch", "engine.reload", "made.up"] {
+            assert!(phone_ai(&s, cmd, json!({})).is_err(), "{cmd}");
+        }
     }
 
     #[test]

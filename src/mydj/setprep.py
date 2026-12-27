@@ -13,7 +13,22 @@ TEMPO_FREE = 0.04
 TEMPO_COST = 400.0
 # 2026-12-18 hip hop set: 72 into 143 BPM and keys 5 to 7 apart sounded "unrelated".
 HALF_DOUBLE = 15.0   # a half or double time pair
+# Songs that sound unlike each other (genrenet.alike under ALIKE_OK) cost more side by side. In
+# Ozan's votes the least alike third was liked least (25% against 65%, older votes 45 against 54).
+ALIKE = 20.0
+ALIKE_OK = 0.3
 MATCH = 8.0          # weight of the key and tempo match (djprior.harmonic_cost, 0 to about 6.5)
+
+
+def unlike_costs(tracks, contexts):
+    """Cost of every pair by how different the two songs sound; 0 where that is not known."""
+    import numpy as np
+
+    from .genrenet import alike
+
+    embs = [genre.features(t, c.vm, measure=False).get("emb") for t, c in zip(tracks, contexts)] if ALIKE else []
+    sim = alike(embs) if embs else np.full((len(tracks), len(tracks)), np.nan)
+    return ALIKE * np.maximum(0.0, ALIKE_OK - np.nan_to_num(sim, nan=1.0))
 
 
 def take(paths, contexts, tags, mood, count, previous=None, position=0, total=None, journey=()):
@@ -27,6 +42,7 @@ def take(paths, contexts, tags, mood, count, previous=None, position=0, total=No
     tracks = [contexts[p].ta for p in songs]
     genres = genre.fill(tracks, [contexts[p] for p in songs], [tags.get(p, "") for p in songs])
     energy = track_energy(tracks)
+    unlike = unlike_costs(tracks, [contexts[p] for p in songs])
     arc = journey or ("wave" if mood == "auto" else MOODS[mood].arc)
     weight = 12.0 if journey else 2.5
     profile = listener_profile("normal" if mood == "auto" else mood)
@@ -52,7 +68,7 @@ def take(paths, contexts, tags, mood, count, previous=None, position=0, total=No
             # Continue penalizing large resets after harmonic_cost saturates.
             return (penalty + MATCH * djprior.harmonic_cost(a, b)
                     + TEMPO_COST * max(0, gap - TEMPO_FREE) + (HALF_DOUBLE if ratio != 1 else 0)
-                    + style
+                    + style + unlike[last, j]
                     - 2 * djprior.order_score(a, b, energy[last], energy[j])
                     - order_bias(a.fingerprint, b.fingerprint, mood, gap, profile=profile))
 
@@ -67,11 +83,11 @@ def take(paths, contexts, tags, mood, count, previous=None, position=0, total=No
         left[genres[last].lower()] -= 1
         result.append(last)
     if previous is None and count >= len(paths) > 3:
-        result = _polish(result, tracks, genres, energy, arc, mood, profile, position, total or len(paths))
+        result = _polish(result, tracks, genres, energy, arc, mood, profile, position, total or len(paths), unlike)
     return [paths[j] for j in result]
 
 
-def _polish(order, tracks, genres, energy, arc, mood, profile, position, total, budget_s=1.0):
+def _polish(order, tracks, genres, energy, arc, mood, profile, position, total, unlike, budget_s=1.0):
     """Greedy picks strand awkward songs at the end. Move single songs and runs of up to three
     to where the whole set scores better: genre changes, tempo resets, key clashes, the
     listener's votes and the energy curve, all counted over the full order."""
@@ -92,7 +108,7 @@ def _polish(order, tracks, genres, energy, arc, mood, profile, position, total, 
             gap, ratio = tempo_gap(a.bpm, b.bpm)
             style = 0.0 if genres[i].lower() == genres[j].lower() else GENRE_STAY + GENRE_STEP[genre.genre_gap(genres[i], genres[j])]
             C[i, j] = (MATCH * djprior.harmonic_cost(a, b) + TEMPO_COST * max(0, gap - TEMPO_FREE) + (HALF_DOUBLE if ratio != 1 else 0)
-                       + style - 2 * djprior.order_score(a, b, energy[i], energy[j])
+                       + style + unlike[i, j] - 2 * djprior.order_score(a, b, energy[i], energy[j])
                        - order_bias(a.fingerprint, b.fingerprint, mood, gap, profile=profile))
     T = np.array([arc_target((position + k) / max(1, total - 1), arc) for k in range(n)])
     E = np.asarray(energy, float)

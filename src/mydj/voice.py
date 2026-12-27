@@ -22,6 +22,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 import tempfile
 import time
 import urllib.error
@@ -49,6 +50,7 @@ $s.Speak($t)
 $s.Dispose()
 """
 
+OWN_VOICE = "Mac voice" if sys.platform == "darwin" else "Windows voice"
 OPENAI_URL = "https://api.openai.com/v1/audio/speech"
 EDGE_DEFAULT = {"en": "en-US-AndrewNeural", "bg": "bg-BG-BorislavNeural"}
 CYRILLIC = re.compile(r"[\u0400-\u04ff]")
@@ -210,6 +212,19 @@ def voices(refresh: bool = False) -> dict:
                 "source": "builtin"}
 
 
+def _offline_voice(text: str, voice: str) -> bytes:
+    """The computer's own voice: always there, no internet."""
+    if sys.platform != "darwin":
+        return _sapi(text, voice)
+    with tempfile.TemporaryDirectory(prefix="mydj-voice-") as d:
+        wav = Path(d) / "say.wav"
+        r = subprocess.run(["say", "-o", str(wav), "--data-format=LEI16@22050", "-f", "-", *(["-v", voice] if voice else [])],
+                           input=text.encode("utf-8"), capture_output=True, timeout=60)
+        if r.returncode != 0 or not wav.exists():
+            raise RuntimeError(f"The {OWN_VOICE} did not speak")
+        return wav.read_bytes()
+
+
 def _sapi(text: str, voice: str) -> bytes:
     with tempfile.TemporaryDirectory(prefix="mydj-voice-") as d:
         script = Path(d) / "say.ps1"
@@ -221,7 +236,7 @@ def _sapi(text: str, voice: str) -> bytes:
             input=text.encode("utf-8"), capture_output=True, timeout=60, creationflags=NO_WINDOW,
         )
         if r.returncode != 0 or not wav.exists():
-            raise RuntimeError("The Windows voice did not speak")
+            raise RuntimeError(f"The {OWN_VOICE} did not speak")
         return wav.read_bytes()
 
 
@@ -304,9 +319,9 @@ def say(a: dict, out_dir: Path) -> dict:
             data = _edge(text, v, rate, pitch)
         except RuntimeError as e:
             if cyrillic:
-                raise RuntimeError(f"{e}. The Windows voice cannot read Cyrillic, so nothing was said") from None
-            data = _sapi(text, "")
-            note = (note + " " if note else "") + f"{e}, so the Windows voice spoke."
+                raise RuntimeError(f"{e}. The {OWN_VOICE} cannot read Cyrillic, so nothing was said") from None
+            data = _offline_voice(text, "")
+            note = (note + " " if note else "") + f"{e}, so the {OWN_VOICE} spoke."
         else:
             note = note or ""
             voice = v
@@ -319,8 +334,8 @@ def say(a: dict, out_dir: Path) -> dict:
         data = _openai(text, voice, endpoint, str(a.get("key") or ""))
     else:
         if cyrillic:
-            raise RuntimeError("The Windows voice cannot read Cyrillic: pick the Microsoft online voices in Settings")
-        data = _sapi(text, voice)
+            raise RuntimeError(f"The {OWN_VOICE} cannot read Cyrillic: pick the Microsoft online voices in Settings")
+        data = _offline_voice(text, voice)
     y = _level(_decode(data))
     out_dir.mkdir(parents=True, exist_ok=True)
     f = out_dir / f"voice_{int(time.time() * 1000)}_{os.getpid()}.f32"

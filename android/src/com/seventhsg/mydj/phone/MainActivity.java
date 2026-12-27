@@ -19,6 +19,7 @@ import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
+import android.view.HapticFeedbackConstants;
 import android.view.View;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
@@ -45,16 +46,47 @@ public class MainActivity extends Activity {
 
     private WebView web;
     private FrameLayout root;
-    private int barColor = Color.rgb(11, 12, 13);
+    private int topColor = Color.rgb(11, 12, 13), bottomColor = topColor;
     private volatile boolean ours = false;
     private Presentation presentation;
     private boolean visualsFull;
     private boolean returningFromCast;
+    private static MainActivity live;
+    /** Android's splash screen, kept up until the page has drawn its opening. Null once lifted. */
+    private View splash;
+    private boolean opened;
+
+    /** A lock screen, headset or notification button: the page decides what it does. Main thread. */
+    static void media(String action) { send("mydj-media", action); }
+
+    /** From the saving notification: "cancel", or "open" to show the saved mixes. Main thread. */
+    static void save(String action) { send("mydj-save", action); }
+
+    /** Set on the intent of a saving notification. */
+    static final String SAVED = "saved";
+    private volatile boolean wantsSaved;
+    private boolean onScreen;
+
+    private static void send(String event, String action) {
+        MainActivity a = live;
+        if (a == null || !a.ours || a.isDestroyed()) return;
+        a.web.evaluateJavascript("window.dispatchEvent(new CustomEvent('" + event + "',{detail:"
+            + org.json.JSONObject.quote(action) + "}))", null);
+    }
 
     @Override
     protected void onCreate(Bundle saved) {
         super.onCreate(saved);
+        live = this;
+        wantsSaved = saved == null && getIntent().getBooleanExtra(SAVED, false);
         edgeToEdge();
+        if (Build.VERSION.SDK_INT >= 31) {
+            getSplashScreen().setOnExitAnimationListener(v -> {
+                if (opened) { v.remove(); return; }
+                splash = v;
+                v.postDelayed(this::liftSplash, 5000); // a page that never starts must not hide behind it
+            });
+        }
 
         web = new WebView(this);
         web.setBackgroundColor(Color.rgb(11, 12, 13));
@@ -98,7 +130,7 @@ public class MainActivity extends Activity {
         // The page sits inside the safe area: never under the clock, a notch or camera hole (also
         // sideways), the gesture bar, or the keyboard. The strips around it take the theme colour.
         root = new FrameLayout(this);
-        root.setBackgroundColor(barColor);
+        root.setBackground(new Strips());
         root.addView(web, new FrameLayout.LayoutParams(-1, -1));
         root.setOnApplyWindowInsetsListener((v, in) -> {
             int l, t, r, b;
@@ -123,6 +155,11 @@ public class MainActivity extends Activity {
         else web.loadUrl(HOME);
     }
 
+    private void liftSplash() {
+        if (Build.VERSION.SDK_INT >= 31 && splash != null) ((android.window.SplashScreenView) splash).remove();
+        splash = null;
+    }
+
     /** Draw behind the system bars on every Android version, so the insets above decide the gaps. */
     @SuppressWarnings("deprecation")
     private void edgeToEdge() {
@@ -142,12 +179,28 @@ public class MainActivity extends Activity {
             | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION);
     }
 
-    /** The theme's colour for the strips around the page, with dark or light clock icons to match. */
+    /** The strips around the page: the top half in one colour, the bottom half in the other. */
+    private final class Strips extends android.graphics.drawable.Drawable {
+        private final android.graphics.Paint paint = new android.graphics.Paint();
+        @Override public void draw(android.graphics.Canvas c) {
+            android.graphics.Rect b = getBounds();
+            paint.setColor(topColor);
+            c.drawRect(b.left, b.top, b.right, b.centerY(), paint);
+            paint.setColor(bottomColor);
+            c.drawRect(b.left, b.centerY(), b.right, b.bottom, paint);
+        }
+        @Override public void setAlpha(int a) { }
+        @Override public void setColorFilter(android.graphics.ColorFilter f) { }
+        @Override public int getOpacity() { return android.graphics.PixelFormat.OPAQUE; }
+    }
+
+    /** The page's colours for those strips, with dark or light clock icons to match. */
     @SuppressWarnings("deprecation")
-    private void paintBars(int color) {
-        barColor = color;
-        if (root != null) root.setBackgroundColor(color);
-        boolean light = (Color.red(color) * 299 + Color.green(color) * 587 + Color.blue(color) * 114) / 1000 > 150;
+    private void paintBars(int top, int bottom) {
+        topColor = top;
+        bottomColor = bottom;
+        if (root != null) root.invalidate();
+        boolean light = (Color.red(top) * 299 + Color.green(top) * 587 + Color.blue(top) * 114) / 1000 > 150;
         if (Build.VERSION.SDK_INT >= 30) {
             WindowInsetsController c = getWindow().getInsetsController();
             if (c != null) {
@@ -211,6 +264,25 @@ public class MainActivity extends Activity {
         web.saveState(out);
     }
 
+    @Override
+    protected void onNewIntent(Intent i) {
+        super.onNewIntent(i);
+        if (i.getBooleanExtra(SAVED, false)) save("open");
+    }
+
+    @Override
+    protected void onStart() {
+        super.onStart();
+        onScreen = true;
+        SaveService.appOpened(this);
+    }
+
+    @Override
+    protected void onStop() {
+        onScreen = false;
+        super.onStop();
+    }
+
     // No web.onPause() here: pausing the page would stop the music when the screen goes off.
 
     @Override
@@ -218,14 +290,20 @@ public class MainActivity extends Activity {
         if (visualsFull) {
             setVisualsFull(false);
             web.evaluateJavascript("window.dispatchEvent(new Event('mydj-exit-full'))", null);
-        } else if (web.canGoBack()) web.goBack();
-        else moveTaskToBack(true); // keep playing, like a music app
+            return;
+        }
+        // The page closes a sheet or returns to Playing. With nothing to close: keep playing, like a music app.
+        web.evaluateJavascript("!!(window.mydjBack && window.mydjBack())", done -> {
+            if (!"true".equals(done)) moveTaskToBack(true);
+        });
     }
 
     @Override
     protected void onDestroy() {
+        if (live == this) live = null;
         stopDisplay();
         stopService(new Intent(this, PlaybackService.class));
+        SaveService.finish(this, null, null);   // the page did the copying; it carries on at the next start
         web.destroy();
         super.onDestroy();
     }
@@ -341,6 +419,80 @@ public class MainActivity extends Activity {
 
     /** Commands from the bundled phone interface. */
     final class Bridge {
+        /** A small vibration. Android's own touch feedback setting decides whether it is felt. */
+        @JavascriptInterface
+        public void haptic(String kind) {
+            if (!ours || kind == null) return;
+            boolean v34 = Build.VERSION.SDK_INT >= 34, v30 = Build.VERSION.SDK_INT >= 30;
+            final int k;
+            switch (kind) {
+                case "tap": k = HapticFeedbackConstants.CONTEXT_CLICK; break;
+                case "on": k = v34 ? HapticFeedbackConstants.TOGGLE_ON : HapticFeedbackConstants.CONTEXT_CLICK; break;
+                case "off": k = v34 ? HapticFeedbackConstants.TOGGLE_OFF : HapticFeedbackConstants.CONTEXT_CLICK; break;
+                case "tick": k = v34 ? HapticFeedbackConstants.SEGMENT_FREQUENT_TICK : HapticFeedbackConstants.CLOCK_TICK; break;
+                case "good": k = v30 ? HapticFeedbackConstants.CONFIRM : HapticFeedbackConstants.LONG_PRESS; break;
+                case "bad": k = v30 ? HapticFeedbackConstants.REJECT : HapticFeedbackConstants.LONG_PRESS; break;
+                default: return;
+            }
+            runOnUiThread(() -> root.performHapticFeedback(k));
+        }
+
+        /** A mix is being saved: name, stage (mixing, copying, waiting), percent. */
+        @JavascriptInterface
+        public void saving(String json) {
+            if (!ours || json == null || json.length() > 4096) return;
+            try {
+                org.json.JSONObject o = new org.json.JSONObject(json);
+                String name = o.getString("name"), stage = o.getString("stage");
+                int percent = Math.max(0, Math.min(100, o.optInt("percent")));
+                runOnUiThread(() -> { if (!isDestroyed()) SaveService.progress(MainActivity.this, name, stage, percent); });
+            } catch (org.json.JSONException bad) { /* nothing to show */ }
+        }
+
+        /** The save is over: result (done, failed, cancelled), name, why. */
+        @JavascriptInterface
+        public void saved(String json) {
+            if (!ours || json == null || json.length() > 4096) return;
+            try {
+                org.json.JSONObject o = new org.json.JSONObject(json);
+                String result = o.getString("result"), name = o.optString("name"), why = o.optString("why");
+                runOnUiThread(() -> {
+                    boolean tell = !onScreen && !result.equals("cancelled");
+                    boolean done = result.equals("done");
+                    SaveService.finish(MainActivity.this, !tell ? null : done ? name + " is saved" : name + " could not be saved",
+                        done ? "It plays without your PC and without the internet" : why);
+                });
+            } catch (org.json.JSONException bad) { /* nothing to show */ }
+        }
+
+        /** True once, when a tap on a saving notification started the app. */
+        @JavascriptInterface
+        public boolean wantsSaved() {
+            boolean w = wantsSaved;
+            wantsSaved = false;
+            return ours && w;
+        }
+
+        /** The page is there with its opening in place: lift the splash once that is on screen. */
+        @JavascriptInterface
+        public void opened() {
+            if (ours) runOnUiThread(() -> web.postVisualStateCallback(1, new WebView.VisualStateCallback() {
+                @Override public void onComplete(long id) {
+                    if (isDestroyed()) return;
+                    opened = true;
+                    liftSplash();
+                    web.evaluateJavascript("window.dispatchEvent(new Event('mydj-open'))", null);
+                }
+            }));
+        }
+
+        /** How far the middle of the screen (the splash icon) is from the middle of the page, as "x,y" in dp. */
+        @JavascriptInterface
+        public String splashShift() {
+            float d = getResources().getDisplayMetrics().density * 2;
+            return (root.getPaddingRight() - root.getPaddingLeft()) / d + "," + (root.getPaddingBottom() - root.getPaddingTop()) / d;
+        }
+
         @JavascriptInterface
         public void visualsFull(boolean full) {
             if (ours) runOnUiThread(() -> { if (ours) setVisualsFull(full); });
@@ -362,12 +514,41 @@ public class MainActivity extends Activity {
             else stopService(i);
         }
 
+        /** What is playing, for the lock screen: title, subtitle, duration, position, playing, speed, canNext. */
+        @JavascriptInterface
+        public void nowPlaying(String json) {
+            if (!ours || json == null || json.length() > 4096) return;
+            final PlaybackService.Now n = new PlaybackService.Now();
+            try {
+                org.json.JSONObject o = new org.json.JSONObject(json);
+                n.title = o.optString("title", n.title);
+                n.subtitle = o.optString("subtitle", n.subtitle);
+                n.durationMs = Math.round(o.optDouble("duration", 0) * 1000);
+                n.positionMs = Math.max(0, Math.round(o.optDouble("position", 0) * 1000));
+                n.speed = (float) Math.max(0.25, Math.min(4, o.optDouble("speed", 1)));
+                n.playing = o.optBoolean("playing");
+                n.canNext = o.optBoolean("canNext");
+            } catch (org.json.JSONException bad) {
+                return;
+            }
+            runOnUiThread(() -> PlaybackService.update(n));
+        }
+
         /** The page's background colour, as #rrggbb, for the bars around it. */
         @JavascriptInterface
         public void theme(String hex) {
             if (!ours || hex == null || !hex.matches("#[0-9a-fA-F]{6}")) return;
             int c = Color.parseColor(hex);
-            runOnUiThread(() -> paintBars(c));
+            runOnUiThread(() -> paintBars(c, c));
+        }
+
+        /** The same for the two strips apart: behind the clock, and behind the gesture bar. */
+        @JavascriptInterface
+        public void bars(String top, String bottom) {
+            String ok = "#[0-9a-fA-F]{6}";
+            if (!ours || top == null || bottom == null || !top.matches(ok) || !bottom.matches(ok)) return;
+            int t = Color.parseColor(top), b = Color.parseColor(bottom);
+            runOnUiThread(() -> paintBars(t, b));
         }
     }
 }

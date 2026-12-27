@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { phone, onPhone } from "$lib/phone.svelte";
+  import { phone } from "$lib/phone.svelte";
   // Height of the deck area: the layout tightens on shorter windows so it fits without scrolling.
   let boardH = $state(0);
   // Below this height even the tight layout would overlap, so the whole view scales down a little
@@ -28,6 +28,8 @@
   import EjectIcon from "phosphor-svelte/lib/EjectIcon";
   import FloppyDiskIcon from "phosphor-svelte/lib/FloppyDiskIcon";
   import ExportIcon from "phosphor-svelte/lib/ExportIcon";
+  import FilmStripIcon from "phosphor-svelte/lib/FilmStripIcon";
+  import { onPhone } from "../phone.svelte";
   import ThumbsUpIcon from "phosphor-svelte/lib/ThumbsUpIcon";
   import StarIcon from "phosphor-svelte/lib/StarIcon";
   import ChatTextIcon from "phosphor-svelte/lib/ChatTextIcon";
@@ -361,36 +363,6 @@
       <div class="slot"><Platter still side="right" /><span class="silk">Deck B</span></div>
     </div>
   </section>
-{:else if onPhone && nowDeck}
-  {@const nd = nowDeck}
-  {@const nc = credit(nd.title)}
-  <section class="pd" aria-label="Now playing">
-    <div class="pd-now">
-      <span class="pd-state" class:live={app.playing && !waiting}>{waiting ? "Getting ready" : app.playing ? "On air" : "Paused"}</span>
-      <h1 class="pd-title">{nc.title}</h1>
-      <div class="pd-artist">{nc.artist || "Unknown artist"}</div>
-      <div class="pd-meta mono">{nd.bpm.toFixed(0)} BPM{nd.key ? `  ${nd.key}` : ""}  song {nd.index + 1} of {tl?.decks.length}</div>
-    </div>
-    <div class="pd-wave"><Wave deck={nd} t={T} mode="overview" height={72} onseek={seek} onscrub={scrub} live={() => scrubT ?? Math.max(0, app.smoothNow() - phone.lag)} /></div>
-    <div class="pd-time mono"><span>{clock(Math.max(0, T - nd.start))}</span><span>-{clock(Math.max(0, nd.end - T))}</span></div>
-    <div class="pd-btns">
-      <button class="pd-skip" onclick={() => skip(-1)} aria-label="Back to the start of this song"><SkipBackIcon size={24} weight="fill" /></button>
-      <button class="pd-play" class:busy={waiting} onclick={() => app.togglePause()} aria-label={app.playing ? "Pause" : "Play"}>
-        {#if app.playing}<PauseIcon size={32} weight="fill" />{:else}<PlayIcon size={32} weight="fill" />{/if}
-      </button>
-      <button class="pd-skip" onclick={() => skip(1)} aria-label="Skip to the next mix"><SkipForwardIcon size={24} weight="fill" /></button>
-    </div>
-    <div class="pd-next">
-      <span class="silk">Up next</span>
-      {#each upNext.slice(0, 8) as d, i (d.path)}
-        {@const dc = credit(d.title)}
-        <div class="pd-row"><span class="mono muted">{i + 1}</span><span class="pd-rt"><span class="pd-r1">{dc.title}</span><span class="pd-r2">{dc.artist}</span></span></div>
-      {:else}
-        {#if !tl?.queue?.length}<p class="muted">That is the last song. Request one from the library.</p>{/if}
-      {/each}
-      {#if upNext.length > 8}<p class="muted">and {upNext.length - 8 + (tl?.queue?.length ?? 0)} more</p>{/if}
-    </div>
-  </section>
 {:else}
   <div class="board" bind:clientHeight={boardH}>
   <div class="stage" bind:this={host} class:compact={boardH > 0 && boardH < 1000} class:tight={boardH > 0 && boardH < 720}
@@ -520,6 +492,9 @@
               {/if}
               <button class="thumb" class:on={mine === 1} onclick={() => rate(1)} aria-pressed={mine === 1} aria-label="Thumbs up on this transition" title="Good mix: do more like this"><ThumbsUpIcon size={14} weight={mine === 1 ? "fill" : "regular"} /></button>
               <button class="thumb" class:on={mine === -1} onclick={() => rate(-1)} aria-pressed={mine === -1} aria-label="Thumbs down on this transition" title="Bad mix: do less like this"><ThumbsDownIcon size={14} weight={mine === -1 ? "fill" : "regular"} /></button>
+              {#if !onPhone}
+                <button class="thumb" onclick={() => (app.clip = { i: rateable.i, a: tl!.decks[rateable.x.a].path, b: tl!.decks[rateable.x.b].path })} aria-label="Make a video of this transition" title="Make a video of this transition"><FilmStripIcon size={14} /></button>
+              {/if}
               {#if DEV}
                 <button class="thumb" class:on={commenting || commented[voteKey(rateable.x)]} onclick={() => { commenting = !commenting; commentFor = commenting && rateable ? { i: rateable.i, key: voteKey(rateable.x) } : null; }} aria-pressed={commenting} aria-label="Comment on this transition" title="Leave a comment"><ChatTextIcon size={14} weight={commented[voteKey(rateable.x)] ? "fill" : "regular"} /></button>
               {/if}
@@ -606,26 +581,6 @@
 
 <style>
   /* The phone: one calm column. The song, a wave that glides, three buttons, what comes next. */
-  .pd { display: grid; gap: 14px; padding: 16px 16px 24px; align-content: start; max-width: 560px; margin: 0 auto; width: 100%; box-sizing: border-box; }
-  .pd-now { display: grid; gap: 4px; min-width: 0; }
-  .pd-state { font-size: 11px; letter-spacing: 0.1em; text-transform: uppercase; color: var(--muted); }
-  .pd-state.live { color: var(--accent); }
-  .pd-title { margin: 0; font-size: 24px; line-height: 1.15; font-weight: 600; letter-spacing: -0.02em; overflow-wrap: anywhere; display: -webkit-box; -webkit-line-clamp: 2; line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
-  .pd-artist { font-size: 16px; color: var(--text-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .pd-meta { font-size: 12px; color: var(--muted); white-space: pre; }
-  .pd-wave { border-radius: var(--radius); overflow: hidden; background: var(--well); }
-  .pd-time { display: flex; justify-content: space-between; font-size: 12px; color: var(--text-2); margin-top: -8px; }
-  .pd-btns { display: flex; align-items: center; justify-content: center; gap: 28px; padding: 4px 0; }
-  .pd-skip { width: 56px; height: 56px; border-radius: 50%; border: 1px solid var(--line); background: var(--panel); color: var(--text); display: grid; place-items: center; }
-  .pd-play { width: 76px; height: 76px; border-radius: 50%; border: 0; background: var(--accent); color: var(--accent-ink); display: grid; place-items: center; }
-  .pd-play.busy { opacity: 0.6; }
-  .pd-next { display: grid; gap: 2px; }
-  .pd-next .silk { margin-bottom: 4px; }
-  .pd-next p { margin: 6px 0 0; font-size: 12px; }
-  .pd-row { display: grid; grid-template-columns: 22px minmax(0, 1fr); gap: 8px; align-items: center; padding: 8px 0; border-bottom: 1px solid var(--line); }
-  .pd-rt { display: grid; gap: 2px; min-width: 0; }
-  .pd-r1 { font-size: 14px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .pd-r2 { font-size: 12px; color: var(--text-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
   /* Empty booth: the two decks waiting either side, the invitation where the mixer would be. */
   .empty { flex: 1; display: grid; place-items: center; padding: 40px; }
