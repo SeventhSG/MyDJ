@@ -2288,11 +2288,16 @@ def attach(A, b, p: TransitionPlan, vmB, vmA, b_rate_in, b_rate_out, b_ramp, J):
             A.add_env("gain", [(t_L - F, 1.0)] + _power_curve(t_L - 0.3 * F, t_L, rising=False))
         bd.add_env("gain", _power_curve(t_L - F, t_L, rising=True))
         bd.add_env("low", [(t_L - eps, 0.0), (t_L, 1.0)])
-        a_end_g = float(A.to_global(p.a_vox_end)) if p.a_vox_end is not None else t_L - F
+        # A is gone at t_L, so a line it would sing later never holds B's voice back: the fallback
+        # fade carried the end of A's whole song, and B played 20 s with no voice (2026-12-24).
+        a_end = p.a_vox_end if p.a_vox_end is None or float(A.to_global(p.a_vox_end)) <= t_L else None
+        a_end_g = float(A.to_global(a_end)) if a_end is not None else t_L - F
         b_from = max(a_end_g + 0.1, t_L - F)
+        if p.a_vox_end is not None and a_end is None:
+            b_from = max(b_from, t_L - 0.02)            # A may sing right up to its exit bar
         if p.b_vox_on is not None:
             b_from = max(b_from, _vox_floor(bd, b, p))
-        _hand_voice(A, bd, vmA, vmB, p.a_vox_end, b_from)
+        _hand_voice(A, bd, vmA, vmB, a_end, b_from)
         return bd, t_L - F, t_L
 
     if tech in ("spinback", "brake"):
