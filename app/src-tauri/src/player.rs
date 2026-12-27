@@ -18,6 +18,7 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use rubato::{Fft, FixedSync, Resampler};
 use serde::Serialize;
 
+use crate::eq::{Eq, EqControls};
 use crate::fx::{Fx, FxControls};
 
 pub const SOURCE_RATE: u32 = 44_100;
@@ -87,6 +88,7 @@ pub struct Shared {
     pub drain: AtomicBool,
     pub scratch: AtomicBool,   // set by start(): open the new position with a short scratch
     pub fx: FxControls,        // live deck effects over the rendered set
+    pub eq: EqControls,        // the listener's equalizer, on this computer's speakers only
     pub spectrum: crate::spectrum::SpectrumLevels, // live band levels of the output, for the display
     /// Spoken announcements (interleaved stereo at the device rate), mixed over the music with
     /// the music ducked under them. The callback owns the other end.
@@ -168,6 +170,7 @@ impl Player {
             drain: AtomicBool::new(false),
             scratch: AtomicBool::new(false),
             fx: FxControls::new(),
+            eq: EqControls::new(),
             spectrum: crate::spectrum::SpectrumLevels::new(),
             voice: std::sync::Mutex::new(None),
             sfx: std::sync::Mutex::new(None),
@@ -455,6 +458,7 @@ fn open_stream(
     // Effects and their scratch buffer are made here, before the stream runs: the callback
     // itself never allocates.
     let mut fx = Fx::new(rate);
+    let mut eq = Eq::new(rate, &shared.eq);
     let mut analyzer = crate::spectrum::Analyzer::new(rate);
     const BLOCK: usize = 2048;
     let mut tmp = vec![0f32; BLOCK * 2];
@@ -515,9 +519,10 @@ fn open_stream(
                             (0.0, 0.0)
                         };
                         let (sl, sr, _) = sfx_frame();
-                        o[0] = (l + sl) * vol;
+                        let (el, er) = eq.run(l + sl, r + sr, &sh.eq);
+                        o[0] = el * vol;
                         if channels > 1 {
-                            o[1] = (r + sr) * vol;
+                            o[1] = er * vol;
                         }
                         if tap_on && tap.slots() >= 2 {
                             let _ = tap.push(l + sl);
@@ -580,9 +585,10 @@ fn open_stream(
                         sfx_duck += if sounding { (SFX_DUCK - sfx_duck) * attack } else { (1.0 - sfx_duck) * release };
                         let m = duck.min(sfx_duck);
                         let (l, r) = (tmp[2 * k] * m + vl + sl, tmp[2 * k + 1] * m + vr + sr);
-                        o[0] = l * vol;
+                        let (el, er) = eq.run(l, r, &sh.eq);
+                        o[0] = el * vol;
                         if channels > 1 {
-                            o[1] = r * vol;
+                            o[1] = er * vol;
                         }
                         if tap_on && tap.slots() >= 2 {
                             let _ = tap.push(l);

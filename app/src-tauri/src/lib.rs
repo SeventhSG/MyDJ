@@ -1,5 +1,7 @@
 mod addons;
+mod eq;
 mod fx;
+mod platform;
 mod player;
 mod remote;
 mod setup;
@@ -33,9 +35,11 @@ const AI_COMMANDS: &[&str] = &[
     "update.fetch",
     "set.clear",
     "engine.reload",
-    "fetch",
-    "youtube.search",
+    "fetch", "fetch.cancel",
+    "youtube.search", "youtube.list",
     "voice.list",
+    "clip.make", "clip.write", "clip.finish", "clip.drop",
+    "offline.make", "offline.list", "offline.read", "offline.drop", "offline.cancel",
 ];
 
 struct AppState {
@@ -119,6 +123,14 @@ async fn phone_call(h: tauri::AppHandle, cmd: String, a: Value) -> Result<Value,
             ai_call(st, c, g("args").cloned().unwrap_or(json!({}))).await
         }
         "engine_setup" => Ok(json!(engine_setup())),
+        // The PC's own volume, from a phone in Remote mode. The window shows it and saves it.
+        "remote_pc_volume" => {
+            let v: f32 = de(g("volume"))?;
+            let v = v.clamp(0.0, 1.0);
+            st.player.set_volume(v);
+            let _ = h.emit("remote://volume", v);
+            Ok(none)
+        }
         "play_from" => play_from(st, de(g("t"))?, de(g("scratch"))?).await.map(|_| none),
         "stop" => stop(st).await.map(|_| none),
         "pause" => {
@@ -278,6 +290,12 @@ async fn open_visualizer(app: tauri::AppHandle) -> Result<(), String> {
 #[tauri::command]
 fn set_volume(state: State<'_, AppState>, volume: f32) {
     state.player.set_volume(volume);
+}
+
+/// The equalizer on this computer's speakers: six bands in dB. A phone has its own.
+#[tauri::command]
+fn eq_set(state: State<'_, AppState>, on: bool, gains: [f32; eq::BANDS]) {
+    state.player.shared.eq.set(on, gains);
 }
 
 /// Where playback is, so a reloaded UI can rejoin the set that is already running.
@@ -494,8 +512,7 @@ fn sfx_folder() -> Result<(), String> {
     let base = std::env::var("LOCALAPPDATA").map_err(|_| "no local app data folder".to_string())?;
     let dir = std::path::Path::new(&base).join("MyDJ").join("sounds");
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    std::process::Command::new("explorer").arg(&dir).spawn().map_err(|e| e.to_string())?;
-    Ok(())
+    platform::show_folder(&dir)
 }
 
 /// Forget a prepared announcement that will not play (its cue was skipped or it was cancelled).
@@ -520,11 +537,7 @@ fn audio_devices() -> Vec<OutputDevice> {
 fn open_logs() -> Result<(), String> {
     let dir = sidecar::log_dir();
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    std::process::Command::new("explorer.exe")
-        .arg(&dir)
-        .spawn()
-        .map(|_| ())
-        .map_err(|e| format!("Could not open the logs folder: {e}"))
+    platform::show_folder(&dir)
 }
 
 /// Where the first-launch engine setup is, if it is running or has run in this session.
@@ -645,6 +658,7 @@ fn update_install(app: tauri::AppHandle, state: State<'_, AppState>, path: Strin
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    platform::init();
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
@@ -740,6 +754,7 @@ pub fn run() {
             stop,
             pause,
             set_volume,
+            eq_set,
             fx_set,
             audio_devices,
             audio_device,

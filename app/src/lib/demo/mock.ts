@@ -20,16 +20,41 @@ export function installDemo() {
     const d = tl.decks.find((x: { path: string }) => x.path === p);
     return { path: p, title: d?.title ?? p, bpm: d?.bpm, duration: d ? d.end - d.start : undefined };
   });
+  const phoneDemo = new URLSearchParams(location.search).get("phone") === "demo";
   const speed = Number(new URLSearchParams(location.search).get("speed") ?? 1);
 
-  mockIPC((cmd, args: any) => {
+  mockIPC(async (cmd, args: any) => {
     if (cmd === "ai_call") {
       const c = args.cmd as string;
       if (c === "ping") return { pong: true, version: 1 };
       if (c === "library.scan") return { files: demo.files };
       if (c === "library.analyze") return { tracks };
       if (c === "set.plan" || c === "set.request") return tl;
-      if (c === "fetch") return { files: [] };
+      // The phone layout opens with the set already on the PC's decks.
+      if (c === "set.state" && phoneDemo) return { timeline: tl, streaming: false, mood: "normal", ready: tl.decks.map((_: unknown, i: number) => i) };
+      if (c === "clip.make") {
+        const levels = new Uint8Array(900 * 24).map((_, k) => 90 + 120 * Math.abs(Math.sin(k * 0.37 + (k / 24) * 0.21)));
+        let s = ""; for (const b of levels) s += String.fromCharCode(b);
+        return { id: "demo", t0: 100, seconds: 30, fps: 30, drop: 118, frames: 900, levels: btoa(s), folder: "C:\\Users\\Demo\\Videos\\MyDJ",
+          transition: { a: 0, b: 1, start: 108, end: 118, move: "blend" },
+          decks: [0, 1].map((i) => ({ index: i, title: tracks[i]?.title ?? `Demo song ${i + 1}`, start: i * 108, end: 118 + i * 100, bpm: 124, bar_s: 1.935, phase0: 0, bars: [] })) };
+      }
+      if (c === "clip.write") return { size: args.args.at + atob(args.args.data).length };
+      if (c === "clip.finish") return { file: "C:\\Users\\Demo\\Videos\\MyDJ\\Demo.mp4", size: 1 };
+      if (c === "youtube.list" || c === "youtube.search") {
+        await new Promise((r) => setTimeout(r, 300));
+        const songs = Array.from({ length: c === "youtube.list" ? 182 : 8 }, (_, i) => {
+          const t = i < 3 ? (tracks[i]?.title ?? `Demo song ${i + 1}`) : `Demo artist ${1 + (i % 23)} - Demo song ${i + 1}`;
+          return { id: `demo${String(i).padStart(7, "0")}`, title: t, name: t, channel: `Demo artist ${1 + (i % 23)}`, duration: 150 + ((i * 37) % 120), url: "", thumb: null };
+        });
+        return c === "youtube.list" ? { title: "Party 2026", by: "Demo", songs, hidden: 2, more: false } : { results: songs };
+      }
+      if (c === "fetch") {
+        const { songs = [], batch } = args.args;
+        songs.forEach((s: { title: string }, i: number) => void emit("ai://event", { name: "fetch", data: { batch, folder: "C:/Music", i, query: s.title, title: s.title, song: s, percent: i ? 0 : 42, files: [],
+          status: i === 0 ? "downloading" : i === 2 ? "error" : "queued", error: i === 2 ? "This video is unavailable. It may be removed or region-locked." : "" } }));
+        return new Promise(() => {});
+      }
       if (c === "set.fine") {
         const fine: Record<string, number[][]> = {};
         for (const w of (args.args?.want ?? []) as { index: number; key: string }[]) {
@@ -43,6 +68,22 @@ export function installDemo() {
         ["Air horn", "horn"], ["Dub siren", "siren"], ["Sub drop boom", "boom"], ["Reverse cymbal", "sweep"],
         ["Crowd cheer", "crowd"], ["Laser", "laser"], ["Record scratch", "scratch"], ["Hey shout", "crowd"],
         ["Tape rewind", "rewind"], ["Noise riser", "sweep"]].map(([name, kind]) => ({ id: `${name}.mp3`, name, kind })) };
+      // Saved decks: the demo plan with a silent sound file of the same length.
+      if (c === "offline.make" || c === "offline.read") {
+        const secs = Math.ceil(tl.duration), rate = 3000, wav = new Uint8Array(44 + secs * rate).fill(128);
+        const v = new DataView(wav.buffer), tag = (o: number, s: string) => [...s].forEach((x, i) => (wav[o + i] = x.charCodeAt(0)));
+        tag(0, "RIFF"); v.setUint32(4, 36 + secs * rate, true); tag(8, "WAVEfmt "); v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+        v.setUint32(24, rate, true); v.setUint32(28, rate, true); v.setUint16(32, 1, true); v.setUint16(34, 8, true); tag(36, "data"); v.setUint32(40, secs * rate, true);
+        const files: Record<string, Uint8Array> = { mix: wav, plan: new TextEncoder().encode(JSON.stringify(tl)),
+          bands: Uint8Array.from({ length: secs * 25 * 24 }, (_, i) => 40 + 150 * Math.exp(-((Math.floor(i / 24) % 12) / 4)) * (1 - (i % 24) / 30)) };
+        if (c === "offline.make") {
+          for (let i = 1; i <= 5; i++) { await new Promise((r) => setTimeout(r, 200)); void emit("ai://event", { name: "offline", data: { id: "d".repeat(32), stage: "mixing", done: i / 5 } }); }
+          return { id: "d".repeat(32), name: args.args.name, duration: tl.duration, songs: tl.decks.length, made: Date.now() / 1000, fps: 25,
+            sizes: Object.fromEntries(Object.entries(files).map(([k, f]) => [k, f.length])) };
+        }
+        const cut = files[args.args.part].subarray(args.args.offset, args.args.offset + 96 * 1024);
+        return { data: btoa(Array.from(cut, (x) => String.fromCharCode(x)).join("")) };
+      }
       if (c === "voice.list") {
         const v = (id: string, gender: string) => ({ id, locale: id.split("-").slice(0, -1).join("-"), gender, multilingual: id.includes("Multilingual"), styles: [] });
         return { source: "saved", voices: [
@@ -79,6 +120,7 @@ export function installDemo() {
       timer = setInterval(() => { t += 0.033 * speed; emit("player://position", { t, underruns: 0 }); }, 33);
       return;
     }
+    if (cmd === "player_state") return { playing, t };
     if (cmd === "stop") { playing = false; clearInterval(timer); return; }
     // A made-up voice helper, so the Addons page has something to show in the demo.
     if (cmd === "addons_state") return {

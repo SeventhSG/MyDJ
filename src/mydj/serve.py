@@ -1452,26 +1452,62 @@ def handle(s: Session, cmd: str, a: dict):
         from .ytsource import search
 
         return {"results": search(str(a.get("query", "")), int(a.get("n", 6)))}
-    if cmd == "fetch":
-        from .ytsource import fetch
+    if cmd == "youtube.list":
+        from .ytsource import playlist
 
-        from .ytsource import default_library
+        return playlist(str(a.get("url", "")))
+    if cmd == "fetch.cancel":
+        from .ytsource import cancel
+
+        i = a.get("i")
+        cancel(str(a.get("batch") or ""), int(i) if i is not None else None)
+        return {}
+    if cmd == "fetch":
+        from .ytsource import default_library, fetch, safe_name
 
         folder = Path(a["to"]) if a.get("to") else default_library()
+        if a.get("sub"):
+            folder = folder / safe_name(a["sub"], 80)
         batch = str(a.get("batch") or "")
-        files = fetch(a["queries"], folder, on_status=lambda m: s.out.event("progress", task="fetch", message=m),
+        files = fetch(a.get("queries") or [], folder, songs=a.get("songs"), batch=batch, on_status=lambda m: s.out.event("progress", task="fetch", message=m),
                       on_item=lambda it: s.out.event("fetch", batch=batch, folder=str(folder.resolve()), **it))
         # The folder the songs landed in, so the UI adds it to the library (or rescans it) without
         # guessing it from a file path.
         return {"files": [str(f) for f in files], "folder": str(folder.resolve())}
+    if cmd.startswith("clip."):
+        # One transition as a short video to share (clip.py).
+        from . import clip
+
+        if cmd == "clip.make":
+            return clip.make(s, int(a.get("i", -1)), str(a.get("a") or ""), str(a.get("b") or ""))
+        if cmd == "clip.write":
+            return clip.write(a.get("id"), a.get("at"), a.get("data"))
+        if cmd == "clip.finish":
+            return clip.finish(a.get("id"), str(a.get("name") or ""), a.get("folder"))
+        if cmd == "clip.drop":
+            return clip.drop(a.get("id"))
+    if cmd.startswith("offline."):
+        # The set as one finished mix for a phone to keep (offline.py).
+        from . import offline
+
+        if cmd == "offline.make":
+            return offline.make(s, str(a.get("name", "")))
+        if cmd == "offline.list":
+            return offline.listing()
+        if cmd == "offline.read":
+            return offline.read(a.get("id"), a.get("part"), a.get("offset"))
+        if cmd == "offline.drop":
+            return offline.drop(a.get("id"))
+        if cmd == "offline.cancel":
+            return offline.cancel()
     raise ValueError(f"unknown command {cmd!r}")
 
 
 # Slow, but must not wait behind song analysis: an announcement is due now.
-OWN_THREAD = {"voice.say", "voice.list", "sfx.list", "sfx.decode", "deck.export", "deck.import", "update.fetch",
-              "set.fine", "fetch", "youtube.search"}   # a download takes minutes: never block the deck behind it   # long file work must not wait behind analysis
+OWN_THREAD = {"clip.make", "clip.write", "clip.finish", "clip.drop", "voice.say", "voice.list", "sfx.list", "sfx.decode", "deck.export", "deck.import", "update.fetch",
+              "set.fine", "fetch", "fetch.cancel", "youtube.search", "youtube.list", "offline.make", "offline.list", "offline.read", "offline.drop"}   # a download takes minutes: never block the deck behind it   # long file work must not wait behind analysis
 
-QUICK = {"ping", "player.position", "stream.stop", "stream.start", "set.state", "set.clear", "move.skip", "move.rate", "move.note", "move.noted"}
+QUICK = {"ping", "player.position", "stream.stop", "stream.start", "set.state", "set.clear", "move.skip", "move.rate", "move.note", "move.noted", "offline.cancel"}
 
 
 # Modules that hold no state worth keeping: reloaded in place when their source changes, so a

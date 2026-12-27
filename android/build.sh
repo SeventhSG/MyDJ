@@ -10,8 +10,8 @@ JAR="$SDK/platforms/android-35/android.jar"
 JAVA_HOME="${JAVA_HOME:-$(ls -d "$HOME"/tools/jdk-17* | head -1)}"
 export JAVA_HOME PATH="$JAVA_HOME/bin:$PATH"
 KEYDIR="${MYDJ_KEYSTORE:-$LOCALAPPDATA/MyDJ-dev}"
-OUT=build
-rm -rf "$OUT" && mkdir -p "$OUT/res" "$OUT/gen" "$OUT/classes" "$OUT/dex" "$OUT/pack/assets"
+OUT=$(mktemp -d)
+mkdir -p build "$OUT/res" "$OUT/gen" "$OUT/classes" "$OUT/dex" "$OUT/pack/assets"
 
 # The interface ships inside the app: the same UI the PC app shows (app/, npm run build).
 [ -f ../app/build/index.html ] || (cd ../app && npm run build)
@@ -47,4 +47,5 @@ fi
 "$BT/apksigner.bat" sign --ks "$KEYDIR/mydj-phone.jks" --ks-key-alias mydj \
   --ks-pass "file:$KEYDIR/storepass.txt" --out "$OUT/MyDJ-Phone.apk" "$OUT/aligned.apk"
 "$BT/apksigner.bat" verify "$OUT/MyDJ-Phone.apk"
-ls -la "$OUT/MyDJ-Phone.apk"
+cp "$OUT/MyDJ-Phone.apk" build/MyDJ-Phone.apk
+ls -la build/MyDJ-Phone.apk

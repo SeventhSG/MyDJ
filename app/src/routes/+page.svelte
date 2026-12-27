@@ -13,6 +13,8 @@
   import ApertureIcon from "phosphor-svelte/lib/ApertureIcon";
   import Celebrate from "$lib/ui/Celebrate.svelte";
   import { season, countdown, celebrating, startSeasonClock } from "$lib/season.svelte";
+  import ClipMaker from "$lib/ui/ClipMaker.svelte";
+  import GetSongs from "$lib/ui/GetSongs.svelte";
   import AiSetup from "$lib/views/AiSetup.svelte";
   import EngineSetup from "$lib/views/EngineSetup.svelte";
   import Logo from "$lib/ui/Logo.svelte";
@@ -22,12 +24,15 @@
   import PuzzlePieceIcon from "phosphor-svelte/lib/PuzzlePieceIcon";
   import GearSixIcon from "phosphor-svelte/lib/GearSixIcon";
   import SpeakerHighIcon from "phosphor-svelte/lib/SpeakerHighIcon";
+  import XIcon from "phosphor-svelte/lib/XIcon";
   import DeviceMobileIcon from "phosphor-svelte/lib/DeviceMobileIcon";
   import { onPhone, phone } from "$lib/phone.svelte";
   import { remote } from "$lib/engine";
-  import PhoneGate from "$lib/ui/PhoneGate.svelte";
-  import PhoneBar from "$lib/ui/PhoneBar.svelte";
+  import PhoneApp from "$lib/ui/PhoneApp.svelte";
   import { host } from "$lib/link/host.svelte";
+  import { startPhoneMedia } from "$lib/phoneMedia.svelte";
+  import { offline } from "$lib/offline.svelte";
+  import { checkPhoneUpdate } from "$lib/phoneUpdate.svelte";
 
   // Phone mode: the deck shows once the PC took the pairing key.
   // Dev only: ?phone=demo shows the phone layout with the demo data, for checking layouts.
@@ -37,11 +42,20 @@
 
   onMount(async () => {
     if (onPhone && !phoneDemo) {
-      await phone.install();
-      phone.whenBack(() => void app.resync());
+      app.dress();
+      startSeasonClock();
+      const ready = phone.install();
+      // Saved decks and the lock screen work before, and without, a PC.
+      await offline.start();
+      startPhoneMedia();
+      void checkPhoneUpdate();
+      await ready;
+      phone.whenBack(() => { void app.resync(); void offline.resume(); });
+      void offline.resume();
       booted = true;
     } else if (import.meta.env.DEV && !("__TAURI_INTERNALS__" in window)) {
       (await import("$lib/demo/mock")).installDemo();
+      if (phoneDemo) { phone.status = "live"; phone.features = ["mode", "offline"]; void offline.start(); }
     }
     await app.init();
     startSeasonClock();
@@ -49,7 +63,7 @@
     if ("__TAURI_INTERNALS__" in window && !onPhone && !import.meta.env.VITEST) { void host.start(); startVizHost(); }
   });
 
-  const ALL_VIEWS = [
+  const NAV = [
     { id: "deck", label: "Decks", icon: VinylRecordIcon },
     { id: "library", label: "Library", icon: BooksIcon },
     { id: "visuals", label: "Visuals", icon: ApertureIcon },
@@ -57,8 +71,6 @@
     { id: "addons", label: "Addons", icon: PuzzlePieceIcon },
     { id: "settings", label: "Settings", icon: GearSixIcon },
   ] as const;
-  // Addons live on the PC: a phone has no use for their keys.
-  const NAV = ALL_VIEWS.filter((n) => !(onPhone && n.id === "addons"));
 
   function toggleAi() {
     if (app.aiMode) app.aiMode = false;
@@ -84,7 +96,7 @@
   // Snow with the holiday theme: never over a playing deck (it would fight the waveforms for
   // attention and frames), never with light visuals, and never for reduced motion (see the CSS).
   const holiday = $derived(app.themeNow() === "holiday");
-  const snowing = $derived(holiday && app.settings.snow && !app.lite && app.view !== "visuals" && !(app.view === "deck" && app.playing));
+  const snowing = $derived(!onPhone && holiday && app.settings.snow && !app.lite && app.view !== "visuals" && !(app.view === "deck" && app.playing));
   const ny = $derived(holiday && app.settings.newYear ? countdown(season.now) : null);
   const party = $derived(holiday && app.settings.newYear && celebrating(season.now));
 
@@ -93,8 +105,8 @@
 
 <svelte:window onkeydown={onKey} oncontextmenu={onMenu} onwheel={onWheel} />
 
-{#if !booted || phone.status === "pair"}<PhoneGate />{:else}
-<div class="shell" class:phone={onPhone}>
+{#if onPhone}<PhoneApp ready={booted && phone.status !== "pair"} />{:else}
+<div class="shell">
   <header class="bar">
     <div class="brand" role="img" aria-label="MyDJ">
       <Logo size={22} />
@@ -130,9 +142,7 @@
           <button class="btn sm upd" onclick={() => openUrl(app.update!.url)}>MyDJ {app.update.version} is out</button>
         {/if}
       {/if}
-      {#if onPhone}
-        <span class="out"><DeviceMobileIcon size={14} /> <span>{phone.listening ? "This phone" : "Not on this phone"}</span></span>
-      {:else if app.phoneOnAir || app.pcMuted}
+      {#if app.phoneOnAir || app.pcMuted}
         <span class="out on-phone"><DeviceMobileIcon size={14} /> <span>{app.phoneOnAir ? "Playing on a phone" : "PC speakers off"}</span></span>
         {#if app.pcMuted}<button class="btn sm" onclick={() => remote.pcSpeakers(true)}>Play here too</button>{/if}
       {:else}
@@ -148,19 +158,19 @@
   <main class="body">
     {#if app.view === "deck"}<Deck />
     {:else if app.view === "library"}<Library />
-    {:else if app.view === "visuals"}<Visualizer source={appSource} mobile={onPhone} />
+    {:else if app.view === "visuals"}<Visualizer source={appSource} />
     {:else if app.view === "announce"}<Announce />
     {:else if app.view === "settings"}<Settings />
     {:else}<Addons />{/if}
   </main>
 </div>
-
-{#if onPhone}<PhoneBar />{/if}
 {/if}
 {#if snowing}<div class="snow" aria-hidden="true"><i class="far"></i><i class="near"></i></div>{/if}
-{#if party}<Celebrate year={new Date(season.now).getFullYear()} still={app.lite} />{/if}
+{#if party}<Celebrate year={new Date(season.now).getFullYear()} still={onPhone ? app.settings.visuals === "light" : app.lite} />{/if}
 
 {#if app.setupOpen}<AiSetup />{/if}
+{#if app.getSongs}<GetSongs />{/if}
+{#if app.clip}{#key app.clip}<ClipMaker want={app.clip} />{/key}{/if}
 {#if app.engineSetup}<EngineSetup />{/if}
 
 <div class="toasts" class:phone={onPhone} aria-live="polite">
@@ -171,7 +181,6 @@
 
 <style>
   .shell { height: 100vh; height: 100dvh; display: grid; grid-template-rows: 44px minmax(0, 1fr); }
-  .shell.phone { padding-bottom: calc(53px + env(safe-area-inset-bottom)); box-sizing: border-box; }
   .out.on-phone { color: var(--accent); }
   /* A phone held upright: keep the views and the AI switch, drop what does not fit. */
   @media (max-width: 640px) {
@@ -214,18 +223,10 @@
   .led { width: 6px; height: 6px; border-radius: 50%; background: var(--muted); }
   .eng.up .led { background: #5ad17a; box-shadow: 0 0 0 2px color-mix(in oklab, #5ad17a 20%, transparent); }
   @media (max-width: 1280px) { .out, .aistate { display: none; } .tab span { display: none; } .tab { padding: 0 12px; } }
-  @media (max-width: 560px) {
-    .phone .bar { padding: 0 6px; gap: 6px; }
-    .phone .brand, .phone .right { display: none; }
-    .phone .tabs { flex: 1; }
-    .phone .tab { flex: 1; justify-content: center; padding: 0 6px; }
-    .phone .ai { padding-left: 6px; }
-  }
-
   .toasts { position: fixed; right: 16px; bottom: 16px; display: grid; gap: 8px; z-index: 30; }
   /* On the phone: above the bottom bar and inside the screen's safe edges. */
-  .toasts.phone { z-index: 80; left: 12px; right: 12px; bottom: calc(64px + env(safe-area-inset-bottom)); justify-items: center; }
-  .toasts.phone .toast { max-width: 100%; }
+  .toasts.phone { z-index: 95; left: 16px; right: 16px; bottom: calc(88px + env(safe-area-inset-bottom)); justify-items: center; }
+  .toasts.phone .toast { max-width: 100%; padding: 14px 18px; border: 0; border-radius: 14px; background: var(--text); color: var(--bg); font-size: 14px; }
   .toast { max-width: 380px; padding: 10px 14px; border-radius: var(--radius-sm); background: var(--raise); border: 1px solid var(--line-hi); box-shadow: 0 8px 24px #0008; font-size: 13px; animation: tin 180ms var(--ease-out); }
   .toast.error { border-color: color-mix(in oklab, var(--danger) 60%, var(--line)); }
   .toast .n { color: var(--muted); font-variant-numeric: tabular-nums; }

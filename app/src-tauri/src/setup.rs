@@ -80,7 +80,11 @@ fn setup_lock(handle: &AppHandle, base: &Path) -> Result<fs::File, String> {
             opts.share_mode(0);
         }
         match opts.open(&path) {
-            Ok(f) => return Ok(f),
+            Ok(f) => {
+                #[cfg(unix)]
+                f.lock().map_err(|e| format!("Could not start the engine setup: {e}"))?;
+                return Ok(f);
+            }
             Err(e) if e.raw_os_error() == Some(32) || e.raw_os_error() == Some(33) => {
                 if !told {
                     report(
@@ -146,7 +150,7 @@ fn ensure_inner(handle: &AppHandle) -> Result<PathBuf, String> {
     let root = base.join("engine");
     let stamp = root.join(".installed");
     let want = handle.package_info().version.to_string();
-    let python = root.join(".venv").join("Scripts").join("python.exe");
+    let python = crate::platform::venv_python(&root);
     if python.is_file() && fs::read_to_string(&stamp).ok().as_deref() == Some(want.as_str()) {
         return Ok(root);
     }
@@ -184,7 +188,7 @@ fn ensure_inner(handle: &AppHandle) -> Result<PathBuf, String> {
         json!({ "stage": "sync", "line": "Downloading Python and the AI models' libraries" }),
     );
     let cache = base.join("uv-cache");
-    let mut cmd = Command::new(res.join("uv.exe"));
+    let mut cmd = Command::new(res.join(if cfg!(windows) { "uv.exe" } else { "uv" }));
     // The engine runs from src/ on PYTHONPATH, so only its libraries are installed: building
     // MyDJ itself as a package failed on some PCs ("Expected a Python module").
     cmd.args(["sync", "--frozen", "--no-dev", "--no-install-project", "--color", "never"])
@@ -229,9 +233,33 @@ fn ensure_inner(handle: &AppHandle) -> Result<PathBuf, String> {
         report(handle, json!({ "stage": "failed", "line": msg }));
         return Err(msg);
     }
+    // The Windows installer fetches the models itself; on a Mac there is no installer to do it.
+    // One that fails here is fetched when it is first needed.
+    if !cfg!(windows) {
+        prefetch(handle, &python, &res.join("src"), &root);
+    }
     // The downloaded packages are installed now; their cache is a second copy (about 2 GB).
     let _ = fs::remove_dir_all(&cache);
     fs::write(&stamp, &want).map_err(|e| format!("Could not finish the setup: {e}"))?;
     report(handle, json!({ "stage": "done", "line": "The engine is set up" }));
     Ok(root)
+}
+
+fn prefetch(handle: &AppHandle, python: &Path, src: &Path, root: &Path) {
+    let child = Command::new(python)
+        .args(["-m", "mydj.prefetch"])
+        .env("PYTHONPATH", src)
+        .env("PYTHONIOENCODING", "utf-8")
+        .env("PYTHONPYCACHEPREFIX", root.join("pycache"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn();
+    let Ok(mut child) = child else { return };
+    if let Some(out) = child.stdout.take() {
+        for line in BufReader::new(out).lines().map_while(Result::ok) {
+            report(handle, json!({ "stage": "sync", "line": line }));
+        }
+    }
+    let _ = child.wait();
 }

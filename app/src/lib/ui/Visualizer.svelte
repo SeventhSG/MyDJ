@@ -14,7 +14,8 @@
   import { openVisualizer, vizUi } from "../viz/bridge.svelte";
   import { app } from "../state.svelte";
 
-  let { source, popout = false, mobile = false }: { source: VizSource; popout?: boolean; mobile?: boolean } = $props();
+  let { source, popout = false, mobile = false, bare = false }: {
+    source: VizSource; popout?: boolean; mobile?: boolean; /** The picture only: no text, no controls. */ bare?: boolean } = $props();
   type Android = { visualsFull?(on: boolean): void; castVisuals?(on: boolean): void };
   const native = typeof window === "undefined" ? undefined : (window as Window & { MyDJApp?: Android }).MyDJApp;
   let output: BroadcastChannel | undefined;
@@ -92,6 +93,7 @@
   }
 
   function onKey(e: KeyboardEvent) {
+    if (bare) return;
     const el = e.target as HTMLElement | null;
     if (el?.closest?.("input, textarea, select, [contenteditable]") || e.ctrlKey || e.metaKey || e.altKey) return;
     if (e.key === "Escape" && full) { e.preventDefault(); toggleFull(false); return; }
@@ -101,6 +103,7 @@
   }
 
   onMount(() => {
+    if (bare) return;
     poke();
     function sceneChanged(e: StorageEvent) {
       if (e.key !== "mydj.viz.scene") return;
@@ -193,7 +196,8 @@
 <div class="viz" class:mobile class:full class:quiet={!awake && (!mobile || full)} onpointermove={poke} onpointerdown={poke} role="presentation">
   <canvas bind:this={canvas} aria-label="Live visuals"></canvas>
 
-  {#if failed}
+  {#if bare}<!-- the picture only -->
+  {:else if failed}
     <div class="note" role="alert">
       <p>{failed}</p>
       <p class="sub">Update the graphics driver, or turn on hardware acceleration for MyDJ, then reopen this view.</p>

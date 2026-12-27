@@ -1,9 +1,10 @@
 // App state. Settings persist in localStorage; everything else is live.
 
-import { engine, onAddonCall, addons, type AddonCall, onAi, onPlayerError, onPosition, type Device, type EngineSetup, type Timeline, type Track, remote, onRemoteChanged } from "./engine";
+import { engine, onAddonCall, addons, type AddonCall, onAi, onPlayerError, onPosition, type Device, type EngineSetup, type Timeline, type Track, type YtSong, remote, onRemoteChanged, onRemoteVolume } from "./engine";
 import { onPhone, phone } from "./phone.svelte";
 import { checkUpdate, type Update } from "./update";
 import { matchSongs, songId } from "./match";
+import { BANDS, EQ_MAX, validGains } from "./eq";
 import { boardAt } from "./board";
 import { applyTheme, seasonalTheme } from "./themes";
 import { AutoSounds } from "./autosound.svelte";
@@ -18,6 +19,7 @@ type Settings = {
   folders: string[];
   device: string | null;
   volume: number;
+  eq: { on: boolean; gains: number[] };   // this computer's speakers; a phone keeps its own
   mood: Mood;
   letAiOrder: boolean;
   creativity: number;
@@ -36,6 +38,8 @@ type Settings = {
   playlists: Playlist[];
   songGenre: Record<string, string>;   // a song's own genre, over the playlist's
   visuals: "auto" | "full" | "light";  // light: half-rate deck, no animated hands or spectrum
+  clips: { shape: "tall" | "wide"; eq: "auto" | "bars" | "ring" | "wave" | "dots"; folder: string };   // folder empty = Videos
+  getFolder: string;     // where downloaded songs go; empty = the MyDJ folder
   autoUpdate: boolean;   // fetch and install new versions without asking
   seasonal: boolean;     // the holiday theme from 1 December to 6 January
   autoSounds: boolean;   // MyDJ fires a soundboard sound on some big drops
@@ -57,6 +61,7 @@ const DEFAULTS: Settings = {
   folders: [],
   device: null,
   volume: 0.8,
+  eq: { on: false, gains: [0, 0, 0, 0, 0, 0] },
   mood: "normal",
   letAiOrder: true,
   creativity: 50,
@@ -74,6 +79,8 @@ const DEFAULTS: Settings = {
   playlists: [],
   songGenre: {},
   visuals: "auto",
+  clips: { shape: "tall", eq: "auto", folder: "" },
+  getFolder: "",
   autoUpdate: true,
   seasonal: false,
   autoSounds: true,
@@ -88,6 +95,7 @@ function load(): Settings {
     const s = { ...DEFAULTS, ...raw };
     if (!Number.isInteger(s.creativity) || s.creativity < 0 || s.creativity > 100) s.creativity = 50;
     if (typeof s.vibeMix !== "boolean") s.vibeMix = false;
+    s.eq = { on: s.eq?.on === true, gains: [...(validGains(s.eq?.gains) ?? BANDS.map(() => 0))] };
     if (!Array.isArray(s.playlists)) s.playlists = [];
     if (!s.songGenre || typeof s.songGenre !== "object") s.songGenre = {};
     if (!Array.isArray(s.announcements)) s.announcements = [];
@@ -109,6 +117,7 @@ export type FetchItem = {
   batch: string; i: number; query: string; folder?: string;
   status: "starting" | "queued" | "downloading" | "retrying" | "done" | "error" | "cancelled";
   percent: number; title: string; files: string[]; error: string;
+  song?: YtSong;   // picked from a playlist or a search, so it can be tried again
 };
 
 export class App {
@@ -220,6 +229,12 @@ export class App {
     requestAnimationFrame(step);
   }
 
+  /** The saved settings and theme, before anything else: a phone may wait long for its PC. */
+  dress() {
+    this.settings = load();
+    applyTheme(this.themeNow());
+  }
+
   async init() {
     this.settings = load();
     applyTheme(this.themeNow());
@@ -245,6 +260,7 @@ export class App {
       // A connected phone has the music, whether or not it is playing yet: the PC stays quiet.
       await onRemoteChanged((r) => { this.phoneOnAir = r.listening || !!r.phones; this.pcMuted = r.pcMuted; });
       remote.state().then((r) => { this.phoneOnAir = r.listening || !!r.phones; this.pcMuted = r.pcMuted; }).catch(() => {});
+      await onRemoteVolume((v) => { this.settings.volume = v; this.save(); });
       remote.pushSettings(this.settings).catch(() => {});
     }
     if (!import.meta.env.DEV && !onPhone) checkUpdate().then((u) => { this.update = u; this.autoUpdate(); }).catch(() => {});
@@ -262,16 +278,19 @@ export class App {
     this.devices = onPhone ? [] : await engine.devices().catch(() => []);
     if (this.settings.device && !onPhone) await engine.device(this.settings.device);
     await engine.volume(this.settings.volume);
+    if (!onPhone) await engine.eq(this.settings.eq.on, $state.snapshot(this.settings.eq.gains)).catch(() => {});
     await engine.voiceDuck(this.settings.duck).catch(() => {});
     this.announcer.start();
     this.autoSounds.start();
     if (this.settings.folders.length) this.rescan();
     // New files show up on their own: when the window comes back, and every two minutes.
-    const fresh = () => {
+    const fresh = async () => {
+      if (onPhone && await this.followPc()) return;
       if (this.settings.folders.length && !this.scanning && Date.now() - this.lastScan > 15_000) this.rescan();
     };
-    window.addEventListener("focus", fresh);
-    setInterval(fresh, 120_000);
+    window.addEventListener("focus", () => void fresh());
+    if (onPhone) document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") void fresh(); });
+    setInterval(() => void fresh(), 120_000);
     // Keep detail for the two visible decks. The bar overview is available as soon as the set is planned.
     let fineBusy = false;
     setInterval(async () => {
@@ -597,8 +616,27 @@ export class App {
   }
 
   /** Phone mode: catch up with the set after the connection to the PC came back. */
-  resync() {
-    return this.rejoin();
+  async resync() {
+    await this.rejoin();
+    await this.followPc();
+  }
+
+  private pcMusic = "";
+  /** On a phone: take over the PC's folders and playlists when they changed there. The app can
+   *  stay open for days in the background, so reading them only at the start is not enough.
+   *  True when something changed and the songs were read again. */
+  async followPc(): Promise<boolean> {
+    const pc = await remote.settings().catch(() => null);
+    if (!pc || typeof pc !== "object" || !Array.isArray(pc.folders)) return false;
+    const music = { folders: pc.folders as string[], playlists: Array.isArray(pc.playlists) ? pc.playlists as Playlist[] : [],
+      songGenre: (pc.songGenre && typeof pc.songGenre === "object" ? pc.songGenre : {}) as Settings["songGenre"] };
+    const now = JSON.stringify(music);
+    if (now === this.pcMusic) return false;
+    this.pcMusic = now;
+    Object.assign(this.settings, music);
+    this.save();
+    await this.rescan();
+    return true;
   }
 
   setTheme(id: string) {
@@ -722,25 +760,50 @@ export class App {
   /** Downloads, newest first: one line per song, updated live by the engine (on the PC and on
    *  every phone). Only the screen that started a batch adds its songs to a playlist or the set. */
   fetches = $state<FetchItem[]>([]);
-  private myBatches = new Map<string, { request: boolean; playlist: string | null }>();
+  private myBatches = new Map<string, { request: boolean; playlist: string | null; n: number }>();
+  /** The Get songs window: open, and what it opened for. */
+  /** The clip window: which transition of the set it is making a video of. */
+  clip = $state<{ i: number; a: string; b: string } | null>(null);
+  getSongs = $state<{ folder?: string; playlist?: string | null } | null>(null);
 
   /** Download songs (links or names, one per line). Each joins the library the moment it is
    *  there; with request on, each also goes into the running set after the next song. */
-  async download(text: string, opts: { request?: boolean; playlist?: string | null; folder?: string } = {}) {
+  async download(text: string, opts: { songs?: YtSong[]; request?: boolean; playlist?: string | null; folder?: string; sub?: string } = {}) {
     const batch = Math.random().toString(36).slice(2, 10);
-    this.myBatches.set(batch, { request: !!opts.request, playlist: opts.playlist ?? null });
+    const queries = text.split("\n").filter((l) => l.trim());
+    const n = queries.length + (opts.songs?.length ?? 0);
+    this.myBatches.set(batch, { request: !!opts.request, playlist: opts.playlist ?? null, n });
     try {
-      const { files, folder } = await engine.fetch(text.split("\n"), opts.folder, batch);
+      const { files, folder } = await engine.fetch(queries, opts.songs ?? [], opts.folder, opts.sub, batch);
       const norm = (p: string) => p.replace(/[\/]+$/, "").replace(/\//g, "\\").toLowerCase();
       const f = norm(folder);
       const inside = this.settings.folders.some((d) => f === norm(d) || f.startsWith(norm(d) + "\\"));
       if (!inside && files.length) await this.addFolder(folder);
       else if (files.length) await this.rescan();   // the library list follows the disk, whatever the item events did
       const failed = this.fetches.filter((x) => x.batch === batch && x.status === "error").length;
-      if (failed) this.toast(`${failed} song${failed === 1 ? "" : "s"} could not be downloaded. The list in the Library says why.`, "error");
+      if (n > 3 && files.length) this.toast(`${files.length} of ${n} songs downloaded`);
+      if (failed) this.toast(`${failed} song${failed === 1 ? "" : "s"} could not be downloaded. The list in Get songs says why.`, "error");
     } catch (e) {
       this.toast(`Download failed: ${e instanceof Error ? e.message : e}`, "error");
-      this.fetches = this.fetches.map((x) => x.batch === batch && !["done", "error"].includes(x.status) ? { ...x, status: "error", error: String(e) } : x);
+      this.fetches = this.fetches.map((x) => x.batch === batch && !["done", "error", "cancelled"].includes(x.status) ? { ...x, status: "error", error: String(e) } : x);
+    }
+  }
+
+  /** Stop everything that is still waiting or downloading, or one song. */
+  cancelFetch(x?: FetchItem) {
+    const live = this.fetches.filter((f) => !["done", "error", "cancelled"].includes(f.status));
+    const jobs = x ? [engine.fetchCancel(x.batch, x.i)] : [...new Set(live.map((f) => f.batch))].map((b) => engine.fetchCancel(b));
+    Promise.all(jobs).catch((e) => this.toast(String(e), "error"));
+  }
+
+  /** Try the failed songs again, into the folder they were meant for. */
+  retryFetches() {
+    const bad = this.fetches.filter((x) => x.status === "error");
+    this.fetches = this.fetches.filter((x) => x.status !== "error");
+    for (const folder of new Set(bad.map((x) => x.folder))) {
+      const f = bad.filter((x) => x.folder === folder);
+      void this.download(f.filter((x) => !x.song).map((x) => x.query).join("\n"),
+        { songs: f.flatMap((x) => (x.song ? [x.song] : [])), folder, playlist: this.myBatches.get(f[0].batch)?.playlist });
     }
   }
 
@@ -751,7 +814,7 @@ export class App {
   private onFetch(it: FetchItem) {
     const i = this.fetches.findIndex((x) => x.batch === it.batch && x.i === it.i);
     const was = i >= 0 ? this.fetches[i] : null;
-    if (i >= 0) this.fetches[i] = it; else this.fetches = [it, ...this.fetches].slice(0, 60);
+    if (i >= 0) this.fetches[i] = it; else this.fetches = [it, ...this.fetches].slice(0, 2000);
     if (it.status !== "done" || was?.status === "done" || !it.files?.length) return;
     // In the library at once, analysed in the background.
     const have = new Set(this.tracks.map((t) => t.path));
@@ -765,7 +828,7 @@ export class App {
     if (mine.playlist) this.addToPlaylist(mine.playlist, it.files);
     if (mine.request && this.timeline) {
       for (const p of it.files.slice(0, 1)) void this.request(p);
-    } else {
+    } else if (mine.n <= 3) {
       this.toast(`Downloaded ${titleFromPath(it.files[0])}`);
     }
   }
@@ -1155,6 +1218,15 @@ export class App {
   async setVolume(v: number) {
     this.settings.volume = v;
     await engine.volume(v);
+    this.save();
+  }
+
+  /** The equalizer: switched on or off, or new gains in dB (which also switches it on). */
+  setEq(change: { on?: boolean; gains?: number[] }) {
+    const eq = this.settings.eq;
+    if (change.gains) eq.gains = change.gains.map((g) => Math.max(-EQ_MAX, Math.min(EQ_MAX, g)));
+    eq.on = change.on ?? true;
+    engine.eq(eq.on, $state.snapshot(eq.gains)).catch((e) => this.toast(String(e), "error"));
     this.save();
   }
 
