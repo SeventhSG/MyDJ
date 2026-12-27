@@ -1014,6 +1014,8 @@ def plan_move(a: TrackContext, b: TrackContext, history: list[TransitionPlan], J
         if p.b_vox_on is not None and not _near(startsB, p.b_vox_on, 0.4):
             p.score -= 3.0
             p.reasons.append("(B's rapper would come in partway through a verse)")
+    from . import taste
+    taste.adjust(cands, ta, tb, st_b.label, lambda d: bang(tb, d) >= BANG_DB or _power_lift(tb, d) > 0, fit)
     # Real DJs (tools/mixlearn): keep the set's mix of handover kinds near what DJs of the genre
     # use, and do not let one move win every near tie (Ozan, 2026-12-12: "it got repetitive").
     from . import djprior
