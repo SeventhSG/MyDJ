@@ -75,6 +75,9 @@ jobs:
           data="$HOME/Library/Application Support/MyDJ"
           export LOCALAPPDATA="$HOME/Library/Application Support" PYTHONPATH=/Applications/MyDJ.app/Contents/Resources/engine/src PYTHONPYCACHEPREFIX=/tmp/pyc
           py="$data/engine/.venv/bin/python"
+          # The same settings the app gives its engine (sidecar.rs), space in the path included.
+          yt=/Applications/MyDJ.app/Contents/Resources/engine/YT7th
+          export MYDJ_YT7TH_DIR="$yt" YT7TH_ENGINE_CMD="'$py' '$yt/main.py' --serve" PATH="$data/engine/.venv/bin:$PATH"
           "$py" tools/make_test_tracks.py /tmp/songs
           ls /tmp/songs
           set -- /tmp/songs/*.wav
