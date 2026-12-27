@@ -120,7 +120,11 @@ async fn phone_call(h: tauri::AppHandle, cmd: String, a: Value) -> Result<Value,
             if remote::PC_ONLY_AI.contains(&c.as_str()) {
                 return Err("That works only on the PC".into());
             }
-            ai_call(st, c, g("args").cloned().unwrap_or(json!({}))).await
+            let args = g("args").cloned().unwrap_or(json!({}));
+            if c == "fetch" && !remote::phone_may_save_to(&h.state::<RemoteState>().settings(), args.get("to")) {
+                return Err("Pick a folder that is already in MyDJ on the PC".into());
+            }
+            ai_call(st, c, args).await
         }
         "engine_setup" => Ok(json!(engine_setup())),
         // The PC's own volume, from a phone in Remote mode. The window shows it and saves it.

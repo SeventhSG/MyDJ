@@ -862,7 +862,23 @@ pub const PHONE_COMMANDS: &[&str] = &[
 ];
 
 /// Engine commands that stay at the PC: they read or write files the phone names, or install.
-pub const PC_ONLY_AI: &[&str] = &["update.fetch", "deck.export", "deck.import", "engine.reload"];
+pub const PC_ONLY_AI: &[&str] = &[
+    "update.fetch", "deck.export", "deck.import", "engine.reload",
+    "clip.make", "clip.write", "clip.finish", "clip.drop",
+];
+
+/// Songs a phone asks for may only land in a folder the PC already uses for music (its settings
+/// name them), never in one the phone makes up. No folder means the PC's own MyDJ folder.
+pub fn phone_may_save_to(settings: &Value, to: Option<&Value>) -> bool {
+    let to = match to {
+        None | Some(Value::Null) => return true,
+        Some(Value::String(t)) if t.is_empty() => return true,
+        Some(Value::String(t)) => t.as_str(),
+        Some(_) => return false,
+    };
+    settings.get("getFolder").and_then(Value::as_str) == Some(to)
+        || settings.get("folders").and_then(Value::as_array).is_some_and(|f| f.iter().any(|x| x.as_str() == Some(to)))
+}
 
 #[cfg(test)]
 mod tests {
@@ -905,6 +921,22 @@ mod tests {
         h.run(&hi, &mut out2);
         let peak = out2[200..].iter().fold(0f32, |m, v| m.max(v.abs()));
         assert!(peak < 0.01, "{peak}");
+    }
+
+    #[test]
+    fn phones_save_songs_only_where_the_pc_does() {
+        let s = json!({ "getFolder": "D:\\Songs", "folders": ["C:\\Music", "D:\\Party"] });
+        for ok in [json!(null), json!(""), json!("D:\\Songs"), json!("C:\\Music")] {
+            assert!(phone_may_save_to(&s, Some(&ok)), "{ok}");
+        }
+        assert!(phone_may_save_to(&s, None));
+        for bad in [json!("C:\\Windows"), json!("C:\\Music\\..\\x"), json!(["C:\\Music"]), json!(1)] {
+            assert!(!phone_may_save_to(&s, Some(&bad)), "{bad}");
+        }
+        assert!(!phone_may_save_to(&Value::Null, Some(&json!("C:\\Music"))));
+        for cmd in ["clip.make", "clip.write", "clip.finish", "clip.drop", "deck.export"] {
+            assert!(PC_ONLY_AI.contains(&cmd));
+        }
     }
 
     #[test]
