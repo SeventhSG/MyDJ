@@ -1474,6 +1474,18 @@ def handle(s: Session, cmd: str, a: dict):
         # The folder the songs landed in, so the UI adds it to the library (or rescans it) without
         # guessing it from a file path.
         return {"files": [str(f) for f in files], "folder": str(folder.resolve())}
+    if cmd.startswith("clip."):
+        # One transition as a short video to share (clip.py).
+        from . import clip
+
+        if cmd == "clip.make":
+            return clip.make(s, int(a.get("i", -1)), str(a.get("a") or ""), str(a.get("b") or ""))
+        if cmd == "clip.write":
+            return clip.write(a.get("id"), a.get("at"), a.get("data"))
+        if cmd == "clip.finish":
+            return clip.finish(a.get("id"), str(a.get("name") or ""), a.get("folder"))
+        if cmd == "clip.drop":
+            return clip.drop(a.get("id"))
     if cmd.startswith("offline."):
         # The set as one finished mix for a phone to keep (offline.py).
         from . import offline
@@ -1492,7 +1504,7 @@ def handle(s: Session, cmd: str, a: dict):
 
 
 # Slow, but must not wait behind song analysis: an announcement is due now.
-OWN_THREAD = {"voice.say", "voice.list", "sfx.list", "sfx.decode", "deck.export", "deck.import", "update.fetch",
+OWN_THREAD = {"clip.make", "clip.write", "clip.finish", "clip.drop", "voice.say", "voice.list", "sfx.list", "sfx.decode", "deck.export", "deck.import", "update.fetch",
               "set.fine", "fetch", "fetch.cancel", "youtube.search", "youtube.list", "offline.make", "offline.list", "offline.read", "offline.drop"}   # a download takes minutes: never block the deck behind it   # long file work must not wait behind analysis
 
 QUICK = {"ping", "player.position", "stream.stop", "stream.start", "set.state", "set.clear", "move.skip", "move.rate", "move.note", "move.noted", "offline.cancel"}

@@ -254,8 +254,9 @@ export class Signal {
     fx: { aber: 0, blur: 0, jit: 0, trail: 0.4, flash: 0, desat: 0, zoom: 0 },
   };
 
-  constructor(private src: VizSource) {
-    if (typeof matchMedia !== "undefined") this.reduce = matchMedia("(prefers-reduced-motion: reduce)").matches;
+  constructor(private src: VizSource, reduce?: boolean) {
+    if (reduce !== undefined) this.reduce = reduce;
+    else if (typeof matchMedia !== "undefined") this.reduce = matchMedia("(prefers-reduced-motion: reduce)").matches;
   }
 
   private poll(now: number, playing: boolean) {

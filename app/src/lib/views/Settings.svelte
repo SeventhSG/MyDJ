@@ -10,6 +10,7 @@
   import type { EdgeVoice } from "../engine";
   import { languages, voiceLabel, voiceParts, voicePlace } from "../voices";
   import { checkUpdate, currentVersion } from "../update";
+  import { open as pickFolder } from "@tauri-apps/plugin-dialog";
   import { openUrl } from "@tauri-apps/plugin-opener";
   import PhoneSettings from "../ui/PhoneSettings.svelte";
   import { onPhone, phone } from "../phone.svelte";
@@ -139,6 +140,11 @@
     for (const g of scroller.querySelectorAll<HTMLElement>(".group[id]")) if (g.getBoundingClientRect().top <= top) cur = g.id;
     here = cur;
   }
+  async function clipFolder() {
+    const dir = await pickFolder({ directory: true, multiple: false, title: "Where should the videos go?", defaultPath: app.settings.clips.folder || undefined }).catch(() => null);
+    if (typeof dir === "string") { app.settings.clips.folder = dir; app.save(); }
+  }
+
   import PhoneSound from "$lib/ui/PhoneSound.svelte";
   import PhonePair from "$lib/ui/PhonePair.svelte";
   import { haptics } from "$lib/phoneNative.svelte";
@@ -153,6 +159,7 @@
       <button class="pn" class:on={here === "set-theme"} onclick={() => jump("set-theme")}>Theme</button>
       <button class="pn" class:on={here === "set-sets"} onclick={() => jump("set-sets")}>Sets</button>
       <button class="pn" class:on={here === "set-visuals"} onclick={() => jump("set-visuals")}>Visuals</button>
+      {#if !onPhone}<button class="pn" class:on={here === "set-clips"} onclick={() => jump("set-clips")}>Transition videos</button>{/if}
       <button class="pn" class:on={here === "set-announcements"} onclick={() => jump("set-announcements")}>Announcements</button>
       <button class="pn" class:on={here === "set-non-commercial-use"} onclick={() => jump("set-non-commercial-use")}>Non-commercial use</button>
       <button class="pn" class:on={here === "set-ai-engine"} onclick={() => jump("set-ai-engine")}>AI engine</button>
@@ -296,6 +303,19 @@
       </p>
     </div>
   </div>
+
+  {#if !onPhone}
+    <div class="group" id="set-clips">
+      <div class="gh"><h2 class="h2">Transition videos</h2><p class="muted">Where the videos you make from the deck are saved.</p></div>
+      <div class="ctl">
+        <div class="row" style="align-items: center">
+          <span class="clipdir">{app.settings.clips.folder || `MyDJ, in your ${isMac ? "Movies" : "Videos"} folder`}</span>
+          <button class="btn" onclick={clipFolder}>Choose folder</button>
+          {#if app.settings.clips.folder}<button class="btn ghost" onclick={() => { app.settings.clips.folder = ""; app.save(); }}>Use the default</button>{/if}
+        </div>
+      </div>
+    </div>
+  {/if}
 
   <div class="group" id="set-announcements">
     <div class="gh">

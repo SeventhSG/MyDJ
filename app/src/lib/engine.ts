@@ -87,6 +87,12 @@ export type AddonsState = {
 /** A call from an addon, for the UI to carry out and answer. */
 export type AddonCall = { id: number; addon: string; name: string; action: string; args: Record<string, unknown> };
 
+/** One transition, cut for a video: the sound levels per frame and what the picture needs. */
+export type ClipData = {
+  id: string; t0: number; seconds: number; fps: number; drop: number; frames: number; levels: string;
+  decks: DeckPlan[]; transition: { a: number; b: number; start: number; end: number; move: string }; folder: string;
+};
+
 export const addons = {
   state: () => invoke<AddonsState>("addons_state"),
   enable: (id: string, on: boolean) => invoke<void>("addon_enable", { id, on }),
@@ -144,6 +150,10 @@ export const engine = {
   fetchCancel: (batch: string, i?: number) => ai<unknown>("fetch.cancel", { batch, i }),
   playFrom: (t: number, scratch?: boolean) => invoke<void>("play_from", { t, scratch }),
   fine: (want: { index: number; key: string }[]) => ai<{ fine: Record<string, number[][]> }>("set.fine", { want }),
+  clipMake: (i: number, a: string, b: string) => ai<ClipData>("clip.make", { i, a, b }),
+  clipWrite: (id: string, at: number, data: string) => ai<{ size: number }>("clip.write", { id, at, data }),
+  clipFinish: (id: string, name: string, folder?: string) => ai<{ file: string; size: number }>("clip.finish", { id, name, folder }),
+  clipDrop: (id: string) => ai<unknown>("clip.drop", { id }),
   state: () => ai<{ timeline: Timeline | null; streaming: boolean; mood: string; ready: number[] }>("set.state"),
   playerState: () => invoke<{ playing: boolean; t: number; speed?: number; targetSpeed?: number }>("player_state"),
   ttsKeySet: (provider: string, key: string) => invoke<void>("tts_key_set", { provider, key }),

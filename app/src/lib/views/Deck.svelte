@@ -28,6 +28,8 @@
   import EjectIcon from "phosphor-svelte/lib/EjectIcon";
   import FloppyDiskIcon from "phosphor-svelte/lib/FloppyDiskIcon";
   import ExportIcon from "phosphor-svelte/lib/ExportIcon";
+  import FilmStripIcon from "phosphor-svelte/lib/FilmStripIcon";
+  import { onPhone } from "../phone.svelte";
   import ThumbsUpIcon from "phosphor-svelte/lib/ThumbsUpIcon";
   import StarIcon from "phosphor-svelte/lib/StarIcon";
   import ChatTextIcon from "phosphor-svelte/lib/ChatTextIcon";
@@ -490,6 +492,9 @@
               {/if}
               <button class="thumb" class:on={mine === 1} onclick={() => rate(1)} aria-pressed={mine === 1} aria-label="Thumbs up on this transition" title="Good mix: do more like this"><ThumbsUpIcon size={14} weight={mine === 1 ? "fill" : "regular"} /></button>
               <button class="thumb" class:on={mine === -1} onclick={() => rate(-1)} aria-pressed={mine === -1} aria-label="Thumbs down on this transition" title="Bad mix: do less like this"><ThumbsDownIcon size={14} weight={mine === -1 ? "fill" : "regular"} /></button>
+              {#if !onPhone}
+                <button class="thumb" onclick={() => (app.clip = { i: rateable.i, a: tl!.decks[rateable.x.a].path, b: tl!.decks[rateable.x.b].path })} aria-label="Make a video of this transition" title="Make a video of this transition"><FilmStripIcon size={14} /></button>
+              {/if}
               {#if DEV}
                 <button class="thumb" class:on={commenting || commented[voteKey(rateable.x)]} onclick={() => { commenting = !commenting; commentFor = commenting && rateable ? { i: rateable.i, key: voteKey(rateable.x) } : null; }} aria-pressed={commenting} aria-label="Comment on this transition" title="Leave a comment"><ChatTextIcon size={14} weight={commented[voteKey(rateable.x)] ? "fill" : "regular"} /></button>
               {/if}

@@ -13,6 +13,7 @@
   import ApertureIcon from "phosphor-svelte/lib/ApertureIcon";
   import Celebrate from "$lib/ui/Celebrate.svelte";
   import { season, countdown, celebrating, startSeasonClock } from "$lib/season.svelte";
+  import ClipMaker from "$lib/ui/ClipMaker.svelte";
   import GetSongs from "$lib/ui/GetSongs.svelte";
   import AiSetup from "$lib/views/AiSetup.svelte";
   import EngineSetup from "$lib/views/EngineSetup.svelte";
@@ -169,6 +170,7 @@
 
 {#if app.setupOpen}<AiSetup />{/if}
 {#if app.getSongs}<GetSongs />{/if}
+{#if app.clip}{#key app.clip}<ClipMaker want={app.clip} />{/key}{/if}
 {#if app.engineSetup}<EngineSetup />{/if}
 
 <div class="toasts" class:phone={onPhone} aria-live="polite">

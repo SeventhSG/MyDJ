@@ -32,6 +32,15 @@ export function installDemo() {
       if (c === "set.plan" || c === "set.request") return tl;
       // The phone layout opens with the set already on the PC's decks.
       if (c === "set.state" && phoneDemo) return { timeline: tl, streaming: false, mood: "normal", ready: tl.decks.map((_: unknown, i: number) => i) };
+      if (c === "clip.make") {
+        const levels = new Uint8Array(900 * 24).map((_, k) => 90 + 120 * Math.abs(Math.sin(k * 0.37 + (k / 24) * 0.21)));
+        let s = ""; for (const b of levels) s += String.fromCharCode(b);
+        return { id: "demo", t0: 100, seconds: 30, fps: 30, drop: 118, frames: 900, levels: btoa(s), folder: "C:\\Users\\Demo\\Videos\\MyDJ",
+          transition: { a: 0, b: 1, start: 108, end: 118, move: "blend" },
+          decks: [0, 1].map((i) => ({ index: i, title: tracks[i]?.title ?? `Demo song ${i + 1}`, start: i * 108, end: 118 + i * 100, bpm: 124, bar_s: 1.935, phase0: 0, bars: [] })) };
+      }
+      if (c === "clip.write") return { size: args.args.at + atob(args.args.data).length };
+      if (c === "clip.finish") return { file: "C:\\Users\\Demo\\Videos\\MyDJ\\Demo.mp4", size: 1 };
       if (c === "youtube.list" || c === "youtube.search") {
         await new Promise((r) => setTimeout(r, 300));
         const songs = Array.from({ length: c === "youtube.list" ? 182 : 8 }, (_, i) => {

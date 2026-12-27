@@ -38,6 +38,7 @@ type Settings = {
   playlists: Playlist[];
   songGenre: Record<string, string>;   // a song's own genre, over the playlist's
   visuals: "auto" | "full" | "light";  // light: half-rate deck, no animated hands or spectrum
+  clips: { shape: "tall" | "wide"; eq: "auto" | "bars" | "ring" | "wave" | "dots"; folder: string };   // folder empty = Videos
   getFolder: string;     // where downloaded songs go; empty = the MyDJ folder
   autoUpdate: boolean;   // fetch and install new versions without asking
   seasonal: boolean;     // the holiday theme from 1 December to 6 January
@@ -78,6 +79,7 @@ const DEFAULTS: Settings = {
   playlists: [],
   songGenre: {},
   visuals: "auto",
+  clips: { shape: "tall", eq: "auto", folder: "" },
   getFolder: "",
   autoUpdate: true,
   seasonal: false,
@@ -760,6 +762,8 @@ export class App {
   fetches = $state<FetchItem[]>([]);
   private myBatches = new Map<string, { request: boolean; playlist: string | null; n: number }>();
   /** The Get songs window: open, and what it opened for. */
+  /** The clip window: which transition of the set it is making a video of. */
+  clip = $state<{ i: number; a: string; b: string } | null>(null);
   getSongs = $state<{ folder?: string; playlist?: string | null } | null>(null);
 
   /** Download songs (links or names, one per line). Each joins the library the moment it is
