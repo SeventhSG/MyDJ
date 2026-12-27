@@ -105,6 +105,14 @@ fn de<T: serde::de::DeserializeOwned>(v: Option<&Value>) -> Result<T, String> {
     serde_json::from_value(v.cloned().unwrap_or(Value::Null)).map_err(|e| format!("bad arguments: {e}"))
 }
 
+/// The voice a phone asks for. The address of a custom voice service comes from the PC's own
+/// settings: the saved key is sent there, so a phone must not choose it.
+fn phone_voice(h: &tauri::AppHandle, opts: Option<&Value>) -> Result<VoiceOpts, String> {
+    let mut o: VoiceOpts = de(opts)?;
+    o.endpoint = h.state::<RemoteState>().settings().get("ttsEndpoint").and_then(Value::as_str).unwrap_or_default().into();
+    Ok(o)
+}
+
 /// One UI command sent by a phone: the same commands the window calls, minus those that only
 /// make sense at the PC (installing, file dialogs, keys, devices, folders in Explorer).
 async fn phone_call(h: tauri::AppHandle, cmd: String, a: Value) -> Result<Value, String> {
@@ -117,13 +125,7 @@ async fn phone_call(h: tauri::AppHandle, cmd: String, a: Value) -> Result<Value,
     match cmd.as_str() {
         "ai_call" => {
             let c: String = de(g("cmd"))?;
-            if remote::PC_ONLY_AI.contains(&c.as_str()) {
-                return Err("That works only on the PC".into());
-            }
-            let args = g("args").cloned().unwrap_or(json!({}));
-            if c == "fetch" && !remote::phone_may_save_to(&h.state::<RemoteState>().settings(), args.get("to")) {
-                return Err("Pick a folder that is already in MyDJ on the PC".into());
-            }
+            let args = remote::phone_ai(&h.state::<RemoteState>().settings(), &c, g("args").cloned().unwrap_or(json!({})))?;
             ai_call(st, c, args).await
         }
         "engine_setup" => Ok(json!(engine_setup())),
@@ -151,8 +153,8 @@ async fn phone_call(h: tauri::AppHandle, cmd: String, a: Value) -> Result<Value,
         "player_state" => Ok(player_state(st)),
         "player_bands" => Ok(json!(player_bands(st))),
         "tts_key_has" => tts_key_has(de(g("provider"))?).map(|b| json!(b)),
-        "voice_say" => voice_say(st, de(g("text"))?, de(g("opts"))?).await,
-        "voice_prepare" => voice_prepare(st, de(g("text"))?, de(g("opts"))?).await,
+        "voice_say" => voice_say(st, de(g("text"))?, phone_voice(&h, g("opts"))?).await,
+        "voice_prepare" => voice_prepare(st, de(g("text"))?, phone_voice(&h, g("opts"))?).await,
         "voice_play" => voice_play(st, de(g("id"))?).map(|v| json!(v)),
         "voice_drop" => {
             voice_drop(st, de(g("id"))?);

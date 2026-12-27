@@ -861,23 +861,84 @@ pub const PHONE_COMMANDS: &[&str] = &[
     "sfx_load", "sfx_play", "remote_settings", "remote_pc_speakers", "app_version", "remote_pc_volume",
 ];
 
-/// Engine commands that stay at the PC: they read or write files the phone names, or install.
-pub const PC_ONLY_AI: &[&str] = &[
-    "update.fetch", "deck.export", "deck.import", "engine.reload",
-    "clip.make", "clip.write", "clip.finish", "clip.drop",
+/// The engine commands a phone may run. Anything else stays at the PC: what installs, or reads and
+/// writes files anywhere (deck files, transition videos).
+pub const PHONE_AI: &[&str] = &[
+    "ping", "library.scan", "library.analyze", "set.plan", "set.state", "set.fine", "set.request", "set.append",
+    "set.focus", "set.saved", "set.clear", "move.rate", "move.note", "move.noted", "sfx.list", "voice.list",
+    "fetch", "fetch.cancel", "youtube.search", "youtube.list",
+    "offline.make", "offline.list", "offline.read", "offline.drop", "offline.cancel",
 ];
 
-/// Songs a phone asks for may only land in a folder the PC already uses for music (its settings
-/// name them), never in one the phone makes up. No folder means the PC's own MyDJ folder.
-pub fn phone_may_save_to(settings: &Value, to: Option<&Value>) -> bool {
-    let to = match to {
-        None | Some(Value::Null) => return true,
-        Some(Value::String(t)) if t.is_empty() => return true,
-        Some(Value::String(t)) => t.as_str(),
-        Some(_) => return false,
+/// The folders with music on this PC: the ones in its settings, and where downloads go.
+fn music_folders(settings: &Value) -> Vec<String> {
+    let mut out: Vec<String> = settings.get("folders").and_then(Value::as_array).into_iter().flatten()
+        .chain(settings.get("getFolder"))
+        .filter_map(Value::as_str).filter(|f| !f.trim().is_empty()).map(str::to_string).collect();
+    // The engine's own download folder (ytsource.default_library).
+    let own = std::env::var_os("LOCALAPPDATA")
+        .and_then(|d| std::fs::read_to_string(PathBuf::from(d).join("MyDJ").join("settings.json")).ok())
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .and_then(|v| v.get("library").and_then(Value::as_str).map(PathBuf::from))
+        .or_else(|| std::env::home_dir().map(|h| h.join("Music").join("MyDJ")));
+    out.extend(own.map(|p| p.to_string_lossy().into_owned()));
+    out
+}
+
+/// Whether a path is one of these folders or lies in one. Compared as text: nothing is opened.
+fn inside(path: &str, folders: &[String]) -> bool {
+    let plain = |p: &str| if cfg!(windows) { p.replace('/', "\\").to_lowercase() } else { p.to_string() };
+    let sep = if cfg!(windows) { '\\' } else { '/' };
+    let p = plain(path);
+    !p.split(sep).any(|part| part == "..")
+        && folders.iter().any(|f| {
+            let f = plain(f);
+            let f = f.trim_end_matches(sep);
+            !f.is_empty() && p.strip_prefix(f).is_some_and(|rest| rest.is_empty() || rest.starts_with(sep))
+        })
+}
+
+/// Check an engine command from a phone against the PC's settings, and give the arguments to run
+/// it with. A phone can name only songs and folders of the PC's own library.
+pub fn phone_ai(settings: &Value, cmd: &str, mut args: Value) -> Result<Value, String> {
+    if !PHONE_AI.contains(&cmd) {
+        return Err("That works only on the PC".into());
+    }
+    let strings = |v: &Value| -> Option<Vec<String>> {
+        v.as_array()?.iter().map(|x| x.as_str().map(str::to_string)).collect()
     };
-    settings.get("getFolder").and_then(Value::as_str) == Some(to)
-        || settings.get("folders").and_then(Value::as_array).is_some_and(|f| f.iter().any(|x| x.as_str() == Some(to)))
+    match cmd {
+        "library.scan" => {
+            let mine = settings.get("folders").and_then(strings).ok_or("MyDJ on the PC is still starting")?;
+            let all = music_folders(settings);
+            // Always with the PC's own folders: a scan also clears what the engine no longer needs.
+            let mut list = mine;
+            for f in args.get("folders").and_then(strings).unwrap_or_default() {
+                if inside(&f, &all) && !list.contains(&f) {
+                    list.push(f);
+                }
+            }
+            args = json!({ "folders": list });
+        }
+        "library.analyze" | "set.plan" | "set.append" | "set.request" => {
+            let songs = match cmd {
+                "set.request" => args.get("path").and_then(Value::as_str).map(|p| vec![p.to_string()]),
+                _ => args.get("paths").and_then(strings),
+            }
+            .ok_or("bad arguments")?;
+            let all = music_folders(settings);
+            if !songs.iter().all(|p| inside(p, &all)) {
+                return Err("That song is not in a folder of MyDJ on the PC".into());
+            }
+        }
+        "fetch" => match args.get("to") {
+            None | Some(Value::Null) => {}
+            Some(Value::String(t)) if t.is_empty() || inside(t, &music_folders(settings)) => {}
+            _ => return Err("Pick a folder that is already in MyDJ on the PC".into()),
+        },
+        _ => {}
+    }
+    Ok(args)
 }
 
 #[cfg(test)]
@@ -924,18 +985,35 @@ mod tests {
     }
 
     #[test]
-    fn phones_save_songs_only_where_the_pc_does() {
-        let s = json!({ "getFolder": "D:\\Songs", "folders": ["C:\\Music", "D:\\Party"] });
-        for ok in [json!(null), json!(""), json!("D:\\Songs"), json!("C:\\Music")] {
-            assert!(phone_may_save_to(&s, Some(&ok)), "{ok}");
+    fn phones_stay_in_the_music_folders() {
+        let root = if cfg!(windows) { "D:\\Music" } else { "/Music" };
+        let sep = if cfg!(windows) { "\\" } else { "/" };
+        let at = |p: &[&str]| format!("{root}{sep}{}", p.join(sep));
+        let s = json!({ "folders": [root], "getFolder": "" });
+        let song = at(&["Party", "a.mp3"]);
+        for cmd in ["set.plan", "library.analyze", "set.append"] {
+            assert!(phone_ai(&s, cmd, json!({ "paths": [song] })).is_ok());
+            for bad in [at(&["..", "x.mp3"]), format!("{root}2{sep}a.mp3"), "C:\\x.mp3".into(), "\\\\host\\share\\a.mp3".into()] {
+                assert!(phone_ai(&s, cmd, json!({ "paths": [song, bad] })).is_err(), "{bad}");
+            }
+            assert!(phone_ai(&s, cmd, json!({ "paths": [1] })).is_err());
+            assert!(phone_ai(&s, cmd, json!({})).is_err());
         }
-        assert!(phone_may_save_to(&s, None));
-        for bad in [json!("C:\\Windows"), json!("C:\\Music\\..\\x"), json!(["C:\\Music"]), json!(1)] {
-            assert!(!phone_may_save_to(&s, Some(&bad)), "{bad}");
+        assert!(phone_ai(&s, "set.request", json!({ "path": song })).is_ok());
+        assert!(phone_ai(&s, "set.request", json!({ "path": "C:\\x.mp3" })).is_err());
+        // A scan always covers the PC's folders, and drops the ones the phone made up.
+        let sub = at(&["New"]);
+        let got = phone_ai(&s, "library.scan", json!({ "folders": ["C:\\", sub] })).unwrap();
+        assert_eq!(got, json!({ "folders": [root, sub] }));
+        assert!(phone_ai(&Value::Null, "library.scan", json!({ "folders": [root] })).is_err());
+        for ok in [json!({}), json!({ "to": null }), json!({ "to": "" }), json!({ "to": sub })] {
+            assert!(phone_ai(&s, "fetch", ok.clone()).is_ok(), "{ok}");
         }
-        assert!(!phone_may_save_to(&Value::Null, Some(&json!("C:\\Music"))));
-        for cmd in ["clip.make", "clip.write", "clip.finish", "clip.drop", "deck.export"] {
-            assert!(PC_ONLY_AI.contains(&cmd));
+        for bad in [json!({ "to": "C:\\Windows" }), json!({ "to": [root] })] {
+            assert!(phone_ai(&s, "fetch", bad.clone()).is_err(), "{bad}");
+        }
+        for cmd in ["clip.finish", "clip.write", "deck.export", "deck.import", "update.fetch", "engine.reload", "made.up"] {
+            assert!(phone_ai(&s, cmd, json!({})).is_err(), "{cmd}");
         }
     }
 
