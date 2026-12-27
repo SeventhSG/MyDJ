@@ -146,6 +146,7 @@ export const engine = {
   ttsKeyClear: (provider: string) => invoke<void>("tts_key_clear", { provider }),
   stop: () => invoke<void>("stop"),
   pause: (paused: boolean) => invoke<void>("pause", { paused }),
+  eq: (on: boolean, gains: number[]) => invoke<void>("eq_set", { on, gains }),
   volume: (volume: number) => invoke<void>("set_volume", { volume }),
   bands: () => invoke<number[]>("player_bands"),
   devices: () => invoke<Device[]>("audio_devices"),

@@ -18,6 +18,7 @@ import importlib.util
 import json
 import os
 import re
+import shutil
 import time
 import urllib.parse
 import urllib.request
@@ -68,8 +69,24 @@ def _client_module():
     return mod
 
 
+def _ffmpeg_on_path() -> None:
+    """The downloader looks for a program named ffmpeg. A Mac has none, so MyDJ's own copy, which
+    has its version in the name, is linked under that name."""
+    if shutil.which("ffmpeg"):
+        return
+    from .audio import _ffmpeg
+
+    link = settings_path().parent / "bin" / "ffmpeg"
+    link.parent.mkdir(parents=True, exist_ok=True)
+    link.unlink(missing_ok=True)
+    link.symlink_to(_ffmpeg())
+    os.environ["PATH"] = f"{link.parent}{os.pathsep}{os.environ.get('PATH', '')}"
+
+
 def _ensure_launcher() -> None:
     """In a source checkout there is no bundled engine binary: run YT7th's main.py --serve."""
+    if os.name != "nt":
+        _ffmpeg_on_path()
     if os.getenv("YT7TH_ENGINE_CMD"):
         return
     root = yt7th_dir()

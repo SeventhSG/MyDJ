@@ -1,0 +1,16 @@
+{
+  "bundle": {
+    "resources": {
+      "../../src/mydj/": "engine/src/mydj/",
+      "../../pyproject.toml": "engine/pyproject.toml",
+      "../../uv.lock": "engine/uv.lock",
+      "../../.python-version": "engine/.python-version",
+      "bin/uv": "engine/uv",
+      "../../../YT7th/yt7th_engine/": "engine/YT7th/yt7th_engine/",
+      "../../../YT7th/main.py": "engine/YT7th/main.py",
+      "../../../YT7th/version.py": "engine/YT7th/version.py",
+      "../../../YT7th/LICENSE": "engine/YT7th/LICENSE",
+      "../../../YT7th/hosts/common/": "engine/YT7th/hosts/common/"
+    }
+  }
+}

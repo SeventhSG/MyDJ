@@ -2,22 +2,9 @@
 // and saved decks). With both off the players are left alone. With one on, the sound goes through
 // the browser's audio graph, and back to the plain player if that graph ever stops.
 
-const KEY = "mydj.phone.sound";
-export const EQ_MAX = 12;
-export const BANDS = [
-  { hz: 60, label: "60" }, { hz: 150, label: "150" }, { hz: 400, label: "400" },
-  { hz: 1000, label: "1k" }, { hz: 2400, label: "2.4k" }, { hz: 12000, label: "12k" },
-] as const;
-export const PRESETS: { name: string; gains: number[] }[] = [
-  { name: "Flat", gains: [0, 0, 0, 0, 0, 0] },
-  { name: "More bass", gains: [6, 4, 1, 0, 0, 0] },
-  { name: "Less bass", gains: [-6, -4, -1, 0, 0, 0] },
-  { name: "Vocals", gains: [-3, -1, 1, 4, 3, 0] },
-  { name: "Bright", gains: [0, 0, 0, 1, 3, 5] },
-  { name: "Party", gains: [5, 3, -1, 0, 2, 4] },
-  { name: "Small speaker", gains: [-6, 2, 3, 2, 1, 2] },
-];
+import { BANDS, EQ_MAX, PRESETS, presetName, validGains } from "./eq";
 
+const KEY = "mydj.phone.sound";
 type Chain = { input: GainNode; output: GainNode; set(gains: number[], mono: boolean, now?: boolean): void };
 
 /** The filters. Boosts are taken off the level first, so they do not distort a loud mix. */
@@ -55,7 +42,7 @@ class PhoneSound {
   on = $state(false);
   gains = $state<number[]>([...PRESETS[0].gains]);
   mono = $state(false);
-  readonly preset = $derived(PRESETS.find((p) => p.gains.every((g, i) => g === this.gains[i]))?.name ?? "Custom");
+  readonly preset = $derived(presetName(this.gains));
 
   private ctx: AudioContext | null = null;
   private chain: Chain | null = null;
@@ -71,7 +58,7 @@ class PhoneSound {
       const s = JSON.parse(localStorage.getItem(KEY) ?? "{}");
       this.on = s.on === true;
       this.mono = s.mono === true;
-      if (Array.isArray(s.gains) && s.gains.length === BANDS.length && s.gains.every((g: unknown) => typeof g === "number" && Math.abs(g) <= EQ_MAX)) this.gains = s.gains;
+      this.gains = validGains(s.gains) ?? this.gains;
     } catch { /* defaults */ }
   }
 

@@ -1,5 +1,7 @@
 <script lang="ts">
   import Creativity from "../ui/Creativity.svelte";
+  import Equalizer from "../ui/Equalizer.svelte";
+  import { isMac, KEY_STORE, OWN_VOICE } from "../platform";
   import { app } from "../state.svelte";
   import { engine } from "../engine";
   import { THEMES } from "../themes";
@@ -37,8 +39,8 @@
   }
 
   const PROVIDERS: { id: TtsProvider; name: string; note: string; key: boolean }[] = [
-    { id: "edge", name: "Microsoft online voices (free)", note: "Natural voices in about 75 languages. Needs internet; offline, text in Latin letters falls back to the Windows voice.", key: false },
-    { id: "windows", name: "Windows voice (offline)", note: "Always works, no internet. English only on most PCs: it cannot read Cyrillic.", key: false },
+    { id: "edge", name: "Microsoft online voices (free)", note: `Natural voices in about 75 languages. Needs internet; offline, text in Latin letters falls back to the ${OWN_VOICE}.`, key: false },
+    { id: "windows", name: `${OWN_VOICE} (offline)`, note: isMac ? "Always works, no internet." : "Always works, no internet. English only on most PCs: it cannot read Cyrillic.", key: false },
     { id: "openai", name: "OpenAI speech API", note: "Your own OpenAI API key. Billed by OpenAI.", key: true },
     { id: "elevenlabs", name: "ElevenLabs", note: "Not wired yet: the Microsoft online voices speak for now.", key: true },
     { id: "azure", name: "Azure Speech", note: "Not wired yet: the Microsoft online voices speak for now.", key: true },
@@ -107,7 +109,7 @@
     try {
       await engine.ttsKeySet(app.settings.ttsProvider, keyInput);
       keyInput = "";
-      app.toast("Key saved to Windows Credential Manager");
+      app.toast(`Key saved to ${KEY_STORE}`);
     } catch (e) {
       app.toast(String(e), "error");
     }
@@ -146,6 +148,7 @@
 <section class="prefs settings" bind:this={scroller} onscroll={spy}>
   <aside class="pnav" aria-label="Settings sections">
       <button class="pn" class:on={here === "set-audio-output"} onclick={() => jump("set-audio-output")}>Audio output</button>
+      {#if !onPhone}<button class="pn" class:on={here === "set-equalizer"} onclick={() => jump("set-equalizer")}>Equalizer</button>{/if}
       {#if !onPhone}<button class="pn" class:on={here === "set-phone"} onclick={() => jump("set-phone")}>Phone</button>{/if}
       <button class="pn" class:on={here === "set-theme"} onclick={() => jump("set-theme")}>Theme</button>
       <button class="pn" class:on={here === "set-sets"} onclick={() => jump("set-sets")}>Sets</button>
@@ -202,6 +205,10 @@
   </div>
 
   {#if !onPhone}
+  <div class="group" id="set-equalizer">
+    <div class="gh"><h2 class="h2">Equalizer</h2><p class="muted">Shape the sound for your speakers or headphones. The mix itself does not change.</p></div>
+    <div class="ctl"><Equalizer /></div>
+  </div>
   <div class="group" id="set-phone">
     <div class="gh"><h2 class="h2">Phone</h2><p class="muted">Use MyDJ on your phone, at home or away. This PC still does the mixing; the music plays on the phone.</p></div>
     <PhoneSettings />
@@ -293,7 +300,7 @@
   <div class="group" id="set-announcements">
     <div class="gh">
       <h2 class="h2">Announcements</h2>
-      <p class="muted">The voice that speaks announcements and song intros. Paid voice APIs need your own key, which stays in Windows Credential Manager on this PC.</p>
+      <p class="muted">The voice that speaks announcements and song intros. Paid voice APIs need your own key, which stays in {KEY_STORE} on this computer.</p>
       <button class="btn ghost open" onclick={() => (app.view = "announce")}>Open announcements</button>
     </div>
     <div class="ctl">

@@ -1,5 +1,7 @@
 mod addons;
+mod eq;
 mod fx;
+mod platform;
 mod player;
 mod remote;
 mod setup;
@@ -289,6 +291,12 @@ fn set_volume(state: State<'_, AppState>, volume: f32) {
     state.player.set_volume(volume);
 }
 
+/// The equalizer on this computer's speakers: six bands in dB. A phone has its own.
+#[tauri::command]
+fn eq_set(state: State<'_, AppState>, on: bool, gains: [f32; eq::BANDS]) {
+    state.player.shared.eq.set(on, gains);
+}
+
 /// Where playback is, so a reloaded UI can rejoin the set that is already running.
 #[tauri::command]
 fn player_state(state: State<'_, AppState>) -> Value {
@@ -503,8 +511,7 @@ fn sfx_folder() -> Result<(), String> {
     let base = std::env::var("LOCALAPPDATA").map_err(|_| "no local app data folder".to_string())?;
     let dir = std::path::Path::new(&base).join("MyDJ").join("sounds");
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    std::process::Command::new("explorer").arg(&dir).spawn().map_err(|e| e.to_string())?;
-    Ok(())
+    platform::show_folder(&dir)
 }
 
 /// Forget a prepared announcement that will not play (its cue was skipped or it was cancelled).
@@ -529,11 +536,7 @@ fn audio_devices() -> Vec<OutputDevice> {
 fn open_logs() -> Result<(), String> {
     let dir = sidecar::log_dir();
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    std::process::Command::new("explorer.exe")
-        .arg(&dir)
-        .spawn()
-        .map(|_| ())
-        .map_err(|e| format!("Could not open the logs folder: {e}"))
+    platform::show_folder(&dir)
 }
 
 /// Where the first-launch engine setup is, if it is running or has run in this session.
@@ -654,6 +657,7 @@ fn update_install(app: tauri::AppHandle, state: State<'_, AppState>, path: Strin
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    platform::init();
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
@@ -749,6 +753,7 @@ pub fn run() {
             stop,
             pause,
             set_volume,
+            eq_set,
             fx_set,
             audio_devices,
             audio_device,

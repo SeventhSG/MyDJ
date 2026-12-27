@@ -1,0 +1,98 @@
+# Builds MyDJ for Apple Silicon Macs, then starts the built app on a clean Mac: it sets up its
+# engine like a first start, and the engine mixes two made-up test songs.
+name: macOS build
+on:
+  workflow_dispatch:
+  push:
+    branches: [macos]
+permissions:
+  contents: read
+concurrency:
+  group: macos-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  UV_VERSION: 0.12.23
+  YT7TH_COMMIT: 48024b41115f770da3a30054bf30383503a95894
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: app/src-tauri
+      - name: Get uv and the download engine
+        run: |
+          curl -fsSLO "https://github.com/astral-sh/uv/releases/download/$UV_VERSION/uv-aarch64-apple-darwin.tar.gz"
+          curl -fsSLO "https://github.com/astral-sh/uv/releases/download/$UV_VERSION/uv-aarch64-apple-darwin.tar.gz.sha256"
+          shasum -a 256 -c uv-aarch64-apple-darwin.tar.gz.sha256
+          mkdir -p app/src-tauri/bin
+          tar -xzf uv-aarch64-apple-darwin.tar.gz --strip-components 1 -C app/src-tauri/bin
+          git clone -q https://github.com/SeventhSG/YT7th.git ../YT7th
+          git -C ../YT7th checkout -q "$YT7TH_COMMIT"
+      - name: Install
+        working-directory: app
+        run: npm ci
+      - name: Rust tests
+        working-directory: app/src-tauri
+        run: mkdir -p ../build && cargo test --lib
+      - name: Build
+        working-directory: app
+        run: |
+          export CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=$HOME=~"
+          npx tauri build --config src-tauri/tauri.release-macos.conf.json
+          mkdir -p ../out
+          cp src-tauri/target/release/bundle/dmg/*.dmg ../out/
+          cd ../out && for f in *.dmg; do shasum -a 256 "$f" > "$f.sha256"; done; ls -la
+      - name: Install from the disk image and start it
+        run: |
+          hdiutil attach -nobrowse -mountpoint /tmp/dmg out/*.dmg
+          cp -R /tmp/dmg/MyDJ.app /Applications/
+          hdiutil detach /tmp/dmg
+          codesign --verify --deep --strict --verbose=2 /Applications/MyDJ.app
+          open /Applications/MyDJ.app
+          sleep 20
+          screencapture -x out/first-start.png || true
+          data="$HOME/Library/Application Support/MyDJ"
+          for i in $(seq 1 120); do [ -f "$data/engine/.installed" ] && break; pgrep -x mydj > /dev/null || { echo "the app closed"; exit 1; }; sleep 5; done
+          ls -la "$data" "$data/engine"
+          test -f "$data/engine/.installed"
+          sleep 25
+          screencapture -x out/ready.png || true
+          pgrep -fl "mydj.serve"
+          tail -20 "$data/logs/engine.log"
+          codesign --verify --deep --strict /Applications/MyDJ.app
+      - name: Mix two test songs with the installed engine
+        run: |
+          data="$HOME/Library/Application Support/MyDJ"
+          export LOCALAPPDATA="$HOME/Library/Application Support" PYTHONPATH=/Applications/MyDJ.app/Contents/Resources/engine/src PYTHONPYCACHEPREFIX=/tmp/pyc
+          py="$data/engine/.venv/bin/python"
+          "$py" tools/make_test_tracks.py /tmp/songs
+          ls /tmp/songs
+          set -- /tmp/songs/*.wav
+          "$py" -m mydj.cli mix "$1" "$2" -o /tmp/mix.wav
+          "$py" - <<'PY'
+          import numpy as np, soundfile as sf
+          from mydj import voice, ytsource
+          y, sr = sf.read("/tmp/mix.wav"); print("mix", round(len(y) / sr, 1), "s, peak", round(float(abs(y).max()), 3))
+          assert len(y) > 5 * sr and np.isfinite(y).all() and 0.05 < abs(y).max() <= 1
+          print("Mac voice:", len(voice._decode(voice._offline_voice("This is MyDJ", ""))) / voice.RATE, "s")
+          ec, client = ytsource._connect(); print("download engine answers:", client.list_jobs())
+          PY
+      - name: Keep the logs
+        if: always()
+        run: cp "$HOME/Library/Application Support/MyDJ/logs/"*.log out/ || true
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: MyDJ-macOS
+          path: out/
+          retention-days: 14

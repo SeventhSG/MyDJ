@@ -1,6 +1,7 @@
 <script lang="ts">
   // Settings for the sound on this phone: equalizer, mono, sleep timer.
-  import { BANDS, EQ_MAX, PRESETS, sound } from "../phoneSound.svelte";
+  import { BANDS, EQ_MAX, PRESETS } from "../eq";
+  import { sound } from "../phoneSound.svelte";
   import { sleep } from "../phoneSleep.svelte";
   import PhoneSleep from "./PhoneSleep.svelte";
   import MoonIcon from "phosphor-svelte/lib/MoonIcon";

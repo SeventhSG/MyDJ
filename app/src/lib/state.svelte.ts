@@ -4,6 +4,7 @@ import { engine, onAddonCall, addons, type AddonCall, onAi, onPlayerError, onPos
 import { onPhone, phone } from "./phone.svelte";
 import { checkUpdate, type Update } from "./update";
 import { matchSongs, songId } from "./match";
+import { BANDS, EQ_MAX, validGains } from "./eq";
 import { boardAt } from "./board";
 import { applyTheme, seasonalTheme } from "./themes";
 import { AutoSounds } from "./autosound.svelte";
@@ -18,6 +19,7 @@ type Settings = {
   folders: string[];
   device: string | null;
   volume: number;
+  eq: { on: boolean; gains: number[] };   // this computer's speakers; a phone keeps its own
   mood: Mood;
   letAiOrder: boolean;
   creativity: number;
@@ -57,6 +59,7 @@ const DEFAULTS: Settings = {
   folders: [],
   device: null,
   volume: 0.8,
+  eq: { on: false, gains: [0, 0, 0, 0, 0, 0] },
   mood: "normal",
   letAiOrder: true,
   creativity: 50,
@@ -88,6 +91,7 @@ function load(): Settings {
     const s = { ...DEFAULTS, ...raw };
     if (!Number.isInteger(s.creativity) || s.creativity < 0 || s.creativity > 100) s.creativity = 50;
     if (typeof s.vibeMix !== "boolean") s.vibeMix = false;
+    s.eq = { on: s.eq?.on === true, gains: [...(validGains(s.eq?.gains) ?? BANDS.map(() => 0))] };
     if (!Array.isArray(s.playlists)) s.playlists = [];
     if (!s.songGenre || typeof s.songGenre !== "object") s.songGenre = {};
     if (!Array.isArray(s.announcements)) s.announcements = [];
@@ -269,6 +273,7 @@ export class App {
     this.devices = onPhone ? [] : await engine.devices().catch(() => []);
     if (this.settings.device && !onPhone) await engine.device(this.settings.device);
     await engine.volume(this.settings.volume);
+    if (!onPhone) await engine.eq(this.settings.eq.on, $state.snapshot(this.settings.eq.gains)).catch(() => {});
     await engine.voiceDuck(this.settings.duck).catch(() => {});
     this.announcer.start();
     this.autoSounds.start();
@@ -1183,6 +1188,15 @@ export class App {
   async setVolume(v: number) {
     this.settings.volume = v;
     await engine.volume(v);
+    this.save();
+  }
+
+  /** The equalizer: switched on or off, or new gains in dB (which also switches it on). */
+  setEq(change: { on?: boolean; gains?: number[] }) {
+    const eq = this.settings.eq;
+    if (change.gains) eq.gains = change.gains.map((g) => Math.max(-EQ_MAX, Math.min(EQ_MAX, g)));
+    eq.on = change.on ?? true;
+    engine.eq(eq.on, $state.snapshot(eq.gains)).catch((e) => this.toast(String(e), "error"));
     this.save();
   }
 
