@@ -1,6 +1,6 @@
 // App state. Settings persist in localStorage; everything else is live.
 
-import { engine, onAddonCall, addons, type AddonCall, onAi, onPlayerError, onPosition, type Device, type EngineSetup, type Timeline, type Track, remote, onRemoteChanged, onRemoteVolume } from "./engine";
+import { engine, onAddonCall, addons, type AddonCall, onAi, onPlayerError, onPosition, type Device, type EngineSetup, type Timeline, type Track, type YtSong, remote, onRemoteChanged, onRemoteVolume } from "./engine";
 import { onPhone, phone } from "./phone.svelte";
 import { checkUpdate, type Update } from "./update";
 import { matchSongs, songId } from "./match";
@@ -38,6 +38,7 @@ type Settings = {
   playlists: Playlist[];
   songGenre: Record<string, string>;   // a song's own genre, over the playlist's
   visuals: "auto" | "full" | "light";  // light: half-rate deck, no animated hands or spectrum
+  getFolder: string;     // where downloaded songs go; empty = the MyDJ folder
   autoUpdate: boolean;   // fetch and install new versions without asking
   seasonal: boolean;     // the holiday theme from 1 December to 6 January
   autoSounds: boolean;   // MyDJ fires a soundboard sound on some big drops
@@ -77,6 +78,7 @@ const DEFAULTS: Settings = {
   playlists: [],
   songGenre: {},
   visuals: "auto",
+  getFolder: "",
   autoUpdate: true,
   seasonal: false,
   autoSounds: true,
@@ -113,6 +115,7 @@ export type FetchItem = {
   batch: string; i: number; query: string; folder?: string;
   status: "starting" | "queued" | "downloading" | "retrying" | "done" | "error" | "cancelled";
   percent: number; title: string; files: string[]; error: string;
+  song?: YtSong;   // picked from a playlist or a search, so it can be tried again
 };
 
 export class App {
@@ -755,25 +758,48 @@ export class App {
   /** Downloads, newest first: one line per song, updated live by the engine (on the PC and on
    *  every phone). Only the screen that started a batch adds its songs to a playlist or the set. */
   fetches = $state<FetchItem[]>([]);
-  private myBatches = new Map<string, { request: boolean; playlist: string | null }>();
+  private myBatches = new Map<string, { request: boolean; playlist: string | null; n: number }>();
+  /** The Get songs window: open, and what it opened for. */
+  getSongs = $state<{ folder?: string; playlist?: string | null } | null>(null);
 
   /** Download songs (links or names, one per line). Each joins the library the moment it is
    *  there; with request on, each also goes into the running set after the next song. */
-  async download(text: string, opts: { request?: boolean; playlist?: string | null; folder?: string } = {}) {
+  async download(text: string, opts: { songs?: YtSong[]; request?: boolean; playlist?: string | null; folder?: string; sub?: string } = {}) {
     const batch = Math.random().toString(36).slice(2, 10);
-    this.myBatches.set(batch, { request: !!opts.request, playlist: opts.playlist ?? null });
+    const queries = text.split("\n").filter((l) => l.trim());
+    const n = queries.length + (opts.songs?.length ?? 0);
+    this.myBatches.set(batch, { request: !!opts.request, playlist: opts.playlist ?? null, n });
     try {
-      const { files, folder } = await engine.fetch(text.split("\n"), opts.folder, batch);
+      const { files, folder } = await engine.fetch(queries, opts.songs ?? [], opts.folder, opts.sub, batch);
       const norm = (p: string) => p.replace(/[\/]+$/, "").replace(/\//g, "\\").toLowerCase();
       const f = norm(folder);
       const inside = this.settings.folders.some((d) => f === norm(d) || f.startsWith(norm(d) + "\\"));
       if (!inside && files.length) await this.addFolder(folder);
       else if (files.length) await this.rescan();   // the library list follows the disk, whatever the item events did
       const failed = this.fetches.filter((x) => x.batch === batch && x.status === "error").length;
-      if (failed) this.toast(`${failed} song${failed === 1 ? "" : "s"} could not be downloaded. The list in the Library says why.`, "error");
+      if (n > 3 && files.length) this.toast(`${files.length} of ${n} songs downloaded`);
+      if (failed) this.toast(`${failed} song${failed === 1 ? "" : "s"} could not be downloaded. The list in Get songs says why.`, "error");
     } catch (e) {
       this.toast(`Download failed: ${e instanceof Error ? e.message : e}`, "error");
-      this.fetches = this.fetches.map((x) => x.batch === batch && !["done", "error"].includes(x.status) ? { ...x, status: "error", error: String(e) } : x);
+      this.fetches = this.fetches.map((x) => x.batch === batch && !["done", "error", "cancelled"].includes(x.status) ? { ...x, status: "error", error: String(e) } : x);
+    }
+  }
+
+  /** Stop everything that is still waiting or downloading, or one song. */
+  cancelFetch(x?: FetchItem) {
+    const live = this.fetches.filter((f) => !["done", "error", "cancelled"].includes(f.status));
+    const jobs = x ? [engine.fetchCancel(x.batch, x.i)] : [...new Set(live.map((f) => f.batch))].map((b) => engine.fetchCancel(b));
+    Promise.all(jobs).catch((e) => this.toast(String(e), "error"));
+  }
+
+  /** Try the failed songs again, into the folder they were meant for. */
+  retryFetches() {
+    const bad = this.fetches.filter((x) => x.status === "error");
+    this.fetches = this.fetches.filter((x) => x.status !== "error");
+    for (const folder of new Set(bad.map((x) => x.folder))) {
+      const f = bad.filter((x) => x.folder === folder);
+      void this.download(f.filter((x) => !x.song).map((x) => x.query).join("\n"),
+        { songs: f.flatMap((x) => (x.song ? [x.song] : [])), folder, playlist: this.myBatches.get(f[0].batch)?.playlist });
     }
   }
 
@@ -784,7 +810,7 @@ export class App {
   private onFetch(it: FetchItem) {
     const i = this.fetches.findIndex((x) => x.batch === it.batch && x.i === it.i);
     const was = i >= 0 ? this.fetches[i] : null;
-    if (i >= 0) this.fetches[i] = it; else this.fetches = [it, ...this.fetches].slice(0, 60);
+    if (i >= 0) this.fetches[i] = it; else this.fetches = [it, ...this.fetches].slice(0, 2000);
     if (it.status !== "done" || was?.status === "done" || !it.files?.length) return;
     // In the library at once, analysed in the background.
     const have = new Set(this.tracks.map((t) => t.path));
@@ -798,7 +824,7 @@ export class App {
     if (mine.playlist) this.addToPlaylist(mine.playlist, it.files);
     if (mine.request && this.timeline) {
       for (const p of it.files.slice(0, 1)) void this.request(p);
-    } else {
+    } else if (mine.n <= 3) {
       this.toast(`Downloaded ${titleFromPath(it.files[0])}`);
     }
   }

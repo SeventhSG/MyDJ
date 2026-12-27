@@ -1452,14 +1452,24 @@ def handle(s: Session, cmd: str, a: dict):
         from .ytsource import search
 
         return {"results": search(str(a.get("query", "")), int(a.get("n", 6)))}
-    if cmd == "fetch":
-        from .ytsource import fetch
+    if cmd == "youtube.list":
+        from .ytsource import playlist
 
-        from .ytsource import default_library
+        return playlist(str(a.get("url", "")))
+    if cmd == "fetch.cancel":
+        from .ytsource import cancel
+
+        i = a.get("i")
+        cancel(str(a.get("batch") or ""), int(i) if i is not None else None)
+        return {}
+    if cmd == "fetch":
+        from .ytsource import default_library, fetch, safe_name
 
         folder = Path(a["to"]) if a.get("to") else default_library()
+        if a.get("sub"):
+            folder = folder / safe_name(a["sub"], 80)
         batch = str(a.get("batch") or "")
-        files = fetch(a["queries"], folder, on_status=lambda m: s.out.event("progress", task="fetch", message=m),
+        files = fetch(a.get("queries") or [], folder, songs=a.get("songs"), batch=batch, on_status=lambda m: s.out.event("progress", task="fetch", message=m),
                       on_item=lambda it: s.out.event("fetch", batch=batch, folder=str(folder.resolve()), **it))
         # The folder the songs landed in, so the UI adds it to the library (or rescans it) without
         # guessing it from a file path.
@@ -1483,7 +1493,7 @@ def handle(s: Session, cmd: str, a: dict):
 
 # Slow, but must not wait behind song analysis: an announcement is due now.
 OWN_THREAD = {"voice.say", "voice.list", "sfx.list", "sfx.decode", "deck.export", "deck.import", "update.fetch",
-              "set.fine", "fetch", "youtube.search", "offline.make", "offline.list", "offline.read", "offline.drop"}   # a download takes minutes: never block the deck behind it   # long file work must not wait behind analysis
+              "set.fine", "fetch", "fetch.cancel", "youtube.search", "youtube.list", "offline.make", "offline.list", "offline.read", "offline.drop"}   # a download takes minutes: never block the deck behind it   # long file work must not wait behind analysis
 
 QUICK = {"ping", "player.position", "stream.stop", "stream.start", "set.state", "set.clear", "move.skip", "move.rate", "move.note", "move.noted", "offline.cancel"}
 

@@ -13,6 +13,7 @@
   import ApertureIcon from "phosphor-svelte/lib/ApertureIcon";
   import Celebrate from "$lib/ui/Celebrate.svelte";
   import { season, countdown, celebrating, startSeasonClock } from "$lib/season.svelte";
+  import GetSongs from "$lib/ui/GetSongs.svelte";
   import AiSetup from "$lib/views/AiSetup.svelte";
   import EngineSetup from "$lib/views/EngineSetup.svelte";
   import Logo from "$lib/ui/Logo.svelte";
@@ -167,6 +168,7 @@
 {#if party}<Celebrate year={new Date(season.now).getFullYear()} still={onPhone ? app.settings.visuals === "light" : app.lite} />{/if}
 
 {#if app.setupOpen}<AiSetup />{/if}
+{#if app.getSongs}<GetSongs />{/if}
 {#if app.engineSetup}<EngineSetup />{/if}
 
 <div class="toasts" class:phone={onPhone} aria-live="polite">

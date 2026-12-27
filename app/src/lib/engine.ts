@@ -5,6 +5,8 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
 export type EnergyPoint = [position: number, energy: number];
 
+export type YtSong = { id: string; title: string; channel: string };
+export type YtList = { title: string; by: string; songs: (YtResult & { name: string })[]; hidden: number; more: boolean };
 export type YtResult = { id: string; title: string; channel: string; duration?: number | null; url: string; thumb?: string | null };
 
 export type Track = {
@@ -136,7 +138,10 @@ export const engine = {
   fx: (o: { filter?: number; echo?: boolean; echoS?: number; rollS?: number; scratchBeat?: number; scratchStyle?: number; speed?: number; eq?: [number, number, number] }) =>
     invoke<void>("fx_set", { filter: o.filter, echo: o.echo, echoS: o.echoS, rollS: o.rollS, scratchBeat: o.scratchBeat, scratchStyle: o.scratchStyle, speed: o.speed, eq: o.eq }),
   searchYouTube: (query: string, n = 6) => ai<{ results: YtResult[] }>("youtube.search", { query, n }),
-  fetch: (queries: string[], to?: string, batch?: string) => ai<{ files: string[]; folder: string }>("fetch", { queries, to, batch }),
+  listYouTube: (url: string) => ai<YtList>("youtube.list", { url }),
+  fetch: (queries: string[], songs: YtSong[], to?: string, sub?: string, batch?: string) =>
+    ai<{ files: string[]; folder: string }>("fetch", { queries, songs, to, sub, batch }),
+  fetchCancel: (batch: string, i?: number) => ai<unknown>("fetch.cancel", { batch, i }),
   playFrom: (t: number, scratch?: boolean) => invoke<void>("play_from", { t, scratch }),
   fine: (want: { index: number; key: string }[]) => ai<{ fine: Record<string, number[][]> }>("set.fine", { want }),
   state: () => ai<{ timeline: Timeline | null; streaming: boolean; mood: string; ready: number[] }>("set.state"),

@@ -35,8 +35,8 @@ const AI_COMMANDS: &[&str] = &[
     "update.fetch",
     "set.clear",
     "engine.reload",
-    "fetch",
-    "youtube.search",
+    "fetch", "fetch.cancel",
+    "youtube.search", "youtube.list",
     "voice.list",
     "offline.make", "offline.list", "offline.read", "offline.drop", "offline.cancel",
 ];

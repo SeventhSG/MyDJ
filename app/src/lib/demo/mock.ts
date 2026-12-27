@@ -32,7 +32,20 @@ export function installDemo() {
       if (c === "set.plan" || c === "set.request") return tl;
       // The phone layout opens with the set already on the PC's decks.
       if (c === "set.state" && phoneDemo) return { timeline: tl, streaming: false, mood: "normal", ready: tl.decks.map((_: unknown, i: number) => i) };
-      if (c === "fetch") return { files: [] };
+      if (c === "youtube.list" || c === "youtube.search") {
+        await new Promise((r) => setTimeout(r, 300));
+        const songs = Array.from({ length: c === "youtube.list" ? 182 : 8 }, (_, i) => {
+          const t = i < 3 ? (tracks[i]?.title ?? `Demo song ${i + 1}`) : `Demo artist ${1 + (i % 23)} - Demo song ${i + 1}`;
+          return { id: `demo${String(i).padStart(7, "0")}`, title: t, name: t, channel: `Demo artist ${1 + (i % 23)}`, duration: 150 + ((i * 37) % 120), url: "", thumb: null };
+        });
+        return c === "youtube.list" ? { title: "Party 2026", by: "Demo", songs, hidden: 2, more: false } : { results: songs };
+      }
+      if (c === "fetch") {
+        const { songs = [], batch } = args.args;
+        songs.forEach((s: { title: string }, i: number) => void emit("ai://event", { name: "fetch", data: { batch, folder: "C:/Music", i, query: s.title, title: s.title, song: s, percent: i ? 0 : 42, files: [],
+          status: i === 0 ? "downloading" : i === 2 ? "error" : "queued", error: i === 2 ? "This video is unavailable. It may be removed or region-locked." : "" } }));
+        return new Promise(() => {});
+      }
       if (c === "set.fine") {
         const fine: Record<string, number[][]> = {};
         for (const w of (args.args?.want ?? []) as { index: number; key: string }[]) {
