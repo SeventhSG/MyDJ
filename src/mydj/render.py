@@ -11,6 +11,7 @@ Decks are rendered one at a time and summed, then a look-ahead limiter protects 
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -1210,6 +1211,18 @@ class DeckParts:
     echo: tuple[int, np.ndarray] | None = None   # (global start sample, echo-out tail)
 
 
+def _side_by_side(*jobs):
+    """Run the warps of one deck at once: each is a single threaded time stretch that lets other
+    Python threads run, and the result is the same sample for sample."""
+    from .hardware import render_threads
+
+    n = min(render_threads(), len(jobs))
+    if n < 2:
+        return [job() for job in jobs]
+    with ThreadPoolExecutor(n) as ex:
+        return [f.result() for f in [ex.submit(job) for job in jobs]]
+
+
 def iter_parts(mix: Mix, window: tuple[float, float] | None = None, progress=print):
     """Render decks one at a time (a whole set of decks at once would not fit in memory)."""
     w0, w1 = (0.0, mix.duration) if window is None else window
@@ -1223,13 +1236,17 @@ def iter_parts(mix: Mix, window: tuple[float, float] | None = None, progress=pri
             start, inst = _deck_audio(d, x)
             vox = np.zeros_like(inst)
         else:
-            start, inst = _deck_audio(d, x - v)
-            _, vox = _deck_audio(d, v)
             dr = _deck_drums(d)
+            jobs = [lambda: _deck_audio(d, x - v), lambda: _deck_audio(d, v)]
+            if dr is not None:
+                jobs.append(lambda: _deck_audio(d, dr))
+            warped = _side_by_side(*jobs)
+            del jobs
+            (start, inst), (_, vox) = warped[:2]
             if dr is not None:
                 # Drums stay; the rest of the instrumental follows its own fader.
-                _, drw = _deck_audio(d, dr)
-                del dr
+                drw = warped[2][1]
+                del dr, warped
                 rv = _env_values(d.env["rest"], (start + np.arange(inst.shape[1])) / SR)
                 inst = drw + (inst - drw) * rv
                 del drw

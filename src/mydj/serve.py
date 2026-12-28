@@ -28,6 +28,8 @@ from pathlib import Path
 
 import numpy as np
 
+from mydj import hardware
+
 CHUNK_S = 10.0           # seconds per chunk handed to the player
 AHEAD_S = 40.0           # keep this much audio rendered ahead of the play head
 WARMUP_S = 0.5           # limiter context rendered before each chunk
@@ -118,8 +120,9 @@ def _jsonable(o):
 
 # --------------------------------------------------------------------------- the session
 
-RENDER_SLOTS = 3   # decks rendering at once (each needs a few hundred MB)
-BG_WORKERS = 2     # of those, background workers; the rest is kept for jumps
+# Decks rendering at once (each needs a few hundred MB), and how many of those are background
+# workers; the rest is kept for jumps. Both follow the PC's cores and memory.
+RENDER_SLOTS, BG_WORKERS = hardware.render_slots()
 
 
 class Session:
@@ -271,7 +274,7 @@ class Session:
             q = [p for p in self._learn_q if p != current]
             nxt = q[0] if q else None
             busy = getattr(self, "_prefetch", None)
-        if nxt is None or (busy is not None and busy.is_alive()):
+        if nxt is None or (busy is not None and busy.is_alive()) or not hardware.can_prefetch():
             return
         try:
             if stems.vocals_path(nxt).exists():
@@ -322,6 +325,11 @@ class Session:
         background_priority()
 
         while True:
+            # A new PC downloads the AI models in the background: keep the queue until they are
+            # there, instead of failing every song.
+            if not hardware.models_ready():
+                time.sleep(5)
+                continue
             with self.lock:
                 self._learn_q = [p for p in self._learn_q if p not in self.ctx]
                 p = self._learn_q[0] if self._learn_q else None
@@ -1021,6 +1029,7 @@ class Session:
             self.next_chunk_t = from_t
             self.streaming = True
             gen = self.stream_gen
+        hardware.set_playing(True)          # extra work steps back while the music runs
         threading.Thread(target=self._stream, args=(gen,), daemon=True).start()
         self.prerender()  # a jump reprioritises the background renderer around the new spot
 
@@ -1028,6 +1037,7 @@ class Session:
         with self.lock:
             self.streaming = False
             self.stream_gen += 1
+        hardware.set_playing(False)
 
     def _decks_needed(self, t0: float, t1: float) -> list[int]:
         return [i for i, d in enumerate(self.mix.decks) if _in_window(d, t0, t1)]
@@ -1042,6 +1052,7 @@ class Session:
                         return
                     t0, play, end = self.next_chunk_t, self.play_t, self.mix.duration
                 if t0 >= end:
+                    hardware.set_playing(False)
                     self.out.event("stream_end", t=end)
                     return
                 if t0 > play + AHEAD_S:
@@ -1451,11 +1462,19 @@ def handle(s: Session, cmd: str, a: dict):
     if cmd == "youtube.search":
         from .ytsource import search
 
-        return {"results": search(str(a.get("query", "")), int(a.get("n", 6)))}
+        return {"results": search(str(a.get("query", "")), int(a.get("n", 6)), signin=bool(a.get("signin", True)))}
     if cmd == "youtube.list":
         from .ytsource import playlist
 
-        return playlist(str(a.get("url", "")))
+        return playlist(str(a.get("url", "")), signin=bool(a.get("signin", True)))
+    if cmd == "youtube.signin":
+        from .ytsignin import change
+
+        return change(a)
+    if cmd == "soundcloud.search":
+        from .ytsource import soundcloud
+
+        return {"results": soundcloud(str(a.get("query", "")))}
     if cmd == "fetch.cancel":
         from .ytsource import cancel
 
@@ -1469,7 +1488,7 @@ def handle(s: Session, cmd: str, a: dict):
         if a.get("sub"):
             folder = folder / safe_name(a["sub"], 80)
         batch = str(a.get("batch") or "")
-        files = fetch(a.get("queries") or [], folder, songs=a.get("songs"), batch=batch, on_status=lambda m: s.out.event("progress", task="fetch", message=m),
+        files = fetch(a.get("queries") or [], folder, songs=a.get("songs"), batch=batch, signin=bool(a.get("signin", True)), on_status=lambda m: s.out.event("progress", task="fetch", message=m),
                       on_item=lambda it: s.out.event("fetch", batch=batch, folder=str(folder.resolve()), **it))
         # The folder the songs landed in, so the UI adds it to the library (or rescans it) without
         # guessing it from a file path.
@@ -1505,7 +1524,7 @@ def handle(s: Session, cmd: str, a: dict):
 
 # Slow, but must not wait behind song analysis: an announcement is due now.
 OWN_THREAD = {"clip.make", "clip.write", "clip.finish", "clip.drop", "voice.say", "voice.list", "sfx.list", "sfx.decode", "deck.export", "deck.import", "update.fetch",
-              "set.fine", "fetch", "fetch.cancel", "youtube.search", "youtube.list", "offline.make", "offline.list", "offline.read", "offline.drop"}   # a download takes minutes: never block the deck behind it   # long file work must not wait behind analysis
+              "set.fine", "fetch", "fetch.cancel", "youtube.search", "youtube.list", "youtube.signin", "soundcloud.search", "offline.make", "offline.list", "offline.read", "offline.drop"}   # a download takes minutes: never block the deck behind it   # long file work must not wait behind analysis
 
 QUICK = {"ping", "player.position", "stream.stop", "stream.start", "set.state", "set.clear", "move.skip", "move.rate", "move.note", "move.noted", "offline.cancel"}
 
@@ -1513,7 +1532,7 @@ QUICK = {"ping", "player.position", "stream.stop", "stream.start", "set.state", 
 # Modules that hold no state worth keeping: reloaded in place when their source changes, so a
 # fix to the mixing engine applies without restarting the app. Order matters (dependencies first).
 RELOADABLE = ("keys", "planner", "mood", "words", "tricks", "planner_vocal", "smooth", "render", "ratings", "judge",
-              "remix", "setprep", "movequality", "vocalreply", "movemodel", "ordercache", "ordermodel", "orderworkers", "livemix", "ytsource")
+              "remix", "setprep", "movequality", "vocalreply", "movemodel", "ordercache", "ordermodel", "orderworkers", "livemix", "ytsource", "ytsignin")
 
 
 def reload_engine(s: "Session", force: bool = False) -> list[str]:

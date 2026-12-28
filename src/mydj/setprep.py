@@ -1,4 +1,7 @@
 """Low-cost selection for the opening songs and successive queue batches."""
+import os
+import time
+
 from . import djprior, genre
 from .mood import MOODS, arc_target, track_energy
 
@@ -91,8 +94,6 @@ def _polish(order, tracks, genres, energy, arc, mood, profile, position, total, 
     """Greedy picks strand awkward songs at the end. Move single songs and runs of up to three
     to where the whole set scores better: genre changes, tempo resets, key clashes, the
     listener's votes and the energy curve, all counted over the full order."""
-    import time
-
     import numpy as np
 
     from .compat import tempo_gap
@@ -141,24 +142,50 @@ def _polish(order, tracks, genres, energy, arc, mood, profile, position, total, 
 
 def transcriptions(session, paths):
     """Run one local stem per idle step. No model downloads or network fallback."""
+    from . import hardware
     from .words import MODEL, transcribe
     model = None
-    for path in paths:
-        ctx = session.ctx.get(path)
-        if ctx is None or ctx.words is not None:
-            continue
+    unavailable = False
+
+    def load():          # only if no graphics card does the transcription
+        nonlocal model, unavailable
         if model is None:
             try:
                 from faster_whisper import WhisperModel
                 model = WhisperModel(MODEL, device="cpu", compute_type="int8",
-                                     local_files_only=True, cpu_threads=2)
+                                     local_files_only=True, cpu_threads=hardware.lyric_threads())
             except (ImportError, OSError, ValueError, RuntimeError):
+                unavailable = True
+                raise
+        return model
+
+    told = False
+    for path in paths:
+        ctx = session.ctx.get(path)
+        if ctx is None or ctx.words is not None:
+            continue
+        tries = 0
+        while True:
+            unavailable = False
+            try:
+                words = transcribe(ctx.ta, load)
+                with session.compute:
+                    ctx.words = words
+            except Exception as exc:
+                if not unavailable:
+                    session.out.event("progress", task="lyrics_failed", error=type(exc).__name__)
+            if not unavailable:
+                break
+            if not told:
+                told = True
                 session.out.event("progress", task="lyrics_unavailable")
+            # A new PC downloads the models in the background (the installer's ".models" marker
+            # says they are all there): ask again every two minutes, for an hour at most.
+            tries += 1
+            if os.path.exists(".models") or tries > 30:
                 return
-        try:
-            words = transcribe(ctx.ta, model)
-            with session.compute:
-                ctx.words = words
-        except Exception as exc:
-            session.out.event("progress", task="lyrics_failed", error=type(exc).__name__)
+            until = time.monotonic() + 120
+            while time.monotonic() < until:
+                time.sleep(1)
+                yield ""
         yield path

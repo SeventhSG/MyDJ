@@ -1,22 +1,27 @@
 """Download the AI models' weights ahead of time, so the first set on a new PC does not wait
-on (or fail at) a download. The installer runs it: python -m mydj.prefetch. Each model is
-fetched on its own; a failure is reported and the app fetches that one when it first needs it."""
+on (or fail at) a download. The app runs it in the background after setup: python -m mydj.prefetch.
+Each model is fetched on its own and tried again if the download breaks. A model that still fails
+gives exit code 1, so the app asks again later, and is fetched anyway when first needed."""
 
 from __future__ import annotations
 
 import sys
+import time
+
+from mydj import onnxrt
+
+
+def _progress(line: str) -> None:
+    print(line, flush=True)
 
 
 def _beats() -> None:
-    from beat_this.inference import Audio2Beats
-
-    Audio2Beats(checkpoint_path="final0", device="cpu", dbn=False)
+    onnxrt.build("beat", _progress)
 
 
 def _stems() -> None:
-    from demucs.pretrained import get_model
-
-    get_model("htdemucs")
+    onnxrt.build("htdemucs", _progress)
+    onnxrt.build("genre")          # ships with MyDJ, nothing to download
 
 
 def _lyrics() -> None:
@@ -27,16 +32,24 @@ def _lyrics() -> None:
     WhisperModel(MODEL, device="cpu", compute_type="int8")
 
 
+MODELS = (("beat tracking", 80, _beats), ("vocal separation", 80, _stems), ("lyrics", 460, _lyrics))
+TRIES = 3
+
+
 def main() -> int:
     failed = 0
-    for name, fetch in (("beat tracking", _beats), ("vocal separation", _stems), ("lyrics", _lyrics)):
-        print(f"Downloading the {name} model...", flush=True)
-        try:
-            fetch()
-            print(f"The {name} model is ready.", flush=True)
-        except Exception as e:  # noqa: BLE001 - one model failing must not stop the others
-            failed += 1
-            print(f"The {name} model will download on first use ({type(e).__name__}: {e}).", flush=True)
+    for k, (name, mb, fetch) in enumerate(MODELS, 1):
+        print(f"AI model {k} of {len(MODELS)}: {name} (about {mb} MB)", flush=True)
+        for attempt in range(1, TRIES + 1):
+            try:
+                fetch()
+                break
+            except Exception as e:  # noqa: BLE001 - one model failing must not stop the others
+                print(f"The {name} model did not download ({type(e).__name__}: {e}).", flush=True)
+                if attempt == TRIES:
+                    failed += 1
+                else:
+                    time.sleep(10 * attempt)
     return 1 if failed else 0
 
 

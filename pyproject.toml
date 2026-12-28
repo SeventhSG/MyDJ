@@ -1,6 +1,6 @@
 [project]
 name = "mydj"
-version = "0.8.0"
+version = "0.9.0"
 description = "AI DJ mixing engine: analyses local tracks and renders beatmatched, phrase-aware transitions."
 requires-python = ">=3.12,<3.13"
 license = "MIT"
@@ -11,14 +11,32 @@ dependencies = [
     "soundfile>=0.12",
     "pyloudnorm>=0.1.1",
     "pedalboard>=0.9.16",
-    "torch>=2.3",
-    "beat-this>=0.1",
-    "demucs>=4.0.1",
+    "soxr>=0.5",
+    # The AI models run on ONNX Runtime: DirectML on Windows (any graphics card), CoreML on a Mac.
+    "onnxruntime-directml==1.24.4 ; sys_platform == 'win32'",
+    "onnxruntime>=1.20 ; sys_platform != 'win32'",
     "imageio-ffmpeg>=0.5",
     "edge-tts>=7.4.2",
     "yt-dlp[default]>=2026.6.9",
     "deno>=2.9.9",
     "faster-whisper>=1.2.1",
+]
+
+[project.optional-dependencies]
+# NVIDIA's linear algebra library, for transcribing lyrics on the graphics card (about 630 MB
+# with what it needs). The app adds it in the background on PCs that have one.
+nvidia = [
+    "nvidia-cublas-cu12==12.9.2.10 ; sys_platform == 'win32'",
+]
+
+# Only for tools/export_onnx.py and the training tools, never installed on a user's PC:
+# uv run --group export python tools/export_onnx.py
+[dependency-groups]
+export = [
+    "torch>=2.3",
+    "beat-this>=0.1",
+    "demucs>=4.0.1",
+    "onnx>=1.17",
 ]
 
 [project.scripts]
@@ -28,8 +46,12 @@ mydj = "mydj.cli:main"
 requires = ["uv_build>=0.12.23,<0.13.0"]
 build-backend = "uv_build"
 
-# CPU build of PyTorch for now: beat tracking is fast enough on CPU and the
-# CUDA wheels are several GB. Switch to a CUDA index when stem separation lands.
+[tool.uv]
+# faster-whisper asks for plain onnxruntime, which installs into the same folder as the DirectML
+# build and would break it. On Windows only the DirectML build may be installed.
+override-dependencies = ["onnxruntime>=1.20 ; sys_platform != 'win32'"]
+
+# The CPU build of PyTorch is enough for exporting.
 [[tool.uv.index]]
 name = "pytorch-cpu"
 url = "https://download.pytorch.org/whl/cpu"

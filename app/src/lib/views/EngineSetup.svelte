@@ -1,5 +1,6 @@
 <script lang="ts">
-  // First start on a new PC: the engine downloads Python and its AI libraries once.
+  // First start on a new PC: the engine downloads Python and its libraries once. The AI models
+  // come after it, behind the running app (DownloadBar).
   import { app } from "../state.svelte";
   import Logo from "../ui/Logo.svelte";
 
@@ -30,8 +31,8 @@
     {:else}
       <h2>Setting up MyDJ</h2>
       <p class="muted">
-        One time only. MyDJ is downloading its own copy of Python and the AI libraries that listen to your songs.
-        Depending on your connection this takes a few minutes or more. Keep the app open.
+        One time only. MyDJ is downloading its own copy of Python and the libraries it runs on.
+        The AI models follow while you already use the app. Keep the app open.
       </p>
       <div class="pbar" aria-hidden="true"><div></div></div>
       <p class="line mono">{app.engineSetup?.line}</p>

@@ -2,9 +2,10 @@
   // Get songs: paste a playlist, a link or song names, tick what you want, choose where it goes,
   // and watch it arrive.
   import { open as pickFolder } from "@tauri-apps/plugin-dialog";
-  import { app, titleFromPath } from "../state.svelte";
+  import { app, titleFromPath, type FetchItem } from "../state.svelte";
   import { onPhone } from "../phone.svelte";
-  import { engine, type YtList, type YtResult } from "../engine";
+  import { engine, type ScResult, type YtList, type YtResult } from "../engine";
+  import YtSignIn from "./YtSignIn.svelte";
   import { words } from "../match";
   import { CheckIcon, DownloadSimpleIcon, FolderOpenIcon, MagnifyingGlassIcon, MusicNotesPlusIcon, WarningIcon, XIcon } from "phosphor-svelte";
 
@@ -14,6 +15,9 @@
   const allowed = $derived(app.settings.nonCommercial);
   const live = $derived(app.fetches.filter((x) => !OVER.includes(x.status)).length);
   const failed = $derived(app.fetches.filter((x) => x.status === "error").length);
+  const blocked = $derived(app.fetches.some((x) => x.status === "error" && x.blocked));
+  // The engine's words for YouTube's bot check (ytsignin.py).
+  const isBlock = (m: string) => m.startsWith("YouTube is blocking") || m.startsWith("YouTube is still blocking") || m.startsWith("MyDJ could not read your YouTube sign-in");
   let tab = $state<"find" | "downloads">(app.fetches.some((x) => !OVER.includes(x.status)) ? "downloads" : "find");
 
   // --- what to look up ---
@@ -119,8 +123,24 @@
     tab = "downloads";
   }
 
+  // --- SoundCloud, offered for a song YouTube blocked ---
+  let sc = $state<Record<string, { busy: boolean; found: ScResult[]; note: string }>>({});
+  const key = (x: FetchItem) => `${x.batch}.${x.i}`;
+  async function onSoundCloud(x: FetchItem) {
+    const k = key(x);
+    sc[k] = { busy: true, found: [], note: "" };
+    try {
+      const { results } = await engine.searchSoundCloud(x.title);
+      sc[k] = { busy: false, found: results, note: results.length ? "" : "Nothing on SoundCloud matches that name." };
+    } catch (e) {
+      sc[k] = { busy: false, found: [], note: e instanceof Error ? e.message : String(e) };
+    }
+  }
+
   const RANK: Record<string, number> = { downloading: 0, retrying: 1, starting: 2, queued: 2, error: 3, done: 4, cancelled: 5 };
-  const jobs = $derived([...app.fetches].sort((a, b) => RANK[a.status] - RANK[b.status] || (a.batch === b.batch ? a.i - b.i : 0)));
+  // Blocked songs need the user, so they sit near the top of a long list.
+  const rank = (x: FetchItem) => (x.status === "error" && x.blocked ? 0.5 : RANK[x.status]);
+  const jobs = $derived([...app.fetches].sort((a, b) => rank(a) - rank(b) || (a.batch === b.batch ? a.i - b.i : 0)));
   const LABEL: Record<string, string> = {
     starting: "Looking it up", queued: "Waiting", downloading: "Downloading", retrying: "Trying again",
     done: "In the library", error: "Failed", cancelled: "Cancelled",
@@ -156,6 +176,7 @@
       </div>
       {#if !allowed}<p class="note bad">Downloading needs non-commercial use on (Settings).</p>{/if}
       {#if problem}<p class="note bad" role="alert">{problem}</p>{/if}
+      {#if isBlock(problem)}{@render help()}{/if}
 
       {#if loading}
         <div class="mid"><span class="spin" aria-hidden="true"></span><p class="muted">{kind === "list" ? "Reading the playlist. A long one takes a few seconds." : "Searching"}</p></div>
@@ -213,6 +234,7 @@
         </label>
         {#if list && !list.search}<label class="tick wide"><input type="checkbox" bind:checked={sub} /> Put them in a folder named "{list.title}"</label>{/if}
       </div>
+      {#if !onPhone && !isBlock(problem)}<YtSignIn />{/if}
       <footer>
         <span class="muted">For personal, non-commercial use. Only download what you have the right to.</span>
         {#if app.timeline && chosen.length === 1}
@@ -223,6 +245,7 @@
         </button>
       </footer>
     {:else}
+      {#if blocked}{@render help()}{:else if !onPhone}<YtSignIn />{/if}
       {#if jobs.length}
         <ul class="rows jobs">
           {#each jobs as x (x.batch + x.i)}
@@ -234,7 +257,22 @@
               </span>
               <span class="nm">
                 <b title={x.query}>{x.title || x.query}</b>
-                <small>{LABEL[x.status] ?? x.status}{x.status === "downloading" && x.percent > 0 ? ` ${Math.round(x.percent)}%` : ""}{x.error && x.status !== "done" ? `: ${x.error}` : ""}</small>
+                <small title={x.error}>{LABEL[x.status] ?? x.status}{x.status === "downloading" && x.percent > 0 ? ` ${Math.round(x.percent)}%` : ""}{x.error && x.status !== "done" ? `: ${x.error}` : ""}</small>
+                {#if x.status === "error" && x.blocked && x.title}
+                  {@const m = sc[key(x)]}
+                  {#if !m?.found.length}
+                    <span><button class="btn sm" disabled={m?.busy} onclick={() => onSoundCloud(x)}>{m?.busy ? "Looking on SoundCloud" : "Find it on SoundCloud"}</button></span>
+                  {:else}
+                    <span class="alt">From SoundCloud instead. Check it is the right version:</span>
+                    {#each m.found as r (r.url)}
+                      <span class="match">
+                        <span class="nm"><b title={r.title}>{r.title}</b><small>{r.channel}{r.duration ? `, ${len(r.duration)}` : ""}</small></span>
+                        <button class="btn sm" disabled={!allowed} onclick={() => app.takeInstead(x, r.url)}>Download this one</button>
+                      </span>
+                    {/each}
+                  {/if}
+                  {#if m?.note}<small class="alt">{m.note}</small>{/if}
+                {/if}
                 {#if x.status === "downloading"}<span class="bar"><i style:transform={`scaleX(${Math.max(0.03, x.percent / 100)})`}></i></span>{/if}
               </span>
               {#if !OVER.includes(x.status)}<button class="iconbtn" onclick={() => app.cancelFetch(x)} aria-label={`Cancel ${x.title || x.query}`}><XIcon size={14} /></button>{/if}
@@ -254,9 +292,24 @@
   </div>
 </div>
 
+{#snippet help()}
+  <div class="help" role="alert">
+    <strong>YouTube is asking to confirm you are not a bot.</strong>
+    <p>It blocks some connections for a while. Try, in this order:</p>
+    <ul>
+      <li>Wait an hour, or switch network (a phone hotspot works). Turn a VPN off.</li>
+      <li>Update MyDJ (Settings, About and help).</li>
+      {#if onPhone}<li>On the computer, open Get songs and use your YouTube sign-in there.</li>
+      {:else}<li>Use your YouTube sign-in (below), then try again.</li>{/if}
+      <li>Take the song from SoundCloud: press "Find it on SoundCloud" under a blocked song.</li>
+    </ul>
+    {#if !onPhone}<YtSignIn />{/if}
+  </div>
+{/snippet}
+
 <style>
   .scrim { position: fixed; inset: 0; z-index: 70; display: grid; place-items: center; padding: 12px; background: color-mix(in oklab, #000 62%, transparent); }
-  .dlg { width: min(820px, 100%); height: min(780px, calc(100dvh - 24px)); display: flex; flex-direction: column; gap: 12px; padding: 0 20px 16px; background: var(--panel); border: 1px solid var(--line-hi); border-radius: 10px; box-shadow: 0 24px 64px #000a; overflow: hidden; }
+  .dlg { width: min(820px, 100%); height: min(780px, calc(100dvh - 24px)); display: flex; flex-direction: column; gap: 12px; padding: 0 20px 16px; background: var(--panel); border: 1px solid var(--line-hi); border-radius: 10px; box-shadow: 0 24px 64px #000a; overflow: auto; }
   header { display: flex; align-items: center; gap: 16px; height: 52px; flex: none; margin: 0 -20px; padding: 0 12px 0 20px; border-bottom: 1px solid var(--line); }
   header .iconbtn { margin-left: auto; }
   .h2 { font-size: 16px; margin: 0; }
@@ -275,7 +328,7 @@
   .tools { display: flex; align-items: center; gap: 12px; font-size: 13px; }
   .count { margin-left: auto; font-size: 12px; font-variant-numeric: tabular-nums; }
   .tick { display: inline-flex; align-items: center; gap: 8px; cursor: pointer; font-size: 13px; }
-  .rows { flex: 1; min-height: 0; overflow: auto; margin: 0; padding: 0; list-style: none; border-radius: var(--radius-sm); background: var(--well); box-shadow: inset 0 0 0 1px var(--line); }
+  .rows { flex: 1; min-height: 110px; overflow: auto; margin: 0; padding: 0; list-style: none; border-radius: var(--radius-sm); background: var(--well); box-shadow: inset 0 0 0 1px var(--line); }
   .row { height: 52px; display: grid; grid-template-columns: 14px 64px minmax(0, 1fr) auto 44px; gap: 12px; align-items: center; padding: 0 12px; cursor: pointer; border-bottom: 1px solid var(--line); user-select: none; }
   .row:hover { background: color-mix(in oklab, var(--raise) 60%, transparent); }
   .row.on { background: var(--raise); }
@@ -292,6 +345,12 @@
   .done .ic { color: #5ad17a; }
   .error .ic, .error small { color: var(--danger); }
   .cancelled b { color: var(--muted); }
+  .help { display: grid; gap: 6px; flex: none; max-height: 55%; overflow: auto; padding: 10px 12px; font-size: 13px; border-radius: var(--radius-sm); border: 1px solid var(--line-hi); }
+  .help ul { margin: 0; padding-left: 18px; line-height: 1.6; }
+  .alt { font-size: 12px; margin-top: 4px; }
+  .jobs li small.alt, .jobs li .match small { color: var(--muted); }
+  .match { display: flex; align-items: center; gap: 10px; padding: 3px 0; }
+  .match .nm { flex: 1; }
   .bar { height: 3px; margin-top: 4px; border-radius: 2px; background: var(--line); overflow: hidden; }
   .bar i { display: block; height: 100%; background: var(--accent); transform-origin: left; transition: transform 400ms var(--ease-out); }
   .spin { width: 12px; height: 12px; border-radius: 50%; border: 2px solid var(--line-hi); border-top-color: var(--accent); animation: spin 0.9s linear infinite; }

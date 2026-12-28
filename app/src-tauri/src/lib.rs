@@ -36,7 +36,7 @@ const AI_COMMANDS: &[&str] = &[
     "set.clear",
     "engine.reload",
     "fetch", "fetch.cancel",
-    "youtube.search", "youtube.list",
+    "youtube.search", "youtube.list", "youtube.signin", "soundcloud.search",
     "voice.list",
     "clip.make", "clip.write", "clip.finish", "clip.drop",
     "offline.make", "offline.list", "offline.read", "offline.drop", "offline.cancel",
@@ -190,6 +190,12 @@ impl AppState {
 async fn ai_call(state: State<'_, AppState>, cmd: String, args: Value) -> Result<Value, String> {
     if !AI_COMMANDS.contains(&cmd.as_str()) {
         return Err(format!("unknown command {cmd}"));
+    }
+    // These listen to songs, which takes the AI models: without them each song would fail.
+    if setup::models_missing()
+        && matches!(cmd.as_str(), "library.analyze" | "set.plan" | "set.request" | "set.append" | "deck.import")
+    {
+        return Err("MyDJ is still downloading its AI models. Mixing works as soon as that is done.".into());
     }
     let ai = state.ai()?;
     ai.call(&cmd, args).await
@@ -552,9 +558,13 @@ fn engine_setup() -> Option<Value> {
     setup::status()
 }
 
-/// Start a failed engine setup again from the setup screen, without restarting the app.
+/// Start a failed engine setup (or paused downloads) again, without restarting the app.
 #[tauri::command]
 fn engine_setup_retry(app: tauri::AppHandle, state: State<'_, AppState>) -> bool {
+    if setup::paused() {
+        setup::background(app);
+        return true;
+    }
     if !setup::can_retry() || state.ai.lock().unwrap().is_some() {
         return false;
     }
@@ -616,7 +626,10 @@ fn start_engine(handle: tauri::AppHandle, player: Arc<Player>, attempt: u32) {
             });
         }
     }) {
-        Ok(sc) => *handle.state::<AppState>().ai.lock().unwrap() = Some(sc),
+        Ok(sc) => {
+            *handle.state::<AppState>().ai.lock().unwrap() = Some(sc);
+            setup::background(handle);
+        }
         Err(e) => {
             let _ = handle.emit(
                 "ai://event",
@@ -655,6 +668,7 @@ fn update_install(app: tauri::AppHandle, state: State<'_, AppState>, path: Strin
         .spawn()
         .map_err(|e| format!("could not start the update: {e}"))?;
     state.closing.store(true, Ordering::SeqCst);
+    setup::stop();
     if let Ok(ai) = state.ai() {
         ai.shutdown();
     }
@@ -746,6 +760,7 @@ pub fn run() {
                     let _ = v.destroy();
                 }
                 window.state::<AppState>().closing.store(true, Ordering::SeqCst);
+                setup::stop();
                 if let Ok(ai) = window.state::<AppState>().ai() {
                     ai.shutdown();
                 }

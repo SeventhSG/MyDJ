@@ -41,6 +41,13 @@ export function installDemo() {
       }
       if (c === "clip.write") return { size: args.args.at + atob(args.args.data).length };
       if (c === "clip.finish") return { file: "C:\\Users\\Demo\\Videos\\MyDJ\\Demo.mp4", size: 1 };
+      if (c === "youtube.signin") {
+        const browser = args.args.off ? "" : (args.args.browser ?? "");
+        return { on: !!(browser || args.args.file), browser, file: args.args.file ?? "", missing: false, browsers: ["chrome", "firefox"] };
+      }
+      if (c === "soundcloud.search") {
+        return { results: [{ url: "https://soundcloud.com/demo/one", title: `${args.args.query} (Demo upload)`, channel: "Demo artist", duration: 201 }] };
+      }
       if (c === "youtube.list" || c === "youtube.search") {
         await new Promise((r) => setTimeout(r, 300));
         const songs = Array.from({ length: c === "youtube.list" ? 182 : 8 }, (_, i) => {
@@ -52,7 +59,8 @@ export function installDemo() {
       if (c === "fetch") {
         const { songs = [], batch } = args.args;
         songs.forEach((s: { title: string }, i: number) => void emit("ai://event", { name: "fetch", data: { batch, folder: "C:/Music", i, query: s.title, title: s.title, song: s, percent: i ? 0 : 42, files: [],
-          status: i === 0 ? "downloading" : i === 2 ? "error" : "queued", error: i === 2 ? "This video is unavailable. It may be removed or region-locked." : "" } }));
+          status: i === 0 ? "downloading" : i === 2 || i === 3 ? "error" : "queued", blocked: i === 3,
+          error: i === 2 ? "This video is unavailable. It may be removed or region-locked." : i === 3 ? "YouTube is blocking this download and asks to confirm you are not a bot." : "" } }));
         return new Promise(() => {});
       }
       if (c === "set.fine") {

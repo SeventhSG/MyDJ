@@ -118,30 +118,43 @@ def load_words(ta) -> list[Word] | None:
         return None
 
 
+def run_model(model, mono) -> list[list]:
+    """[start, end, word, probability] for each word a loaded faster-whisper model hears."""
+    segments, _ = model.transcribe(mono, word_timestamps=True, multilingual=True,
+                                   vad_filter=True, beam_size=5, condition_on_previous_text=False)
+    return [[float(w.start), float(w.end), w.word, float(w.probability)] for s in segments for w in s.words or []]
+
+
 def transcribe(ta, model=None) -> list[Word]:
-    """Transcribe a song's vocal stem (cached). Heavy: run it like stem separation, one song at a time."""
+    """Transcribe a song's vocal stem (cached). Heavy: run it like stem separation, one song at a time.
+    `model` is a CPU model, or a function that loads one, used when no graphics card does it."""
     cached = load_words(ta)
     if cached is not None:
         return cached
     from .stems import vocals_path
 
-    if model is None:
-        from faster_whisper import WhisperModel
-
-        model = WhisperModel(MODEL, device="cpu", compute_type="int8")
     import soundfile as sf
     from scipy.signal import resample_poly
 
     samples, sr = sf.read(str(vocals_path(ta.path)), dtype="float32", always_2d=True)
     mono = resample_poly(samples.mean(axis=1), 16000, sr)
-    segments, _ = model.transcribe(mono, word_timestamps=True, multilingual=True,
-                                   vad_filter=True, beam_size=5, condition_on_previous_text=False)
+    # An NVIDIA card does this several times faster, in the AI helper; else the CPU, here.
+    from . import gpu
+
+    rows = gpu.words(mono, MODEL)
+    if rows is None:
+        if callable(model):
+            model = model()
+        if model is None:
+            from faster_whisper import WhisperModel
+
+            model = WhisperModel(MODEL, device="cpu", compute_type="int8")
+        rows = run_model(model, mono)
     words = []
-    for seg in segments:
-        for w in seg.words or []:
-            t = fold(w.word)
-            if t:
-                words.append(Word(round(float(w.start), 3), round(float(w.end), 3), t, round(float(w.probability), 3)))
+    for start, end, text, prob in rows:
+        t = fold(text)
+        if t:
+            words.append(Word(round(float(start), 3), round(float(end), 3), t, round(float(prob), 3)))
     f = _cache(ta)
     tmp = f.with_suffix(".tmp")
     tmp.write_text(json.dumps({"version": WORDS_VERSION, "model": MODEL, "words": [asdict(w) for w in words]},
