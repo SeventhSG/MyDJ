@@ -118,6 +118,7 @@ export type FetchItem = {
   status: "starting" | "queued" | "downloading" | "retrying" | "done" | "error" | "cancelled";
   percent: number; title: string; files: string[]; error: string;
   song?: YtSong;   // picked from a playlist or a search, so it can be tried again
+  blocked?: boolean;   // YouTube's bot check, or the sign-in that could not be read
 };
 
 export class App {
@@ -815,6 +816,13 @@ export class App {
       void this.download(f.filter((x) => !x.song).map((x) => x.query).join("\n"),
         { songs: f.flatMap((x) => (x.song ? [x.song] : [])), folder, playlist: this.myBatches.get(f[0].batch)?.playlist });
     }
+  }
+
+  /** A blocked song, taken from the SoundCloud match the user picked instead. */
+  takeInstead(x: FetchItem, url: string) {
+    this.fetches = this.fetches.filter((f) => f !== x);
+    const mine = this.myBatches.get(x.batch);
+    void this.download(url, { folder: x.folder, playlist: mine?.playlist, request: mine?.request });
   }
 
   clearFetches() {

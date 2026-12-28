@@ -7,6 +7,8 @@ export type EnergyPoint = [position: number, energy: number];
 
 export type YtSong = { id: string; title: string; channel: string };
 export type YtList = { title: string; by: string; songs: (YtResult & { name: string })[]; hidden: number; more: boolean };
+export type YtSignIn = { on: boolean; browser: string; file: string; missing: boolean; browsers: string[] };
+export type ScResult = { url: string; title: string; channel: string; duration?: number | null };
 export type YtResult = { id: string; title: string; channel: string; duration?: number | null; url: string; thumb?: string | null };
 
 export type Track = {
@@ -149,6 +151,8 @@ export const engine = {
     invoke<void>("fx_set", { filter: o.filter, echo: o.echo, echoS: o.echoS, rollS: o.rollS, scratchBeat: o.scratchBeat, scratchStyle: o.scratchStyle, speed: o.speed, eq: o.eq }),
   searchYouTube: (query: string, n = 6) => ai<{ results: YtResult[] }>("youtube.search", { query, n }),
   listYouTube: (url: string) => ai<YtList>("youtube.list", { url }),
+  youTubeSignIn: (change: { browser?: string; file?: string; off?: boolean } = {}) => ai<YtSignIn>("youtube.signin", { ...change }),
+  searchSoundCloud: (query: string) => ai<{ results: ScResult[] }>("soundcloud.search", { query }),
   fetch: (queries: string[], songs: YtSong[], to?: string, sub?: string, batch?: string) =>
     ai<{ files: string[]; folder: string }>("fetch", { queries, songs, to, sub, batch }),
   fetchCancel: (batch: string, i?: number) => ai<unknown>("fetch.cancel", { batch, i }),

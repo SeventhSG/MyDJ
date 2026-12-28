@@ -1462,11 +1462,19 @@ def handle(s: Session, cmd: str, a: dict):
     if cmd == "youtube.search":
         from .ytsource import search
 
-        return {"results": search(str(a.get("query", "")), int(a.get("n", 6)))}
+        return {"results": search(str(a.get("query", "")), int(a.get("n", 6)), signin=bool(a.get("signin", True)))}
     if cmd == "youtube.list":
         from .ytsource import playlist
 
-        return playlist(str(a.get("url", "")))
+        return playlist(str(a.get("url", "")), signin=bool(a.get("signin", True)))
+    if cmd == "youtube.signin":
+        from .ytsignin import change
+
+        return change(a)
+    if cmd == "soundcloud.search":
+        from .ytsource import soundcloud
+
+        return {"results": soundcloud(str(a.get("query", "")))}
     if cmd == "fetch.cancel":
         from .ytsource import cancel
 
@@ -1480,7 +1488,7 @@ def handle(s: Session, cmd: str, a: dict):
         if a.get("sub"):
             folder = folder / safe_name(a["sub"], 80)
         batch = str(a.get("batch") or "")
-        files = fetch(a.get("queries") or [], folder, songs=a.get("songs"), batch=batch, on_status=lambda m: s.out.event("progress", task="fetch", message=m),
+        files = fetch(a.get("queries") or [], folder, songs=a.get("songs"), batch=batch, signin=bool(a.get("signin", True)), on_status=lambda m: s.out.event("progress", task="fetch", message=m),
                       on_item=lambda it: s.out.event("fetch", batch=batch, folder=str(folder.resolve()), **it))
         # The folder the songs landed in, so the UI adds it to the library (or rescans it) without
         # guessing it from a file path.
@@ -1516,7 +1524,7 @@ def handle(s: Session, cmd: str, a: dict):
 
 # Slow, but must not wait behind song analysis: an announcement is due now.
 OWN_THREAD = {"clip.make", "clip.write", "clip.finish", "clip.drop", "voice.say", "voice.list", "sfx.list", "sfx.decode", "deck.export", "deck.import", "update.fetch",
-              "set.fine", "fetch", "fetch.cancel", "youtube.search", "youtube.list", "offline.make", "offline.list", "offline.read", "offline.drop"}   # a download takes minutes: never block the deck behind it   # long file work must not wait behind analysis
+              "set.fine", "fetch", "fetch.cancel", "youtube.search", "youtube.list", "youtube.signin", "soundcloud.search", "offline.make", "offline.list", "offline.read", "offline.drop"}   # a download takes minutes: never block the deck behind it   # long file work must not wait behind analysis
 
 QUICK = {"ping", "player.position", "stream.stop", "stream.start", "set.state", "set.clear", "move.skip", "move.rate", "move.note", "move.noted", "offline.cancel"}
 
@@ -1524,7 +1532,7 @@ QUICK = {"ping", "player.position", "stream.stop", "stream.start", "set.state", 
 # Modules that hold no state worth keeping: reloaded in place when their source changes, so a
 # fix to the mixing engine applies without restarting the app. Order matters (dependencies first).
 RELOADABLE = ("keys", "planner", "mood", "words", "tricks", "planner_vocal", "smooth", "render", "ratings", "judge",
-              "remix", "setprep", "movequality", "vocalreply", "movemodel", "ordercache", "ordermodel", "orderworkers", "livemix", "ytsource")
+              "remix", "setprep", "movequality", "vocalreply", "movemodel", "ordercache", "ordermodel", "orderworkers", "livemix", "ytsource", "ytsignin")
 
 
 def reload_engine(s: "Session", force: bool = False) -> list[str]:

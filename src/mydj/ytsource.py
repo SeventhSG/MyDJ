@@ -171,18 +171,65 @@ def _target(q: str) -> tuple[str, str]:
     return q, q
 
 
-def search(query: str, n: int = 6) -> list[dict]:
+class _Silent:
+    """yt-dlp's messages go nowhere: they can name a cookie file, and the engine log is shared."""
+
+    def debug(self, *a):
+        pass
+
+    info = warning = error = debug
+
+
+def _extract(opts: dict, target: str, signin: bool) -> dict:
+    """yt-dlp's answer without downloading. Without the sign-in first; only YouTube's bot check
+    brings it in, and only if the user turned it on."""
+    import yt_dlp
+    from . import ytsignin
+
+    def run(extra: dict) -> dict:
+        with yt_dlp.YoutubeDL({**opts, "logger": _Silent(), **extra}) as ydl:
+            info = ydl.extract_info(target, download=False) or {}
+            if "entries" in info:
+                info["entries"] = list(info["entries"] or [])
+            return info
+
+    try:
+        return run({})
+    except Exception as e:  # noqa: BLE001
+        if ytsignin.trouble(e) != "blocked":
+            raise
+    extra = ytsignin.ydl_opts() if signin else {}
+    if not extra:
+        raise RuntimeError(ytsignin.BLOCKED)
+    try:
+        return run(extra)
+    except Exception as e:  # noqa: BLE001
+        what = ytsignin.trouble(e)
+    raise RuntimeError(ytsignin.BLOCKED_SIGNED if what == "blocked" else ytsignin.UNREADABLE if what
+                       else "YouTube did not answer. Check the connection and try again.") from None
+
+
+def _ours(e: Exception) -> bool:
+    """Whether an error is one of the messages above, to be shown as it is."""
+    from . import ytsignin
+
+    return str(e) in (ytsignin.BLOCKED, ytsignin.BLOCKED_SIGNED, ytsignin.UNREADABLE)
+
+
+def search(query: str, n: int = 6, signin: bool = True) -> list[dict]:
     """The top YouTube results for a name, to pick the right one from. Metadata only, nothing is
     downloaded: id, title, channel, length, link and a thumbnail."""
-    import yt_dlp
-
     q = " ".join(str(query).split())[:200]
     if not q:
         return []
     opts = {"quiet": True, "no_warnings": True, "extract_flat": True, "skip_download": True,
             "socket_timeout": 15, "noplaylist": True}
-    with yt_dlp.YoutubeDL(opts) as ydl:
-        info = ydl.extract_info(f"ytsearch{max(1, min(int(n), 10))}:{q}", download=False) or {}
+    try:
+        info = _extract(opts, f"ytsearch{max(1, min(int(n), 10))}:{q}", signin)
+    except Exception as e:  # noqa: BLE001
+        if _ours(e):
+            raise
+        raise RuntimeError("YouTube did not answer. Check the connection and try again.") from None
     out = []
     for e in info.get("entries") or []:
         if not e or not e.get("id"):
@@ -238,11 +285,53 @@ def song_name(title: str, artist: str) -> str:
     return f"{artist} - {title}"
 
 
-def playlist(url: str) -> dict:
+def soundcloud(query: str, n: int = 4) -> list[dict]:
+    """SoundCloud's matches for a song YouTube would not give, for the user to choose from.
+    Nothing is downloaded and no sign-in is used."""
+    q = " ".join(str(query).split())[:200]
+    if not q:
+        return []
+    opts = {"quiet": True, "no_warnings": True, "extract_flat": True, "skip_download": True, "socket_timeout": 15}
+    try:
+        info = _extract(opts, f"scsearch10:{q}", False)
+    except Exception:  # noqa: BLE001
+        raise RuntimeError("SoundCloud did not answer. Check the connection and try again.") from None
+    out = []
+    for e in info.get("entries") or []:
+        url = str((e or {}).get("webpage_url") or (e or {}).get("url") or "")
+        secs = (e or {}).get("duration")
+        if not url.startswith("https://soundcloud.com/") or (secs and secs <= 31):    # 30 second previews
+            continue
+        out.append({"url": url, "title": e.get("title") or url.rsplit("/", 1)[-1], "channel": e.get("uploader") or "",
+                    "duration": secs})
+    return out[:max(1, min(int(n), 8))]
+
+
+def _video_name(url: str) -> str:
+    """A linked video's name, from YouTube's public embed lookup, or ''."""
+    try:
+        q = urllib.parse.urlencode({"url": url, "format": "json"})
+        with urllib.request.urlopen(f"https://www.youtube.com/oembed?{q}", timeout=8) as r:
+            d = json.loads(r.read(100_000))
+        return song_name(str(d.get("title") or "")[:300], re.sub(r"\s+-\s+Topic$", "", str(d.get("author_name") or "")))
+    except (OSError, ValueError, AttributeError):
+        return ""
+
+
+def _youtube(target: str) -> bool:
+    """Whether the downloader will be talking to YouTube: the only place the sign-in is for."""
+    if target.startswith("ytsearch"):
+        return True
+    try:
+        u = urllib.parse.urlsplit(target)
+        return u.scheme in ("http", "https") and (u.hostname or "").lower() in _YT_HOSTS
+    except ValueError:
+        return False
+
+
+def playlist(url: str, signin: bool = True) -> dict:
     """What is in a YouTube or YouTube Music playlist, album or channel, to pick songs from.
     Names and lengths only, nothing is downloaded."""
-    import yt_dlp
-
     found = list_link(url)
     if found is None:
         raise RuntimeError("That is not a YouTube playlist, album or channel link.")
@@ -250,10 +339,11 @@ def playlist(url: str) -> dict:
     opts = {"quiet": True, "no_warnings": True, "extract_flat": "in_playlist", "skip_download": True,
             "socket_timeout": 20, "playlistend": most}
     try:
-        with yt_dlp.YoutubeDL(opts) as ydl:
-            info = ydl.extract_info(target, download=False) or {}
-            entries = list(info.get("entries") or [])
-    except yt_dlp.utils.DownloadError as e:
+        info = _extract(opts, target, signin)
+        entries = info.get("entries") or []
+    except Exception as e:  # noqa: BLE001
+        if _ours(e):
+            raise
         low = str(e).lower()
         if any(w in low for w in ("private", "does not exist", "unviewable", "sign in", "not found", "404")):
             raise RuntimeError("YouTube does not show this playlist. If it is yours, set it to Unlisted or Public "
@@ -347,11 +437,12 @@ def _connect():
 
 
 def fetch(queries, library: Path | None = None, on_status=print, on_item=None, timeout: float = 900.0,
-          songs=None, batch: str = "") -> list[Path]:
+          songs=None, batch: str = "", signin: bool = True) -> list[Path]:
     """Download songs as MP3 into the library: links from almost any site, song names searched on
     YouTube, or songs picked from a list ({id, title, channel}). They run one after another;
     on_item reports each one as it moves (status, percent, title) and the moment its file is there,
-    so it can join the library and the set right away. Returns every file that arrived."""
+    so it can join the library and the set right away. Returns every file that arrived.
+    signin off keeps the user's YouTube sign-in out of it, whatever is set."""
     if not noncommercial():
         raise RuntimeError("YouTube downloads need the non-commercial setting on.")
     library = Path(library or default_library())
@@ -382,7 +473,7 @@ def fetch(queries, library: Path | None = None, on_status=print, on_item=None, t
     try:
         on_status(NOTICE)
         _, client = _connect()
-        _run_batch(items, client, library, work, batch, report, timeout, files)
+        _run_batch(items, client, library, work, batch, report, timeout, files, signin)
     finally:
         _stop.pop(batch, None)
         shutil.rmtree(work, ignore_errors=True)
@@ -394,15 +485,22 @@ def fetch(queries, library: Path | None = None, on_status=print, on_item=None, t
 OVER = ("done", "error", "cancelled")
 
 
-def _run_batch(items, client, library: Path, work: Path, batch: str, report, timeout: float, files: list[Path]) -> None:
+def _run_batch(items, client, library: Path, work: Path, batch: str, report, timeout: float, files: list[Path],
+               signin: bool = True) -> None:
+    from . import ytsignin
+
     jobs: dict[int, str] = {}
     begun: dict[int, float] = {}       # when a song left the queue: waiting behind others is no failure
     tries = {it["i"]: 1 for it in items}
 
+    signed: dict[int, bool] = {}       # whether the sign-in went with a song
+
     def submit(it):
         client_dir = work / str(it["i"])
+        auth = ytsignin.engine_settings() if signin and _youtube(it["url"]) else {"cookies_browser": "none", "cookies_file": ""}
+        signed[it["i"]] = auth["cookies_browser"] != "none" or bool(auth["cookies_file"])
         jobs[it["i"]] = client.submit(it["url"], {"audio_only": True, "format": "MP3", "download_dir": str(client_dir),
-                                                  "subtitles": False})["id"]
+                                                  "subtitles": False, **auth})["id"]
         begun.pop(it["i"], None)
 
     def stopped(it) -> bool:
@@ -482,6 +580,17 @@ def _run_batch(items, client, library: Path, work: Path, batch: str, report, tim
             elif st in ("error", "cancelled") or time.time() - begun.get(it["i"], time.time()) > timeout:
                 err = job.get("error") or ("timed out" if st not in ("error", "cancelled") else st)
                 drop(it)
+                what = ytsignin.trouble(err) if st == "error" and _youtube(it["url"]) else None
+                if what:
+                    # Asking again at once changes nothing, and with a sign-in it risks the account.
+                    it["status"], it["blocked"] = "error", True
+                    it["error"] = (ytsignin.UNREADABLE if what == "unreadable"
+                                   else ytsignin.BLOCKED_SIGNED if signed.get(it["i"]) else ytsignin.BLOCKED)
+                    # The song's name, for looking it up somewhere else.
+                    it["title"] = it["title"] or (it["url"].partition(":")[2] if it["url"].startswith("ytsearch")
+                                                  else _video_name(it["url"]))
+                    report(dict(it))
+                    continue
                 # YouTube now and then refuses a download (HTTP 403) that works a moment later.
                 if st != "cancelled" and tries[it["i"]] < ATTEMPTS:
                     tries[it["i"]] += 1
