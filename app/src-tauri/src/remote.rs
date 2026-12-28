@@ -866,7 +866,7 @@ pub const PHONE_COMMANDS: &[&str] = &[
 pub const PHONE_AI: &[&str] = &[
     "ping", "library.scan", "library.analyze", "set.plan", "set.state", "set.fine", "set.request", "set.append",
     "set.focus", "set.saved", "set.clear", "move.rate", "move.note", "move.noted", "sfx.list", "voice.list",
-    "fetch", "fetch.cancel", "youtube.search", "youtube.list",
+    "fetch", "fetch.cancel", "youtube.search", "youtube.list", "soundcloud.search",
     "offline.make", "offline.list", "offline.read", "offline.drop", "offline.cancel",
 ];
 
@@ -937,6 +937,11 @@ pub fn phone_ai(settings: &Value, cmd: &str, mut args: Value) -> Result<Value, S
             _ => return Err("Pick a folder that is already in MyDJ on the PC".into()),
         },
         _ => {}
+    }
+    // The PC owner's YouTube sign-in stays at the PC: "youtube.signin" is not a phone command, and
+    // nothing a phone asks for uses it.
+    if matches!(cmd, "fetch" | "youtube.search" | "youtube.list") {
+        args.as_object_mut().ok_or("bad arguments")?.insert("signin".into(), Value::Bool(false));
     }
     Ok(args)
 }
@@ -1011,6 +1016,13 @@ mod tests {
         }
         for bad in [json!({ "to": "C:\\Windows" }), json!({ "to": [root] })] {
             assert!(phone_ai(&s, "fetch", bad.clone()).is_err(), "{bad}");
+        }
+        // The YouTube sign-in: a phone cannot read or change it, or have it used.
+        assert!(phone_ai(&s, "youtube.signin", json!({})).is_err());
+        assert!(phone_ai(&s, "youtube.signin", json!({ "browser": "firefox" })).is_err());
+        for cmd in ["fetch", "youtube.search", "youtube.list"] {
+            assert_eq!(phone_ai(&s, cmd, json!({ "signin": true })).unwrap()["signin"], json!(false));
+            assert!(phone_ai(&s, cmd, json!([1])).is_err());
         }
         for cmd in ["clip.finish", "clip.write", "deck.export", "deck.import", "update.fetch", "engine.reload", "made.up"] {
             assert!(phone_ai(&s, cmd, json!({})).is_err(), "{cmd}");

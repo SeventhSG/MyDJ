@@ -13,6 +13,7 @@
   import { open as pickFolder } from "@tauri-apps/plugin-dialog";
   import { openUrl } from "@tauri-apps/plugin-opener";
   import PhoneSettings from "../ui/PhoneSettings.svelte";
+  import YtSignIn from "../ui/YtSignIn.svelte";
   import { onPhone, phone } from "../phone.svelte";
 
   const ISSUES = "https://github.com/SeventhSG/MyDJ/issues/new";
@@ -162,6 +163,7 @@
       {#if !onPhone}<button class="pn" class:on={here === "set-clips"} onclick={() => jump("set-clips")}>Transition videos</button>{/if}
       <button class="pn" class:on={here === "set-announcements"} onclick={() => jump("set-announcements")}>Announcements</button>
       <button class="pn" class:on={here === "set-non-commercial-use"} onclick={() => jump("set-non-commercial-use")}>Non-commercial use</button>
+      {#if !onPhone}<button class="pn" class:on={here === "set-youtube"} onclick={() => jump("set-youtube")}>YouTube sign-in</button>{/if}
       <button class="pn" class:on={here === "set-ai-engine"} onclick={() => jump("set-ai-engine")}>AI engine</button>
       <button class="pn" class:on={here === "set-about-and-help"} onclick={() => jump("set-about-and-help")}>About and help</button>
   </aside>
@@ -414,6 +416,13 @@
       <span>{app.settings.nonCommercial ? "On" : "Off"}</span>
     </label>
   </div>
+
+  {#if !onPhone}
+    <div class="group" id="set-youtube">
+      <div class="gh"><h2 class="h2">YouTube sign-in</h2><p class="muted">Off unless you turn it on. For downloads YouTube blocks.</p></div>
+      <div class="ctl"><YtSignIn /></div>
+    </div>
+  {/if}
 
   <div class="group" id="set-ai-engine">
     <div class="gh"><h2 class="h2">AI engine</h2><p class="muted">Runs on this computer. No account, no cloud.</p></div>
