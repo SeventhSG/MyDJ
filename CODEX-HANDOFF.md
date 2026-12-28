@@ -7,7 +7,6 @@ Rules for this repo (from `Documents/Projects/CLAUDE.md`):
 - No em dashes or en dashes anywhere. No AI signature in commits or code; author is SeventhSG.
 - Never start audio playback yourself; hand listening to Ozan and tell him to turn output down.
 - Never run plain `uv sync` (CUDA torch and faster-whisper are hand installed). Use `.venv/Scripts/python.exe`.
-- MyDJ is public: never mention DEX, the Pi or 10.144 addresses.
 - Edits: assert unique anchors before replacing text (a sliced edit once wiped 760 lines).
 - Tuning benchmark is seed 33; seed 11 is held out, never tune on it.
 - Measure instead of asserting; say plainly what was not done.

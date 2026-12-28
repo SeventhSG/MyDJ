@@ -33,7 +33,7 @@
 <div class="signin">
   <div class="line">
     {#if st?.on}
-      <span class="now">{st.missing ? "YouTube sign-in: the cookies.txt file is gone." : `YouTube sign-in: on, from ${st.browser ? NAMES[st.browser] : "a cookies.txt file"}. Used only when YouTube blocks a download.`}</span>
+      <span class="now">{st.missing ? "YouTube sign-in: the cookies.txt file is gone." : `YouTube sign-in: on, from ${st.browser ? NAMES[st.browser] : "a cookies.txt file"}. Used only when YouTube refuses a download without it.`}</span>
       <button class="btn sm ghost" onclick={() => (open = !open)} aria-expanded={open}>Change</button>
       <button class="btn sm" onclick={() => send({ off: true })}>Stop using it</button>
     {:else}
@@ -42,7 +42,7 @@
   </div>
   {#if open && st}
     <div class="box">
-      <p>For when YouTube asks to confirm you are not a bot. MyDJ reads that browser's YouTube sign-in on this computer only, and uses it only after YouTube blocks a download. It goes to YouTube and nowhere else.</p>
+      <p>For when YouTube asks to confirm you are not a bot. MyDJ reads that browser's YouTube sign-in on this computer only, and uses it only when YouTube refuses a download without it. It goes to YouTube and nowhere else.</p>
       <p><b>A spare account is safer:</b> downloading this way can get an account restricted.</p>
       {#if isMac}<p>Your Mac may ask for your keychain password.</p>
       {:else}<p>On Windows, Chrome, Edge and Brave often cannot be read: they lock the sign-in while open and encrypt it. Firefox or a cookies.txt file works better.</p>{/if}
