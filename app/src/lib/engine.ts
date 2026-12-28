@@ -72,8 +72,12 @@ export type Timeline = { duration: number; decks: DeckPlan[]; transitions: Trans
 
 export type Device = { id: string; name: string; default: boolean };
 
-/** The first-launch engine setup on a new PC: copy, sync (downloading), done or failed. */
-export type EngineSetup = { stage: "copy" | "sync" | "done" | "failed"; line: string };
+/** The engine setup on a new PC. copy, sync and failed hold the app behind the setup screen.
+ *  The rest report the downloads that go on behind the running app (see setup.rs). */
+export type EngineSetup = {
+  stage: "copy" | "sync" | "done" | "failed" | "models" | "gpu" | "waiting" | "paused";
+  line: string;
+};
 
 /** An addon installed in the addons folder, as the Rust core reports it. */
 export type AddonInfo = {

@@ -1,22 +1,23 @@
 """Run the AI models (stem separation, beat tracking) in a helper process.
 
-Two reasons. Memory: PyTorch alone takes about 700 MB once imported, and the models a few
-hundred more, so the engine never imports it; the helper does, and it quits after IDLE_S
-without work, handing all of that back to the PC. Safety: some graphics cards (often tuned
-ones: overclocked or undervolted) now and then fault under AI work that games never trigger,
-and a CUDA fault poisons the process it happens in.
+Two reasons. Memory: the models and what they work in take 1 to 2 GB, so the engine does not
+hold them; the helper does, and it quits after IDLE_S without work, handing all of that back to
+the PC. Safety: some graphics cards (often tuned ones: overclocked or undervolted) now and then
+fault under AI work that games never trigger, and such a fault poisons the process it happens in.
 
-The helper uses the graphics card when there is a usable one, else the CPU. If it dies, the
+The helper uses the graphics card when there is a usable one (see onnxrt.py: any DirectX 12
+card on Windows, CoreML on a Mac), else the CPU. If it dies, the
 engine starts a fresh one and tries the song again. A song that fails MAX_TRIES times on the
 graphics card is tried once more by a CPU-only helper, which stays for the rest of the run.
-After GIVE_UP_AFTER failed songs in a row the engine does the work itself (slower, and it then
-holds PyTorch, but it always works).
+After GIVE_UP_AFTER failed songs in a row the engine does the work itself, on the CPU (slower,
+but it always works).
 
-Protocol: one line per job on the helper's stdin, "<kind>\\t<input .npy>\\t<output>", where kind
-is "stems" or "beats", answered by one line on its stdout, "ok" or "err <message>".
+Protocol: one line per job on the helper's stdin, "<kind>\\t<input .npy>\\t<output>\\t<CPU threads>", where kind
+is "stems", "beats" or "words:<model>", answered by one line on its stdout, "ok" or "err <message>".
 """
 from __future__ import annotations
 
+import json
 import os
 import queue
 import subprocess
@@ -27,6 +28,8 @@ from pathlib import Path
 
 import numpy as np
 
+from . import hardware
+
 MAX_TRIES = 3          # attempts per song
 GIVE_UP_AFTER = 3      # songs in a row that failed on every attempt
 JOB_TIMEOUT_S = 600    # a long song split on a slow CPU takes minutes
@@ -34,24 +37,25 @@ IDLE_S = 90            # the helper (and its memory) goes after this long with n
 
 _lock = threading.Lock()
 _proc: subprocess.Popen | None = None
-HELPER_THREADS = max(2, (os.cpu_count() or 6) // 3)
 _lines: queue.Queue | None = None
 _failed_songs = 0
 _cpu_only = os.environ.get("MYDJ_GPU", "1") == "0"
 _last_job = 0.0
 _reaper: threading.Thread | None = None
+_words_broken = False   # transcription on the graphics card failed: the CPU does it from now on
 
 
 def _reap() -> None:
-    """Stop the helper once it has been idle a while: with PyTorch and the models it holds
-    1 to 2 GB of RAM (and about 1 GB of video memory) that the rest of the PC can use."""
+    """Stop the helper once it has been idle a while: with the models it holds RAM and video
+    memory that the rest of the PC can use."""
     import time
     while True:
         time.sleep(15)
         with _lock:
-            if _proc is not None and time.monotonic() - _last_job > IDLE_S:
+            # With little memory, hand it back sooner.
+            if _proc is not None and time.monotonic() - _last_job > (IDLE_S / 3 if hardware.low_ram() else IDLE_S):
                 try:
-                    _proc.stdin.close()            # a clean exit: it finishes its loop and frees CUDA
+                    _proc.stdin.close()            # a clean exit: it finishes its loop and frees the card
                     _proc.wait(timeout=10)
                 except Exception:  # noqa: BLE001
                     pass
@@ -60,8 +64,8 @@ def _reap() -> None:
 
 def _start() -> None:
     global _proc, _lines
-    # A third of the cores at most: the set must keep playing while a song is learned.
-    n = str(HELPER_THREADS)
+    # The thread count follows each job (fewer while a set plays).
+    n = str(hardware.ai_threads())
     env = dict(os.environ, MYDJ_GPU_WORKER="1", PYTHONIOENCODING="utf-8",
                OMP_NUM_THREADS=n, MKL_NUM_THREADS=n, OPENBLAS_NUM_THREADS=n)
     if _cpu_only:
@@ -121,13 +125,13 @@ def _job(kind: str, x: np.ndarray, tmp: Path, out: str) -> Path | None:
     np.save(src, x)
     dst.unlink(missing_ok=True)
     try:
-        _proc.stdin.write(f"{kind}\t{src}\t{dst}\n")
+        _proc.stdin.write(f"{kind}\t{src}\t{dst}\t{hardware.ai_threads()}\n")
         _proc.stdin.flush()
         reply = _lines.get(timeout=JOB_TIMEOUT_S)
     except (OSError, queue.Empty):
         reply = None
     if reply != "ok" or not dst.exists():
-        _stop()                              # its state (CUDA above all) cannot be trusted any more
+        _stop()                              # its state (the card's above all) cannot be trusted any more
         return None
     return dst
 
@@ -186,30 +190,104 @@ def beats(mono: np.ndarray) -> tuple[np.ndarray, np.ndarray] | None:
     return _run("beats", m, "out.npz", read)
 
 
+def _have_model(name: str) -> bool:
+    """True if the transcription model is on disk (it may still be downloading)."""
+    try:
+        from faster_whisper.utils import download_model
+        download_model(name, local_files_only=True)
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def words(mono: np.ndarray, model: str) -> list[list] | None:
+    """Word timestamps for a 16 kHz mono signal, transcribed on an NVIDIA card: rows of
+    [start, end, word, probability]. None if there is no card or it did not work; the caller then
+    transcribes on the CPU. Kept apart from stems and beats: a failure here (too little video
+    memory) must not move those off the card."""
+    global _words_broken, _reaper, _last_job
+    import time
+    if _words_broken or _cpu_only or not hardware.cuda_count() or not cuda_libs() or not _have_model(model):
+        return None
+
+    def read(p: Path):
+        try:
+            return json.loads(p.read_text(encoding="utf-8"))
+        except ValueError:
+            return None
+
+    with _lock, tempfile.TemporaryDirectory(prefix="mydj_ai_") as d:
+        if _reaper is None:
+            _reaper = threading.Thread(target=_reap, daemon=True, name="gpu-reaper")
+            _reaper.start()
+        p = _job(f"words:{model}", np.ascontiguousarray(mono, dtype=np.float32), Path(d), "out.json")
+        _last_job = time.monotonic()
+        got = read(p) if p is not None else None
+    if got is None:
+        _words_broken = True
+        print("The graphics card did not transcribe the lyrics; the CPU does from now on", file=sys.stderr)
+    return got
+
+
+def cuda_libs() -> list[str]:
+    """Folders with NVIDIA's cuBLAS, which transcription needs on the graphics card: the one the
+    app downloads (the "nvidia" extra), a CUDA toolkit's, or that of a developer's CUDA build of
+    PyTorch. Empty while there is none, and the CPU transcribes."""
+    if os.name != "nt":
+        return []
+    site = [Path(p) for p in sys.path if p.endswith("site-packages")]
+    places = ([p / "nvidia" / "cublas" / "bin" for p in site] + [p / "torch" / "lib" for p in site]
+              + [Path(p) for p in os.environ.get("PATH", "").split(os.pathsep) if p])
+    return next(([str(d)] for d in places if (d / "cublas64_12.dll").is_file()), [])
+
+
+_whisper = None
+
+
+def _words(mono: np.ndarray, name: str) -> list[list]:
+    """In the helper. Only models already on disk: nothing is downloaded from here."""
+    global _whisper
+    if os.environ.get("MYDJ_GPU", "1") == "0":
+        raise RuntimeError("graphics card switched off")
+    if _whisper is None:
+        for lib in cuda_libs():
+            os.environ["PATH"] = lib + os.pathsep + os.environ.get("PATH", "")
+            os.add_dll_directory(lib)
+        from faster_whisper import WhisperModel
+
+        # int8 weights save video memory; float32 maths because 16 series cards are known to lose
+        # words in float16.
+        _whisper = WhisperModel(name, device="cuda", compute_type="int8_float32", local_files_only=True)
+    from .words import run_model
+
+    return run_model(_whisper, mono)
+
+
 def _serve() -> None:
     """The helper: run jobs until stdin closes. Each model loads the first time it is needed."""
-    try:
-        import torch
-        torch.set_num_threads(HELPER_THREADS)
-    except Exception:  # noqa: BLE001 - no torch: the jobs will say so
-        pass
+    from . import audio, onnxrt
+
     for line in sys.stdin:
         parts = line.rstrip("\n").split("\t")
-        kind, src, dst = parts if len(parts) == 3 else ("stems", *parts)   # older engines sent two fields
+        if len(parts) == 2:                       # older engines sent two fields
+            parts = ["stems", *parts]
+        kind, src, dst = parts[:3]
         try:
+            threads = max(1, int(parts[3])) if len(parts) > 3 else 0
             if kind == "stems":
-                from . import stems
-                np.save(dst, stems._separate(np.load(src)))
+                np.save(dst, onnxrt.separate(np.load(src), threads))
             elif kind == "beats":
-                from . import analysis, audio
-                b, db = analysis._beat_tracker()(np.load(src), audio.SR)
+                b, db = onnxrt.beats(np.load(src), audio.SR, threads)
                 np.savez(dst, beats=np.asarray(b, dtype=float), downbeats=np.asarray(db, dtype=float))
+            elif kind.startswith("words:"):
+                onnxrt.free()                 # leave the video memory to the transcription
+                Path(dst).write_text(json.dumps(_words(np.load(src), kind[6:])), encoding="utf-8")
             else:
                 raise ValueError(f"unknown job {kind!r}")
             print("ok", flush=True)
         except Exception as e:  # noqa: BLE001
             print("err " + " ".join(str(e).split())[:300], flush=True)
-            sys.exit(3)                      # a GPU fault leaves CUDA unusable in this process
+            sys.exit(3)                      # a GPU fault can leave the card unusable in this process
 
 
 if __name__ == "__main__":

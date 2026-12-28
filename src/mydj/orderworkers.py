@@ -6,8 +6,19 @@ from contextlib import ExitStack
 
 import numpy as np
 
+from . import hardware
+
 
 def _init_worker():
+    # Below normal priority: replanning a playing set must not take the CPU from its audio.
+    if os.name == "nt":
+        import ctypes
+        k = ctypes.windll.kernel32
+        k.GetCurrentProcess.restype = ctypes.c_void_p
+        k.SetPriorityClass.argtypes = (ctypes.c_void_p, ctypes.c_ulong)
+        k.SetPriorityClass(k.GetCurrentProcess(), 0x4000)    # BELOW_NORMAL_PRIORITY_CLASS
+    else:
+        os.nice(5)
     from . import movemodel
 
     movemodel._load()
@@ -40,7 +51,7 @@ def _ready(c):
 def score_pairs(ctx, genres, mood, cache, q, seed, base, evaluate, parallel, log):
     """Keep the same stopping rule for serial and parallel batches."""
     n = len(ctx)
-    workers = min(4, (os.cpu_count() or 1) - 1) if parallel else 0
+    workers = hardware.order_workers() if parallel else 0
     pool = None
     ready = None
     with ExitStack() as stack:

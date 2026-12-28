@@ -28,22 +28,6 @@ def _data() -> dict | None:
         return None
 
 
-@cache
-def _net():
-    import torch
-    from torch import nn
-
-    def block(i, o):
-        return nn.Sequential(nn.Conv2d(i, o, 3, 2, 1, bias=False), nn.BatchNorm2d(o), nn.ReLU(),
-                             nn.Conv2d(o, o, 3, 1, 1, bias=False), nn.BatchNorm2d(o), nn.ReLU())
-
-    net = nn.ModuleDict({"bn": nn.BatchNorm1d(BANDS), "p": nn.Linear(512, 256),
-                         "f": nn.Sequential(block(1, 32), block(32, 64), block(64, 128), block(128, 256))})
-    net.load_state_dict({k[4:]: torch.from_numpy(v.astype(np.float32) if v.dtype == np.float16 else v)
-                         for k, v in _data().items() if k.startswith("net.")})
-    return net.eval()
-
-
 def _mel(x: np.ndarray) -> np.ndarray:
     import librosa
 
@@ -56,15 +40,11 @@ def embed(mono: np.ndarray) -> list[float] | None:
     """The embedding of a whole song (mono samples at SR), or None without the model."""
     if _data() is None or len(mono) < 5 * SR:
         return None
-    import torch
+    from . import onnxrt
 
     n = 30 * SR
     pieces = [mono[int(len(mono) * q):int(len(mono) * q) + n] for q in SPOTS]
-    x = torch.from_numpy(np.stack([_mel(p) for p in pieces]))
-    net = _net()
-    with torch.no_grad():
-        h = net["f"](net["bn"](x)[:, None]).mean(2)
-        z = torch.relu(net["p"](torch.cat([h.mean(2), h.amax(2)], 1))).mean(0)
+    z = onnxrt.genre(np.stack([_mel(p) for p in pieces]))
     return [round(float(v), 3) for v in z]
 
 

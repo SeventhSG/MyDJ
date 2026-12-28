@@ -17,6 +17,7 @@
   import GetSongs from "$lib/ui/GetSongs.svelte";
   import AiSetup from "$lib/views/AiSetup.svelte";
   import EngineSetup from "$lib/views/EngineSetup.svelte";
+  import DownloadBar from "$lib/ui/DownloadBar.svelte";
   import Logo from "$lib/ui/Logo.svelte";
   import { openUrl } from "@tauri-apps/plugin-opener";
   import VinylRecordIcon from "phosphor-svelte/lib/VinylRecordIcon";
@@ -172,6 +173,7 @@
 {#if app.getSongs}<GetSongs />{/if}
 {#if app.clip}{#key app.clip}<ClipMaker want={app.clip} />{/key}{/if}
 {#if app.engineSetup}<EngineSetup />{/if}
+{#if app.bgDownload && !onPhone}<DownloadBar />{/if}
 
 <div class="toasts" class:phone={onPhone} aria-live="polite">
   {#each app.toasts as t (t.id)}

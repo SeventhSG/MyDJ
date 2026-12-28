@@ -98,33 +98,28 @@ def cache_dir() -> Path:
     return d
 
 
+_fingerprints: dict[tuple, str] = {}
+
+
 def fingerprint(path: Path) -> str:
     """Hash of size plus the first and last MiB: cheap, and survives renames and moves."""
-    size = path.stat().st_size
+    st = path.stat()
+    size = st.st_size
+    # The planner asks for the same songs thousands of times: hash each version of a file once.
+    key = (str(path), size, st.st_mtime_ns)
+    if key in _fingerprints:
+        return _fingerprints[key]
     h = hashlib.sha256(str(size).encode())
     with path.open("rb") as f:
         h.update(f.read(1 << 20))
         if size > 2 << 20:
             f.seek(-(1 << 20), os.SEEK_END)
             h.update(f.read(1 << 20))
-    return h.hexdigest()[:32]
+    fp = _fingerprints[key] = h.hexdigest()[:32]
+    return fp
 
 
 # --------------------------------------------------------------------------- beats
-
-_beat_model = None
-
-
-def _beat_tracker():
-    global _beat_model
-    if _beat_model is None:
-        from beat_this.inference import Audio2Beats
-        import torch
-
-        device = "cpu"           # small model; runs in the AI helper process (see gpu.py)
-        _beat_model = Audio2Beats(checkpoint_path="final0", device=device, dbn=False)
-    return _beat_model
-
 
 def _beat_indices(beats: np.ndarray) -> np.ndarray:
     """Integer beat number for each detected beat, so missed beats leave gaps in the count."""
@@ -395,10 +390,10 @@ def analyze_file(path: str | Path, use_cache: bool = True) -> TrackAnalysis:
     sr = audio.SR
     mono = audio.to_mono(x)
 
-    # Beat tracking runs in the AI helper, which keeps PyTorch out of this process (see gpu.py).
-    from . import gpu
+    # Beat tracking runs in the AI helper, on the graphics card if there is one (see gpu.py).
+    from . import gpu, onnxrt
     got = gpu.beats(mono) if sr == audio.SR else None
-    raw_beats, raw_downbeats = got if got is not None else _beat_tracker()(mono, sr)
+    raw_beats, raw_downbeats = got if got is not None else onnxrt.beats(mono, sr)
     beats, downbeats, bpm, stability, _ = _refine_grid(
         np.asarray(raw_beats), np.asarray(raw_downbeats), mono, sr, x.shape[1] / sr
     )

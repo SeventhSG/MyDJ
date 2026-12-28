@@ -154,9 +154,10 @@ Get the file for your device from the [latest release](https://github.com/Sevent
 | **Android** | `MyDJ-Phone-<version>.apk` | Android 8 or later, and MyDJ on a computer |
 
 **Windows.** Run the installer. SmartScreen may warn about an unknown publisher, because the
-installer is not code-signed yet: choose **More info**, then **Run anyway**. The installer sets up
-the AI engine too, which takes several minutes and needs internet: about 1 GB, plus about 2.5 GB
-on PCs with an NVIDIA card.
+installer is not code-signed yet: choose **More info**, then **Run anyway**. MyDJ sets up its
+AI engine when you first open it, which takes a few minutes and needs internet: about 1 GB, plus
+about 0.6 GB on PCs with an NVIDIA card. The AI models run on NVIDIA, AMD and Intel graphics
+cards, integrated ones too, and on the processor if there is none that can.
 
 **macOS.** This is the first Mac version, so expect rough edges and please
 [report them](https://github.com/SeventhSG/MyDJ/issues). Open the disk image and drag MyDJ to
@@ -205,7 +206,7 @@ The Mac app is built on GitHub (`.github/workflows/macos.yml`), and the Android 
 
 | Part | Where | What |
 |---|---|---|
-| Engine | `src/mydj` | Python. Beat tracking ([Beat This!](https://github.com/CPJKU/beat_this)), stem separation ([Demucs](https://github.com/facebookresearch/demucs)), song structure, the transition planner, the move model and the renderer. |
+| Engine | `src/mydj` | Python. Beat tracking ([Beat This!](https://github.com/CPJKU/beat_this)), stem separation ([Demucs](https://github.com/facebookresearch/demucs)), song structure, the transition planner, the move model and the renderer. The models run on [ONNX Runtime](https://onnxruntime.ai); their weights are downloaded from their authors on your computer, not shipped with MyDJ. |
 | App | `app` | [Tauri](https://tauri.app) 2 with Svelte 5. The audio player and FX run in Rust. |
 | Phone | `android`, `relay` | The Android app around the same interface, and the small server that helps phone and computer find each other. |
 | Tools | `tools` | The judge, training and listening tools the engine is tuned with. |

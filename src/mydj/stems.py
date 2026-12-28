@@ -15,33 +15,14 @@ from pathlib import Path
 import numpy as np
 import soundfile as sf
 
-from . import audio
+from . import audio, onnxrt
 from .analysis import fingerprint
-
-_model = None
-
 
 def stems_dir() -> Path:
     base = os.environ.get("LOCALAPPDATA") or str(Path.home() / ".cache")
     d = Path(base) / "MyDJ" / "stems"
     d.mkdir(parents=True, exist_ok=True)
     return d
-
-
-def _get_model():
-    global _model
-    if _model is None:
-        import torch
-        from demucs.pretrained import get_model
-
-        _model = get_model("htdemucs")
-        # Only the AI helper process touches CUDA: a GPU fault poisons the process it happens in.
-        on_gpu = (os.environ.get("MYDJ_GPU_WORKER") == "1" and os.environ.get("MYDJ_GPU", "1") != "0"
-                  and torch.cuda.is_available())
-        if on_gpu:
-            audio.gpu_safe_attention()
-        _model.to("cuda" if on_gpu else "cpu")
-    return _model
 
 
 def vocals_path(track_path: str | Path) -> Path:
@@ -111,34 +92,15 @@ def _stems(track_path, x, use_cache: bool, need_drums: bool):
             return v, dr
 
     # The AI helper splits the song (on the graphics card if there is one), so this process never
-    # loads PyTorch; only if the helper keeps failing does the split happen here.
+    # holds the model; only if the helper keeps failing does the split happen here, on the CPU.
     from . import gpu
     y = gpu.separate(x)
     if y is None:
-        y = _separate(x)
+        y = onnxrt.separate(x)
     v, dr = y[:2], y[2:4]
     _write(vp, v)
     _write(dp, dr)
     return _fit(v, n), _fit(dr, n)
-
-
-def _separate(x: np.ndarray) -> np.ndarray:
-    import torch
-    from demucs.apply import apply_model
-
-    model = _get_model()
-    device = next(model.parameters()).device
-    wav = torch.from_numpy(np.ascontiguousarray(x))
-    ref = wav.mean(0)
-    mean, std = ref.mean(), ref.std() + 1e-8
-    with torch.no_grad():
-        est = apply_model(model, ((wav - mean) / std)[None], device=device, shifts=0,
-                          split=True, overlap=0.1, progress=False)[0]
-    est = est * std + mean
-    src = model.sources
-    # Vocals (2 channels) then drums (2 channels).
-    return np.concatenate([est[src.index("vocals")].cpu().numpy(),
-                           est[src.index("drums")].cpu().numpy()]).astype(np.float32)
 
 
 def _fit(v: np.ndarray, n: int) -> np.ndarray:

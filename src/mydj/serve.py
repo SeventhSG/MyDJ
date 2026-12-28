@@ -28,6 +28,8 @@ from pathlib import Path
 
 import numpy as np
 
+from mydj import hardware
+
 CHUNK_S = 10.0           # seconds per chunk handed to the player
 AHEAD_S = 40.0           # keep this much audio rendered ahead of the play head
 WARMUP_S = 0.5           # limiter context rendered before each chunk
@@ -118,8 +120,9 @@ def _jsonable(o):
 
 # --------------------------------------------------------------------------- the session
 
-RENDER_SLOTS = 3   # decks rendering at once (each needs a few hundred MB)
-BG_WORKERS = 2     # of those, background workers; the rest is kept for jumps
+# Decks rendering at once (each needs a few hundred MB), and how many of those are background
+# workers; the rest is kept for jumps. Both follow the PC's cores and memory.
+RENDER_SLOTS, BG_WORKERS = hardware.render_slots()
 
 
 class Session:
@@ -271,7 +274,7 @@ class Session:
             q = [p for p in self._learn_q if p != current]
             nxt = q[0] if q else None
             busy = getattr(self, "_prefetch", None)
-        if nxt is None or (busy is not None and busy.is_alive()):
+        if nxt is None or (busy is not None and busy.is_alive()) or not hardware.can_prefetch():
             return
         try:
             if stems.vocals_path(nxt).exists():
@@ -322,6 +325,11 @@ class Session:
         background_priority()
 
         while True:
+            # A new PC downloads the AI models in the background: keep the queue until they are
+            # there, instead of failing every song.
+            if not hardware.models_ready():
+                time.sleep(5)
+                continue
             with self.lock:
                 self._learn_q = [p for p in self._learn_q if p not in self.ctx]
                 p = self._learn_q[0] if self._learn_q else None
@@ -1021,6 +1029,7 @@ class Session:
             self.next_chunk_t = from_t
             self.streaming = True
             gen = self.stream_gen
+        hardware.set_playing(True)          # extra work steps back while the music runs
         threading.Thread(target=self._stream, args=(gen,), daemon=True).start()
         self.prerender()  # a jump reprioritises the background renderer around the new spot
 
@@ -1028,6 +1037,7 @@ class Session:
         with self.lock:
             self.streaming = False
             self.stream_gen += 1
+        hardware.set_playing(False)
 
     def _decks_needed(self, t0: float, t1: float) -> list[int]:
         return [i for i, d in enumerate(self.mix.decks) if _in_window(d, t0, t1)]
@@ -1042,6 +1052,7 @@ class Session:
                         return
                     t0, play, end = self.next_chunk_t, self.play_t, self.mix.duration
                 if t0 >= end:
+                    hardware.set_playing(False)
                     self.out.event("stream_end", t=end)
                     return
                 if t0 > play + AHEAD_S:
