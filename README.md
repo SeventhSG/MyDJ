@@ -12,7 +12,7 @@ On your PC, on your Mac, and in your pocket.</p>
   <img alt="Windows 10 and 11" src="https://img.shields.io/badge/Windows-10%20%7C%2011-1b1c1f">
   <img alt="macOS 14 or later, Apple Silicon" src="https://img.shields.io/badge/macOS-Apple%20Silicon-1b1c1f">
   <img alt="Android 8 or later" src="https://img.shields.io/badge/Android-8%2B-1b1c1f">
-  <a href="LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/license-MIT-1b1c1f"></a>
+  <a href="LICENSE"><img alt="GPL-3.0 license" src="https://img.shields.io/badge/license-GPL--3.0-1b1c1f"></a>
 </p>
 
 <p align="center">
@@ -220,4 +220,4 @@ Made by [SeventhSG](https://github.com/SeventhSG).
 
 ## License
 
-[MIT](LICENSE). The libraries MyDJ downloads on first launch keep their own licenses.
+Copyright (C) 2026 SeventhSG. [GPL-3.0-or-later](LICENSE). Versions up to 0.9.0 were released under the MIT license. The libraries MyDJ downloads on first launch keep their own licenses.
