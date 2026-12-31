@@ -91,7 +91,7 @@
   .celebrate { position: fixed; inset: 0; pointer-events: none; z-index: 40; }
   canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
   .banner {
-    position: absolute; left: 50%; top: 84px; transform: translateX(-50%);
+    position: absolute; left: 50%; top: 124px; transform: translateX(-50%);
     display: grid; justify-items: center; gap: 2px; padding: 14px 34px 16px;
     background: color-mix(in oklab, var(--panel) 92%, transparent); border: 1px solid var(--accent); border-radius: var(--radius);
     animation: rise 900ms var(--ease-out) both, leave 1200ms var(--ease-out) 20.5s forwards;

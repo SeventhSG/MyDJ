@@ -11,6 +11,8 @@
 //!
 //! The server checks the key and the permission, then hands the action to the UI, which owns
 //! the set and the library, and waits for its answer.
+//!
+//! An addon can also bring a program and a page of its own: see addon_programs.rs.
 
 use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -24,6 +26,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::addon_programs::{self as programs, Program};
+
 pub const PORT: u16 = 47800;
 const MAX_HEAD: usize = 16 * 1024;
 const MAX_BODY: usize = 64 * 1024;
@@ -36,7 +40,7 @@ const FAIL_WINDOW: Duration = Duration::from_secs(60);
 const FAIL_LIMIT: usize = 5;
 
 /// What an addon may ask for, and the actions each permission opens.
-pub const PERMISSIONS: &[&str] = &["now-playing", "request", "deck", "announce", "set"];
+pub const PERMISSIONS: &[&str] = &["now-playing", "request", "deck", "announce", "set", "download"];
 const ACTIONS: &[(&str, &str, &str)] = &[
     // (method, path, permission)
     ("GET", "/v1/status", "now-playing"),
@@ -50,6 +54,10 @@ const ACTIONS: &[(&str, &str, &str)] = &[
     ("POST", "/v1/resume", "deck"),
     ("POST", "/v1/volume", "deck"),
     ("POST", "/v1/announce", "announce"),
+    ("POST", "/v1/find-online", "download"),
+    ("POST", "/v1/download", "download"),
+    ("POST", "/v1/download-stop", "download"),
+    ("GET", "/v1/downloads", "download"),
 ];
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -62,18 +70,34 @@ pub struct Manifest {
     pub description: String,
     #[serde(default)]
     pub permissions: Vec<String>,
+    /// A program in the addon's folder that runs while the addon is on.
+    #[serde(default)]
+    pub program: Option<String>,
+    /// One HTML file in the addon's folder, shown under Addons. It talks to the program only.
+    #[serde(default)]
+    pub page: Option<String>,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct Config {
     #[serde(default)]
     enabled: Vec<String>,
+    /// Addons turned on while they had a program. One that gains a program later is off until
+    /// the user turns it on again: a changed file must not start a program by itself.
+    #[serde(default)]
+    programs: Vec<String>,
     /// One extra address to listen on besides 127.0.0.1, such as a VPN address. Empty: none.
     #[serde(default)]
     listen: String,
     /// Client addresses allowed on the extra address. Empty: nobody from outside this PC.
     #[serde(default)]
     allow: Vec<String>,
+}
+
+impl Config {
+    fn on(&self, m: &Manifest) -> bool {
+        self.enabled.contains(&m.id) && (m.program.is_none() || self.programs.contains(&m.id))
+    }
 }
 
 struct Listener {
@@ -98,6 +122,7 @@ pub struct Addons {
     conns: AtomicUsize,
     failures: Mutex<HashMap<IpAddr, Vec<Instant>>>,
     activity: Mutex<VecDeque<Value>>,
+    programs: Mutex<HashMap<String, Arc<Program>>>,
 }
 
 pub fn root() -> PathBuf {
@@ -114,6 +139,15 @@ fn valid_id(id: &str) -> bool {
         && id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
+/// A plain file name, so a manifest cannot point outside the addon's own folder.
+fn valid_file(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && !name.starts_with('.')
+        && !name.ends_with('.')
+        && !name.contains("..")
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
 
 fn new_key() -> Result<String, String> {
     let mut buf = [0u8; 32];
@@ -153,6 +187,7 @@ impl Addons {
             conns: AtomicUsize::new(0),
             failures: Mutex::new(HashMap::new()),
             activity: Mutex::new(VecDeque::new()),
+            programs: Mutex::new(HashMap::new()),
         });
         a.rescan();
         // An addon left on without a key (a deleted key file) gets a new one, so it can pair again.
@@ -194,6 +229,9 @@ impl Addons {
                 m.name = m.name.chars().take(40).collect();
                 m.description = m.description.chars().take(300).collect();
                 m.permissions.retain(|p| PERMISSIONS.contains(&p.as_str()));
+                let here = |f: &String| valid_file(f) && e.path().join(f).is_file();
+                m.program = m.program.filter(here).filter(|f| !cfg!(windows) || f.to_ascii_lowercase().ends_with(".exe"));
+                m.page = m.page.filter(here);
                 found.push(m);
             }
         }
@@ -212,8 +250,17 @@ impl Addons {
         self.manifests.lock().unwrap().iter().find(|m| m.id == id).cloned()
     }
 
+    fn is_on(&self, id: &str) -> bool {
+        let m = self.manifest(id);
+        let cfg = self.cfg.lock().unwrap();
+        m.is_some_and(|m| cfg.on(&m))
+    }
+
     pub fn state(&self) -> Value {
         let cfg = self.cfg.lock().unwrap().clone();
+        let running: HashMap<String, (bool, u64)> = self.programs.lock().unwrap().iter()
+            .map(|(id, p)| (id.clone(), (p.running(), p.badge.load(Ordering::SeqCst))))
+            .collect();
         let addons: Vec<Value> = self
             .manifests
             .lock()
@@ -223,8 +270,12 @@ impl Addons {
                 json!({
                     "id": m.id, "name": m.name, "version": m.version, "description": m.description,
                     "permissions": m.permissions,
-                    "enabled": cfg.enabled.contains(&m.id),
+                    "enabled": cfg.on(m),
                     "hasKey": self.read_key(&m.id).is_some(),
+                    "program": m.program.is_some(),
+                    "page": m.page.is_some(),
+                    "running": running.get(&m.id).is_some_and(|r| r.0),
+                    "badge": running.get(&m.id).map_or(0, |r| r.1),
                 })
             })
             .collect();
@@ -242,17 +293,21 @@ impl Addons {
     }
 
     pub fn set_enabled(self: &Arc<Self>, id: &str, on: bool) -> Result<(), String> {
-        if self.manifest(id).is_none() {
+        let Some(m) = self.manifest(id) else {
             return Err("That addon is not installed".into());
-        }
+        };
         if on && self.read_key(id).is_none() {
             self.new_key(id)?;
         }
         {
             let mut cfg = self.cfg.lock().unwrap();
             cfg.enabled.retain(|x| x != id);
+            cfg.programs.retain(|x| x != id);
             if on {
                 cfg.enabled.push(id.to_string());
+                if m.program.is_some() {
+                    cfg.programs.push(id.to_string());
+                }
             }
         }
         self.save()?;
@@ -280,6 +335,9 @@ impl Addons {
         let p = self.key_path(id);
         std::fs::create_dir_all(p.parent().unwrap()).map_err(|e| e.to_string())?;
         std::fs::write(&p, &k).map_err(|e| format!("Could not save the key: {e}"))?;
+        if let Some(p) = self.programs.lock().unwrap().get(id) {
+            p.send(&programs::hello(self.port, &k)); // its own program needs no copy and paste
+        }
         Ok(k)
     }
 
@@ -319,7 +377,7 @@ impl Addons {
         ls.clear();
         let mut errors = Vec::new();
         let cfg = self.cfg.lock().unwrap().clone();
-        let any_on = cfg.enabled.iter().any(|id| self.manifest(id).is_some());
+        let any_on = self.manifests.lock().unwrap().iter().any(|m| cfg.on(m));
         if any_on {
             let mut addrs = vec!["127.0.0.1".to_string()];
             if !cfg.listen.is_empty() && cfg.listen != "127.0.0.1" {
@@ -344,7 +402,79 @@ impl Addons {
         }
         *self.bind_errors.lock().unwrap() = errors;
         drop(ls);
+        self.run_programs();
         (self.emit)("addons://changed", Value::Null);
+    }
+
+    /// Start and stop programs to match what is installed and turned on. A new version has a new
+    /// file name, so an update replaces the running program here.
+    pub fn run_programs(self: &Arc<Self>) {
+        // Without the port (another MyDJ has it) a program could not reach this MyDJ.
+        let listening = !self.listeners.lock().unwrap().is_empty();
+        let want: HashMap<String, PathBuf> = {
+            let cfg = self.cfg.lock().unwrap().clone();
+            self.manifests.lock().unwrap().iter().filter(|m| listening && cfg.on(m))
+                .filter_map(|m| m.program.as_ref().map(|f| (m.id.clone(), self.dir.join(&m.id).join(f))))
+                .collect()
+        };
+        let mut have = self.programs.lock().unwrap();
+        have.retain(|id, p| {
+            let keep = want.get(id) == Some(&p.file);
+            if !keep {
+                p.stop();
+            }
+            keep
+        });
+        for (id, file) in want {
+            if have.contains_key(&id) {
+                continue;
+            }
+            let (key_of, talk) = (Arc::downgrade(self), Arc::downgrade(self));
+            let (id1, id2, port) = (id.clone(), id.clone(), self.port);
+            let hello = move || {
+                let key = key_of.upgrade().and_then(|a| a.read_key(&id1)).unwrap_or_default();
+                programs::hello(port, &key)
+            };
+            let heard = move |v: Option<Value>| {
+                let Some(a) = talk.upgrade() else { return };
+                match v {
+                    None => { (a.emit)("addons://changed", Value::Null); }
+                    Some(v) => {
+                        if let Some(n) = v["badge"].as_u64() {
+                            (a.emit)("addon://badge", json!({ "id": id2, "badge": n.min(999) }));
+                        }
+                        if let Some(data) = v.get("page") {
+                            (a.emit)("addon://page", json!({ "id": id2, "data": data }));
+                        }
+                    }
+                }
+            };
+            have.insert(id, Program::start(file, hello, Box::new(heard)));
+        }
+    }
+
+    /// MyDJ is closing.
+    pub fn stop_programs(&self) {
+        for (_, p) in self.programs.lock().unwrap().drain() {
+            p.stop();
+        }
+    }
+
+    /// Something the addon's page wants its program to know.
+    pub fn from_page(&self, id: &str, data: Value) -> Result<(), String> {
+        let p = self.programs.lock().unwrap().get(id).cloned();
+        if p.is_some_and(|p| p.send(&json!({ "page": data }))) {
+            Ok(())
+        } else {
+            Err("The addon is not running".into())
+        }
+    }
+
+    /// The addon's page, if it is on and has one.
+    pub fn page(&self, id: &str) -> Option<Vec<u8>> {
+        let m = self.manifest(id).filter(|_| self.is_on(id))?;
+        let file = self.dir.join(&m.id).join(m.page?);
+        (std::fs::metadata(&file).ok()?.len() < 4 * 1024 * 1024).then(|| std::fs::read(&file).ok())?
     }
 
     fn accept_loop(self: Arc<Self>, listener: TcpListener, stop: Arc<AtomicBool>) {
@@ -398,7 +528,8 @@ impl Addons {
     /// Which enabled addon this key belongs to. Every key is compared, so the time taken does
     /// not depend on which one matched.
     fn who(&self, supplied: &str) -> Option<Manifest> {
-        let enabled = self.cfg.lock().unwrap().enabled.clone();
+        let cfg = self.cfg.lock().unwrap().clone();
+        let enabled: Vec<String> = self.manifests.lock().unwrap().iter().filter(|m| cfg.on(m)).map(|m| m.id.clone()).collect();
         let mut hit = None;
         for id in enabled {
             if let (Some(k), Some(m)) = (self.read_key(&id), self.manifest(&id)) {
@@ -524,7 +655,9 @@ impl Addons {
         }
         let action = path.trim_start_matches("/v1/").to_string();
         let (ok, data) = self.ask_ui(&addon, &action, args);
-        self.note(&addon, &action, ok);
+        if !matches!(action.as_str(), "status" | "downloads") || !ok {
+            self.note(&addon, &action, ok); // an addon may look every few seconds: that is no news
+        }
         if ok { (200, data) } else { (if data.get("busy").is_some() { 503 } else { 400 }, data) }
     }
 
@@ -940,5 +1073,64 @@ mod tests {
         r.addons.set_network(ip.clone(), vec![ip.clone()]).unwrap();
         assert_eq!(http_from(Some(&ip), r.port, &get("/v1/hello", &key)).0, 200);
         assert_eq!(http_from(Some(&ip), r.port, &get("/v1/hello", "wrong")).0, 401, "allowed still needs the key");
+    }
+
+    #[test]
+    fn a_manifest_stays_in_its_own_folder() {
+        for ok in ["page.html", "bot-1.2.0.exe"] {
+            assert!(valid_file(ok), "{ok}");
+        }
+        for bad in ["", "..", "../x.exe", "a\\b.exe", "a/b", "C:x.exe", ".hidden", "x.exe.", "a..exe", "x.exe:y"] {
+            assert!(!valid_file(bad), "{bad}");
+        }
+    }
+
+    fn until(what: &str, f: impl Fn() -> bool) {
+        let end = Instant::now() + Duration::from_secs(8);
+        while !f() {
+            assert!(Instant::now() < end, "{what}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// An addon that gains a program goes off until the user turns it on again; then the program
+    /// runs, a new version replaces it, and turning the addon off ends it.
+    #[cfg(windows)]
+    #[test]
+    fn programs_need_a_yes_and_end_with_the_addon() {
+        let r = rig();
+        r.addons.set_enabled("viewer", true).unwrap();
+        let key = r.addons.key("viewer").unwrap();
+        let dir = r.dir.join("viewer");
+        // sort.exe reads its input to the end and then leaves: the smallest polite program.
+        let sort = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32").join("sort.exe");
+        let install = |file: &str| {
+            std::fs::copy(&sort, dir.join(file)).unwrap();
+            std::fs::write(dir.join("page.html"), "<p>hi</p>").unwrap();
+            write_manifest(&r.dir, "viewer", json!({"id": "viewer", "name": "Viewer", "permissions": ["now-playing"],
+                "program": file, "page": "page.html"}));
+            r.addons.rescan();
+            r.addons.run_programs();
+        };
+        let it = || r.addons.state()["addons"].as_array().unwrap().iter().find(|a| a["id"] == "viewer").unwrap().clone();
+
+        install("viewer-1.exe");
+        assert_eq!((it()["enabled"].clone(), it()["running"].clone()), (json!(false), json!(false)));
+        assert!(r.addons.page("viewer").is_none());
+        assert_eq!(http(r.port, &get("/v1/hello", &key)).0, 401, "its key is off too");
+
+        r.addons.set_enabled("viewer", true).unwrap();
+        until("starts", || it()["running"] == true);
+        assert_eq!(r.addons.page("viewer").unwrap(), b"<p>hi</p>");
+        r.addons.from_page("viewer", json!({"cmd": "hello"})).unwrap();
+        assert!(r.addons.from_page("party-bot", json!(1)).is_err());
+
+        install("viewer-2.exe");
+        until("the new one runs", || it()["running"] == true && r.addons.programs.lock().unwrap()["viewer"].file.ends_with("viewer-2.exe"));
+        until("the old one is gone", || std::fs::remove_file(dir.join("viewer-1.exe")).is_ok());
+
+        r.addons.set_enabled("viewer", false).unwrap();
+        assert!(r.addons.page("viewer").is_none());
+        until("ends", || std::fs::remove_file(dir.join("viewer-2.exe")).is_ok());
     }
 }

@@ -20,7 +20,7 @@ from numba import njit
 from scipy.ndimage import minimum_filter1d, uniform_filter1d
 from scipy.signal import butter, sosfilt, sosfiltfilt
 
-from . import audio
+from . import audio, scratch
 from .analysis import TrackAnalysis
 from .planner import TransitionPlan, plan_transition
 
@@ -62,6 +62,7 @@ class Loop:
     # Release: the loop does not stop dead when its pattern ends. Its last half pass rings on as
     # a reverb wash at this level (0 = off), high-passed so the next song's kick stays clean.
     tail: float = 0.0
+    level: list[tuple[float, float]] = field(default_factory=list)   # (global t, volume): under a voice
 
     @property
     def end(self) -> float:
@@ -72,8 +73,7 @@ class Loop:
 class Platter:
     """The record moved by hand. Plays the deck's own audio along a position curve (track
     seconds against global time), so speed and pitch move together, like vinyl.
-      scratch   baby scratches: forward and back over `amp` seconds, one stroke per beat,
-                then two per beat.
+      scratch   the sound at `src` scratched in time by hand and crossfader (scratch.py).
       spinback  the record is grabbed and thrown backwards, slowing to a stop.
       brake     the turntable is stopped: the record winds down to nothing."""
     kind: str
@@ -82,9 +82,9 @@ class Platter:
     src: float            # track position under the needle at start
     stems: str = "full"   # "full", "vox" or "inst"
     beat: float = 0.5     # global beat length, for scratch strokes
-    amp: float = 0.25     # scratch stroke depth, track seconds
+    amp: float = 0.25     # about how much of the sound a scratch stroke covers, track seconds
     gain: float = 1.0
-    style: str = "baby"   # scratch only: "baby", "chirp" or "cut" (see _scratch_motion)
+    style: str = "baby"   # scratch only: "baby", "chirp" or "cut" (see scratch.py)
 
     @property
     def end(self) -> float:
@@ -701,7 +701,9 @@ def _echo_tail(d: Deck, start: int, y: np.ndarray) -> tuple[int, np.ndarray] | N
       "cut"   three repeats from the cut on, high-passed from 500 Hz up, under the next song's
               first beats (a DJ's one-beat echo, then the next track on the one)
       "wash"  no repeats: a short reverb of the last half beat, without bass, so the cut does not
-              stop dead and the next song's first hit stays clean"""
+              stop dead and the next song's first hit stays clean
+      "three" three clear repeats a beat apart, each softer and thinner, then nothing at all
+              (Filter Echo: a silence follows)"""
     if not d.echo:
         return None
     t_c, beat = d.echo[0], d.echo[1]
@@ -730,6 +732,16 @@ def _echo_tail(d: Deck, start: int, y: np.ndarray) -> tuple[int, np.ndarray] | N
         wet *= 0.55 * ref / pk
         wet *= np.linspace(1.0, 0.0, wet.shape[1]) ** 1.6
         return start + c, wet.astype(np.float32)
+    if kind == "three":
+        one = src[:, -D:]
+        one = np.pad(one, ((0, 0), (D - one.shape[1], 0)))
+        k = max(1, int(0.004 * SR))
+        one[:, :k] *= np.linspace(0.0, 1.0, k)
+        one[:, -8 * k:] *= np.linspace(1.0, 0.0, 8 * k)
+        reps = [sosfilt(butter(2, f, "high", fs=SR, output="sos"), one, axis=-1) * g
+                for f, g in ((300.0, 0.75), (500.0, 0.45), (800.0, 0.25))]
+        reps[-1] *= np.cos(0.5 * np.pi * np.linspace(0.0, 1.0, D)) ** 0.5
+        return start + c, np.concatenate(reps, axis=1).astype(np.float32)
     repeats, fb, f0, f_step = (8, 0.55, 300.0, 1.5) if kind == "out" else (3, 0.42, 500.0, 1.6)
     tail = np.zeros((2, D * (repeats + 1) + src.shape[1]))
     for k in range(1, repeats + 1):
@@ -740,6 +752,7 @@ def _echo_tail(d: Deck, start: int, y: np.ndarray) -> tuple[int, np.ndarray] | N
     return start + c, tail.astype(np.float32)
 
 
+HP_LIFT_DB = 4.0
 _HP_LOOP = butter(4, 1200.0, "high", fs=SR, output="sos")
 _HP_TAIL = butter(2, 350.0, "high", fs=SR, output="sos")
 
@@ -791,9 +804,50 @@ def loop_points(src: np.ndarray, i0: int, i1: int) -> tuple[int, int, float]:
     return i0, i1, max(0.0, best_c)
 
 
+LOOP_HOLE_S = 0.08       # a stop this long inside a looped bar is heard as a broken loop...
+LOOP_HOLE_DB = 25.0      # ...when the beat falls this far under its own level
+LOOP_BACK = (1, 2, 3, 4, 6, 8)   # bars to go back for a solid one
+
+
+def _hole_s(x: np.ndarray) -> float:
+    """Longest stop inside a stretch of beat, seconds."""
+    h = int(0.02 * SR)
+    m = x.mean(axis=0) if x.ndim == 2 else x
+    n = len(m) // h
+    if n < 10:
+        return 0.0
+    e = 10 * np.log10(np.mean(m[:n * h].reshape(n, h) ** 2, axis=1) + 1e-10)
+    best = run = 0
+    for low in e < np.percentile(e, 75) - LOOP_HOLE_DB:
+        run = run + 1 if low else 0
+        best = max(best, run)
+    return best * h / SR
+
+
+def _solid_bar(inst: np.ndarray, i0: int, i1: int) -> tuple[int, int]:
+    """The bar to loop. The last bar of a section often ends on a short stop before the next one;
+    once that is a fill, but looped it cuts out on every pass ("it cuts the loop and something
+    bugs", Ozan 2026-12-31: 0.18 s of nothing, four times). Then the nearest earlier bar without
+    a stop, at the same level, is looped instead."""
+    n = i1 - i0
+    here = _hole_s(inst[:, max(0, i0):i1])
+    if n < SR or here < LOOP_HOLE_S:
+        return i0, i1
+    rms = lambda a: 10 * np.log10(np.mean(inst[:, a:a + n] ** 2) + 1e-10)
+    for k in LOOP_BACK:
+        a = i0 - k * n
+        if a < 0:
+            break
+        if _hole_s(inst[:, a:a + n]) < min(LOOP_HOLE_S, here) and abs(rms(a) - rms(i0)) <= 3.0:
+            return a, a + n
+    return i0, i1
+
+
 def _render_loop(lp: Loop, inst_src: np.ndarray, vox_src: np.ndarray | None):
     """Returns (global start sample, instrumental, vocals) for one loop."""
     i0, i1 = int(round(lp.src0 * SR)), int(round(lp.src1 * SR))
+    if lp.stems == "inst" and lp.bend is None:
+        i0, i1 = _solid_bar(inst_src, i0, i1)
     if lp.bend is None:
         both = inst_src[:, max(0, i0 - SR):i1 + SR] + (vox_src[:, max(0, i0 - SR):i1 + SR] if vox_src is not None else 0)
         off = max(0, i0 - SR)
@@ -805,6 +859,7 @@ def _render_loop(lp: Loop, inst_src: np.ndarray, vox_src: np.ndarray | None):
     pad = int(0.02 * SR)
     total = int(round(sum(lp.pattern) * SR))
     fi, fo = int(0.002 * SR), int(0.004 * SR)
+    ring = int(0.012 * SR)           # a repeat rings on this long under the next one's hit: no hole at the join
 
     def build_bend(x: np.ndarray) -> np.ndarray:
         """All passes back to back, time-stretched with a speed that ramps per sample."""
@@ -843,13 +898,14 @@ def _render_loop(lp: Loop, inst_src: np.ndarray, vox_src: np.ndarray | None):
         for k, L in enumerate(lp.pattern):
             n = int(round(L * SR))
             p0 = int(round(pos * SR))
-            piece = np.zeros((2, n), dtype=np.float32)
-            m = min(n, w.shape[1])
-            piece[:, :m] = w[:, :m]
+            last = k == len(lp.pattern) - 1
+            m = min(n if last else n + ring, w.shape[1], out.shape[1] - p0)
+            piece = w[:, :m].astype(np.float32).copy()
             if k:
                 piece[:, :fi] *= np.linspace(0, 1, fi, dtype=np.float32)
-            piece[:, -fo:] *= np.linspace(1, 0, fo, dtype=np.float32)
-            out[:, p0:p0 + n] += piece
+            f = min(fo if last else ring, m)
+            piece[:, m - f:] *= np.linspace(1, 0, f, dtype=np.float32)
+            out[:, p0:p0 + m] += piece
             pos += L
         return out[:, :total]
 
@@ -859,6 +915,10 @@ def _render_loop(lp: Loop, inst_src: np.ndarray, vox_src: np.ndarray | None):
             t = lp.start + np.arange(total) / SR
             wet = _env_values(lp.hp, t)
             out = out * (1 - wet) + sosfiltfilt(_HP_LOOP, out.astype(np.float64), axis=-1).astype(np.float32) * wet
+            # The filter takes the bass and with it 5 to 8 dB: lift what is left so the roll holds its level.
+            out *= 10 ** (HP_LIFT_DB * wet / 20)
+        if getattr(lp, "level", None):
+            out = out * _env_values(lp.level, lp.start + np.arange(total) / SR)
         return out.astype(np.float32)
 
     if lp.stems == "vox":
@@ -889,57 +949,11 @@ def _render_loop(lp: Loop, inst_src: np.ndarray, vox_src: np.ndarray | None):
     return int(round(lp.start * SR)), inst, vox
 
 
-def _scratch_motion(pl: "Platter", n: int, seed: int) -> tuple[np.ndarray, np.ndarray]:
-    """Record position (track seconds) and crossfader gate for a hand scratch.
-
-    Each stroke starts on the beat grid: the hand pushes the record forward over `amp` seconds
-    of sound and pulls it back. The hand speeds up and slows down smoothly (a raised-cosine
-    position curve, so the record stops for an instant at each turn instead of bouncing), and
-    no two strokes are exactly alike (a few percent of jitter in depth and timing).
-      baby    both directions heard, one stroke per beat, then two per beat
-      chirp   the fader cuts each sound at its end: forward is heard, the turn and most of the
-              pull back are not, so it chirps
-      cut     like a baby, the fader closed on the pull back (forward sounds only)"""
-    rng = np.random.default_rng(seed)
-    t = np.arange(n) / SR
-    pos = np.full(n, pl.src)
-    gate = np.ones(n)
-    style = pl.style
-    k0 = 0.0
-    k = 0
-    while k0 < pl.dur - 1e-6:
-        # Strokes: one per beat for the first half, two per beat after (the hand speeds up).
-        T = pl.beat if (k0 < pl.dur / 2 or style == "cut") else pl.beat / 2
-        T = min(T * (1.0 + rng.uniform(-0.03, 0.03)), pl.dur - k0)
-        depth = pl.amp * rng.uniform(0.85, 1.1) * (1.0 if T >= pl.beat * 0.9 else 0.7)
-        i0, i1 = int(k0 * SR), min(n, int((k0 + T) * SR))
-        if i1 - i0 < 8:
-            break
-        u = (t[i0:i1] - k0) / T
-        # Forward over 45% of the stroke, back over the rest; raised cosine each way.
-        fw = u < 0.45
-        x = np.where(fw, 0.5 * (1 - np.cos(np.pi * u / 0.45)), 0.5 * (1 + np.cos(np.pi * (u - 0.45) / 0.55)))
-        pos[i0:i1] = pl.src + depth * x
-        if style == "chirp":
-            gate[i0:i1] = np.clip((0.42 - u) / 0.03, 0.0, 1.0) * np.clip(u / 0.02, 0.0, 1.0)
-        elif style == "cut":
-            gate[i0:i1] = np.clip((0.46 - u) / 0.03, 0.0, 1.0)
-        k0 += T
-        k += 1
-    # Crossfader moves take a few milliseconds, never a click.
-    w = max(1, int(0.003 * SR))
-    gate = uniform_filter1d(gate, size=w)
-    return pos, gate
-
-
 def platter_curve(pl: Platter, n: int) -> tuple[np.ndarray, np.ndarray]:
     """(track position in seconds, gain) for each of n samples of a platter move."""
     t = np.arange(n) / SR
     u = t / max(pl.dur, 1e-6)
     g = np.ones(n)
-    if pl.kind == "scratch":
-        pos, g = _scratch_motion(pl, n, seed=int(pl.src * 1000) & 0xFFFF)
-        return pos, g * pl.gain
     # No two hands move a record the same way (Ozan, 2026-12-12: "always the same"): each move
     # gets its own grab, throw and slowdown, fixed by where it sits so a replan sounds the same.
     rng = np.random.default_rng(int(pl.start * 1000) & 0xFFFFFF)
@@ -991,6 +1005,27 @@ def _vinyl_tone(x: np.ndarray, speed: np.ndarray, sr: float) -> np.ndarray:
     return out
 
 
+SCRATCH_LEVEL = 0.7      # against the song around it (1.1 was too loud, 2026-12-30); the pads: LEVEL in scratch.rs
+
+
+def _render_scratch(pl: Platter, inst_src: np.ndarray, vox_src: np.ndarray | None):
+    """The song's own word or hit, scratched (scratch.py), as loud as the song around it: a voice
+    stem alone sits far under the beat it is scratched over."""
+    voice = pl.stems != "inst" and vox_src is not None
+    x = inst_src if not voice else vox_src if pl.stems == "vox" else inst_src + vox_src
+    a, b = max(0, int((pl.src - 6) * SR)), min(x.shape[1], int((pl.src + 6) * SR))
+    near = inst_src[:, a:b] + (vox_src[:, a:b] if vox_src is not None else 0)
+    k = near.shape[1] // (SR // 2)
+    level = 0.1
+    if k:                                                 # the louder half seconds, not the breaks
+        blocks = near[:, :k * (SR // 2)].reshape(2, k, SR // 2)
+        level = float(np.percentile(np.sqrt((blocks ** 2).mean(axis=(0, 2))), 70))
+    y = scratch.render(x, SR, pl.src + 0.02, pl.dur, pl.beat, pl.style, SCRATCH_LEVEL * pl.gain * level,
+                       reach=float(np.clip(1.25 * pl.amp, 0.16, scratch.REACH)), seed=int(pl.src * 1000) & 0xFFFF)
+    zero = np.zeros_like(y)
+    return int(round(pl.start * SR)), *((zero, y) if voice or pl.stems == "vox" else (y, zero))
+
+
 def _render_platter(pl: Platter, inst_src: np.ndarray, vox_src: np.ndarray | None):
     """Returns (global start sample, instrumental, vocals) for one platter move."""
     if pl.kind in ("riser", "impact"):
@@ -1008,6 +1043,8 @@ def _render_platter(pl: Platter, inst_src: np.ndarray, vox_src: np.ndarray | Non
         # The repeats go on the instrumental: they are an effect, not a voice that has to wait its turn.
         y = _throw(pl, vox_src if (pl.stems == "vox" and vox_src is not None) else inst_src)
         return int(round(pl.start * SR)), y, np.zeros_like(y)
+    if pl.kind == "scratch":
+        return _render_scratch(pl, inst_src, vox_src)
     if pl.kind == "reverse":
         y = _reverse_swell(pl, inst_src + (vox_src if vox_src is not None else 0))
         return int(round(pl.start * SR)), y, np.zeros_like(y)
@@ -1028,7 +1065,7 @@ def _render_platter(pl: Platter, inst_src: np.ndarray, vox_src: np.ndarray | Non
         fr = (idx - i1).astype(np.float32)
         p0, p1, p2, p3 = x[:, i1 - 1], x[:, i1], x[:, i1 + 1], x[:, i1 + 2]
         y = p1 + 0.5 * fr * (p2 - p0 + fr * (2 * p0 - 5 * p1 + 4 * p2 - p3 + fr * (3 * (p1 - p2) + p3 - p0)))
-        if pl.kind in ("scratch", "spinback", "brake"):
+        if pl.kind in ("spinback", "brake"):
             # The cartridge: the slower the record moves, the duller it sounds (any direction).
             y = _vinyl_tone(y.astype(np.float64), speed, float(SR)).astype(np.float32)
         return (y * w).astype(np.float32)

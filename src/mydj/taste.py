@@ -13,6 +13,7 @@ import numpy as np
 
 LOOP_MAX_S = 16.0        # longest A's beat may loop under B's voice
 LOOP_COST = 6.0
+ROLL_MAX_S = 10.0        # longest a loop roll (always four bars) may take
 GROOVE_OK = 0.5          # drum agreement from here up is clean (voted clean 0.56 and up, messy 0.39 and down)
 GROOVE_COST = 4.0        # at no agreement at all; earlier votes agree only weakly, so it is no ban
 FLAT_COST = 3.0
@@ -92,6 +93,9 @@ def adjust(cands, ta, tb, label_at, hit_at, fit) -> None:
         if p.technique in ("vocal_over_loop", "lyric_loop") and p.length_bars * bar_s > LOOP_MAX_S:
             p.score -= LOOP_COST
             p.reasons.append(f"(a {p.length_bars * bar_s:.0f} s loop gets boring)")
+        if p.technique == "loop_roll" and 4 * bar_s > ROLL_MAX_S:
+            p.score -= LOOP_COST
+            p.reasons.append(f"(a {4 * bar_s:.0f} s roll gets boring)")
         if p.technique in BLENDS:
             g = groove(ta, tb, int(p.a_start_bar), int(p.b_start_bar), max(1, int(p.length_bars)))
             if g is not None and g < GROOVE_OK:

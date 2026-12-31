@@ -3,8 +3,8 @@
 The user picks one before the set starts (or lets the engine decide):
   chill   long smooth blends and mashups, songs play almost to the end, no rolls.
   normal  mostly blends and mashups, loops and echoes as seasoning.
-  hype    short punchy moves, more loops, rolls and lyric loops, songs cut after their best part,
-          B lands on its hook, energy climbs through the set.
+  hype    the normal mood's smooth handovers with more drive: shorter plays, songs left after
+          their best part, B lands on its hook, energy climbs through the set.
   auto    the engine reads each pair of songs and where it is in the set: it warms up,
           peaks around two thirds in, and eases off at the end.
 """
@@ -41,6 +41,7 @@ class Mood:
     bend_bars: int = 4             # length of a tempo bend on a loop, in A's bars
     # Time budgets: a transition is sized in seconds, then rounded down to 1, 2, 4 or 8 bars,
     # so an upbeat song changes quickly and only a slow one gets a long blend.
+    roll_ration: float = 0.0       # extra penalty per roll in the last eight handovers
     fade_s: float = 6.0
     bend_s: float = 7.0
     # v8 (2026-12-08, after research and the user's notes): no scratch, spinback or brake as a
@@ -82,17 +83,20 @@ MOODS = {
         # 2026-12-13, "more transitions": real DJs play a song 88 to 102 s (median, mined mixes); MyDJ
         # played 115 s waiting for a second chorus. Leave after the best one now.
         fade_s=7.0, bend_s=8.0, hooks_before_exit=1),
+    # 2026-12-29 ("the transitions are so bad overall ... way more smoother like the normal one"):
+    # hype keeps its energy in the songs, the rising arc, the shorter plays and B's hooks. Its
+    # handovers are the normal mood's: blends as long as a phrase, tempo rides, bends, and rolls,
+    # chops and scratches as a moment, not every third handover.
     "hype": Mood(
         "hype",
-        base={"blend": 3.5, "mashup": 4.0, "filter_swap": 3.0, "vocal_over_loop": 4.5, "loop_roll": 1.0,
-              "echo_cut": LAST, "cut": LAST, "fade": -5.0, "bend": 1.5, "lyric_loop": 6.0, "roll_drop": 2.0, "drums_in": 1.0, "trade": 1.5, "drum_bridge": OFF, "acapella_drop": 2.0,
-              "ease": -2.0, "bass_swap": 1.5, "filter_out": -1.0,
+        base={"blend": 5.0, "mashup": 4.0, "filter_swap": 3.5, "vocal_over_loop": 4.0, "loop_roll": -1.5,
+              "echo_cut": LAST, "cut": LAST, "fade": -5.0, "bend": 3.0, "lyric_loop": 4.5, "roll_drop": -2.0, "drums_in": 3.0, "trade": 1.0, "drum_bridge": OFF, "acapella_drop": 0.5,
+              "ease": -1.5, "bass_swap": 3.0, "filter_out": -1.0,
               "echo_out": OFF, "scratch_in": OFF, "spinback": OFF, "brake": OFF,
-              # djmoves (2026-12-13; after Ozan's listen: drop swap and reverse swell off, cuts rare, double drop up)
-              "drop_swap": OFF, "vocal_throw": 0.0, "reverse_in": OFF, "stutter_in": 1.0, "gate_chop": 2.5, "scratch_out": 1.0, "freeze_wash": OFF, "ride": 2.5, "double_drop": 6.0, "juggle": 3.0},
-        blend_bars=4, blend_max_s=10.0, play_from=0.7, exit_target=0.95, exit_slope=0.15,
-        loop_ration=0.8, repeat_pen=5.0, hook_bonus=2.5, arc="rise", min_play_s=50.0, fade_bars=2,
-        fade_s=5.0, bend_s=6.0, hooks_before_exit=1),
+              "drop_swap": OFF, "vocal_throw": -0.5, "reverse_in": OFF, "stutter_in": -1.0, "gate_chop": -1.0, "scratch_out": -1.5, "freeze_wash": OFF, "ride": 4.0, "double_drop": 5.5, "juggle": 1.0},
+        blend_bars=8, blend_max_s=13.0, play_from=0.7, exit_target=0.95, exit_slope=0.15,
+        loop_ration=2.5, repeat_pen=5.0, hook_bonus=2.5, arc="rise", min_play_s=50.0, fade_bars=2,
+        fade_s=6.0, bend_s=8.0, hooks_before_exit=1, roll_ration=1.5),
 }
 NAMES = ("chill", "normal", "hype", "auto")
 

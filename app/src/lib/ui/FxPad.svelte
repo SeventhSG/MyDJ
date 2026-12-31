@@ -14,10 +14,12 @@
   // echo, beat rolls (held), a scratch, and the speed of the whole set (slowed brings a reverb
   // in). Everything is in time with the song that leads, at whatever speed it plays.
   // The set keeps running underneath (slip mode): letting go drops you back where it would be.
-  import { engine } from "../engine";
+  import { engine, type DeckPlan } from "../engine";
+  import { scratchLen, type Desk } from "../board";
   import { app } from "../state.svelte";
 
-  let { beat }: { beat: number } = $props();
+  // desk: what the mix is doing by itself, shown on these controls. It is never sent to the player.
+  let { beat, deck, desk }: { beat: number; deck: DeckPlan | null; desk: Desk } = $props();
 
   let filter = $state(0);
   let echo = $state(false);
@@ -38,6 +40,11 @@
       busy = true;
     });
   }
+
+  // Your hand wins: while you hold the slider, or your filter is on, the mix's moves stay off it.
+  let holding = $state(false);
+  const aiFilter = $derived(!holding && filter === 0 ? desk.filter : 0);
+  const shown = $derived(aiFilter || filter);
 
   function setFilter(v: number) {
     filter = Math.abs(v) < 0.04 ? 0 : v;
@@ -85,7 +92,7 @@
   }
 
   function scratch() {
-    send({ scratchStyle: style, scratchBeat: beat });
+    send({ scratchStyle: style, scratchBeat: beat, scratchLen: scratchLen(deck, app.t, beat, app.outputSpeed) });
   }
 
   // Echo follows the song's tempo while it is on.
@@ -99,10 +106,10 @@
   });
 
   const speedLabel = $derived(`${speed.toFixed(2)}x${speed < 0.99 ? " REV" : ""}`);
-  const filterLabel = $derived(filter === 0 ? "OFF" : filter < 0 ? `LOW ${Math.round(-filter * 100)}` : `HIGH ${Math.round(filter * 100)}`);
+  const filterLabel = $derived(shown === 0 ? "OFF" : shown < 0 ? `LOW ${Math.round(-shown * 100)}` : `HIGH ${Math.round(shown * 100)}`);
 </script>
 
-<svelte:window onpointerup={rollUp} onblur={rollUp} />
+<svelte:window onpointerup={() => { holding = false; rollUp(); }} onpointercancel={() => (holding = false)} onblur={() => { holding = false; rollUp(); }} />
 
 <div class="fx">
   <div class="head">
@@ -113,10 +120,11 @@
   <div class="fsl">
   <div class="frow">
     <span class="silk">Filter</span>
-    <input class="slider" type="range" min="-1" max="1" step="0.01" value={filter} aria-label="Filter: left is low-pass, right is high-pass"
+    <input class="slider" class:ai={aiFilter !== 0} data-ctl="fx-filter" type="range" min="-1" max="1" step="0.01" value={shown} aria-label="Filter: left is low-pass, right is high-pass"
+      onpointerdown={() => (holding = true)}
       oninput={(e) => setFilter(+(e.currentTarget as HTMLInputElement).value)}
       ondblclick={() => setFilter(0)} />
-    <span class="v mono" class:lit={filter !== 0}>{filterLabel}</span>
+    <span class="v mono" class:lit={shown !== 0}>{filterLabel}</span>
   </div>
 
   <div class="frow">
@@ -145,16 +153,16 @@
   </div>
 
   <div class="pads">
-    <button class="pad" class:on={echo} onclick={toggleEcho} title="Beat echo on the master. The tail rings out when you turn it off.">ECHO</button>
+    <button class="pad" class:on={echo} class:ai={!!desk.echo} data-ctl="fx-echo" onclick={toggleEcho} title="Beat echo on the master. The tail rings out when you turn it off.">ECHO</button>
     {#each ROLLS as r}
-      <button class="pad" class:on={roll === r.beats} title={`Hold to loop the last ${r.label} beat`}
+      <button class="pad" class:on={roll === r.beats} class:ai={desk.roll?.beats === r.beats} data-ctl={`fx-roll-${r.beats}`} title={`Hold to loop the last ${r.label} beat`}
         onpointerdown={(e) => { (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId); rollDown(r.beats); }}
         onpointerup={rollUp} onkeydown={(e) => (e.key === " " || e.key === "Enter") && !e.repeat && rollDown(r.beats)} onkeyup={rollUp}>
         ROLL {r.label}
       </button>
     {/each}
     <div class="scr">
-      <button class="pad wide" onclick={scratch} title="Scratch the last beat over two beats, then back into the set">SCRATCH</button>
+      <button class="pad wide" class:ai={desk.scratch?.kind === "scratch"} data-ctl="fx-scratch" onclick={scratch} title="Scratch the sharpest sound of the last beats, landing on the beat">SCRATCH</button>
       <div class="seg" role="group" aria-label="Scratch style">
         <button class:on={style === 0} onclick={() => (style = 0)}>BABY</button>
         <button class:on={style === 1} onclick={() => (style = 1)}>CHIRP</button>
@@ -169,8 +177,8 @@
   .head { display: flex; justify-content: space-between; align-items: baseline; }
   .label { font-size: 12px; font-weight: 500; color: var(--muted); }
   .bpm { font-size: 11px; }
-  .frow { display: grid; grid-template-columns: auto minmax(0, 1fr) 36px; gap: 8px; align-items: center; }
-  .v { font-size: 10px; color: var(--muted); text-align: right; }
+  .frow { display: grid; grid-template-columns: auto minmax(0, 1fr) 42px; gap: 8px; align-items: center; }
+  .v { font-size: 10px; color: var(--muted); text-align: right; white-space: nowrap; }
   .v.lit { color: var(--text); }
   .slider { width: 100%; min-width: 0; }
   .eq { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
@@ -192,6 +200,8 @@
   }
   .pad:hover { border-color: var(--line-hi); color: var(--text); }
   .pad:active { transform: translateY(1px); }
+  .pad.ai { border-color: var(--accent); background: color-mix(in oklab, var(--accent) 38%, var(--raise)); color: var(--text); }
+  .slider.ai::-webkit-slider-thumb { border-color: var(--accent); }
   .pad.on { background: var(--accent); color: var(--accent-ink); border-color: transparent; }
   .scr { display: flex; gap: 6px; flex: 1 1 auto; }
   .pad.wide { padding: 0 12px; }

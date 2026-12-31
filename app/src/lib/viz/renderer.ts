@@ -3,22 +3,40 @@
 
 import { BLIT, POST, SCENES, VERT } from "./shaders";
 import { params, type Frame } from "./signal";
+import { STREAMERS, type Burst, WILLOW, WORDS } from "./bursts";
+import { FIRE_FRAG, FIRE_VERT, GHOSTS, PAPER_FRAG, PAPER_VERT, wordPoints } from "./particles";
 
 // Rate controls are integrated in Signal before upload.
 const uniforms = params.filter(k => !["speed", "punch", "spin", "twinkle", "drift", "impact"].includes(k))
   .map(k => [k, "u" + k[0].toUpperCase() + k.slice(1)] as const);
 
-type Prog = { p: WebGLProgram; u: Map<string, WebGLUniformLocation | null> };
+type Prog = { p: WebGLProgram; u: Map<string, WebGLUniformLocation | null>; ok: boolean; shaders: WebGLShader[] };
+/** The most pixels drawn inside, about 1080p. The music engine shares this graphics card. */
+const MOST = 1920 * 1200;
+const GOLD: [number, number, number] = [1, 0.78, 0.36], WHITE: [number, number, number] = [0.96, 0.97, 1];
+// Midnight has every colour, whatever the song's are.
+const FEAST = [GOLD, [0.36, 1, 0.55], [0.3, 0.62, 1], [1, 0.36, 0.78], WHITE, [0.66, 0.42, 1], [0.25, 0.95, 0.95]];
 const moves = { smooth: 0, trails: 1, blur: 2, glitch: 3, impact: 4 };
 
 export class Renderer {
   private gl!: WebGL2RenderingContext;
-  private scenes: Prog[] = [];
+  private scenes: (Prog | undefined)[] = [];
+  private fire?: Prog;
+  private paper?: Prog;
+  private words?: { tex: WebGLTexture; year: number };
+  private parallel: { COMPLETION_STATUS_KHR: number } | null = null;
+  private shown = 0;
+  private shells = new Float32Array(32);
+  private shellC = new Float32Array(24);
+  private paperC = new Float32Array(21);
+  /** Draw fewer sparks and paper (light visuals). */
+  sparse = false;
   private post!: Prog;
   private blit!: Prog;
   private scene!: { tex: WebGLTexture; fbo: WebGLFramebuffer };
   private fb: { tex: WebGLTexture; fbo: WebGLFramebuffer }[] = [];
   private flip = 0;
+  private warm = 0;
   private w = 0;
   private h = 0;
   private first = 1;
@@ -33,7 +51,8 @@ export class Renderer {
   quality = 1;
   failed = "";
 
-  constructor(private canvas: HTMLCanvasElement) {
+  /** `lazy` compiles the scenes in the background: opening the visuals never holds the page up. */
+  constructor(private canvas: HTMLCanvasElement, private lazy = false) {
     canvas.addEventListener("webglcontextlost", this.onLost);
     canvas.addEventListener("webglcontextrestored", this.onRestored);
     this.init();
@@ -46,22 +65,33 @@ export class Renderer {
     const s = gl.createShader(type)!;
     gl.shaderSource(s, src);
     gl.compileShader(s);
-    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) {
-      const log = gl.getShaderInfoLog(s) ?? "";
-      gl.deleteShader(s);
-      throw new Error(log);
-    }
     return s;
   }
 
-  private program(frag: string): Prog {
+  private program(frag: string, vert = VERT): Prog {
     const gl = this.gl;
     const p = gl.createProgram()!;
-    gl.attachShader(p, this.compile(gl, gl.VERTEX_SHADER, VERT));
-    gl.attachShader(p, this.compile(gl, gl.FRAGMENT_SHADER, frag));
+    const shaders = [this.compile(gl, gl.VERTEX_SHADER, vert), this.compile(gl, gl.FRAGMENT_SHADER, frag)];
+    for (const s of shaders) gl.attachShader(p, s);
     gl.linkProgram(p);
-    if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p) ?? "link failed");
-    return { p, u: new Map() };
+    return { p, u: new Map(), ok: false, shaders };
+  }
+
+  /** Whether a program can be drawn with. While the driver still works on it: false, unless `wait`. */
+  private ready(pr: Prog, wait = !this.lazy): boolean {
+    if (pr.ok) return true;
+    const gl = this.gl;
+    if (!wait && this.parallel && !gl.getProgramParameter(pr.p, this.parallel.COMPLETION_STATUS_KHR)) return false;
+    if (!gl.getProgramParameter(pr.p, gl.LINK_STATUS)) {
+      throw new Error(pr.shaders.map((s) => gl.getShaderInfoLog(s) ?? "").join(" ").trim() || gl.getProgramInfoLog(pr.p) || "link failed");
+    }
+    for (const s of pr.shaders) gl.deleteShader(s);
+    pr.shaders = [];
+    return (pr.ok = true);
+  }
+
+  private sceneProg(i: number): Prog {
+    return (this.scenes[i] ??= this.program(SCENES[i].src));
   }
 
   private loc(pr: Prog, name: string) {
@@ -102,10 +132,16 @@ export class Renderer {
     if (!gl) { this.failed = "This graphics driver does not offer WebGL 2, which the visuals need."; return; }
     this.gl = gl;
     this.floatTargets = !!gl.getExtension("EXT_color_buffer_float");
+    this.parallel = gl.getExtension("KHR_parallel_shader_compile");
+    this.scenes = [];
+    this.words = undefined;
+    this.warm = this.shown = 0;
     try {
-      this.scenes = SCENES.map((s) => this.program(s.src));
       this.post = this.program(POST);
       this.blit = this.program(BLIT);
+      this.fire = this.program(FIRE_FRAG, FIRE_VERT);
+      this.paper = this.program(PAPER_FRAG, PAPER_VERT);
+      for (const pr of [this.post, this.blit, this.fire, this.paper]) this.ready(pr, true);
     } catch (e) {
       this.failed = `The visuals could not start: ${String(e).slice(0, 240)}`;
       return;
@@ -129,7 +165,7 @@ export class Renderer {
 
   /** Match the canvas to its box on screen. Returns true when the size changed. */
   resize(cssW: number, cssH: number, dpr: number): boolean {
-    const k = Math.min(dpr, 3840 / cssW, 2160 / cssH) * this.quality;
+    const k = Math.min(dpr, Math.sqrt(MOST / Math.max(1, cssW * cssH))) * this.quality;
     const w = Math.max(2, Math.round(cssW * k)), h = Math.max(2, Math.round(cssH * k));
     if (this.canvas.width === w && this.canvas.height === h) return false;
     this.canvas.width = w; this.canvas.height = h;
@@ -154,13 +190,24 @@ export class Renderer {
     }
     const u1 = (p: Prog, n: string, v: number) => { const l = this.loc(p, n); if (l) gl.uniform1f(l, v); };
 
-    // 1. The scene.
-    const sc = this.scenes[this.sceneIndex % this.scenes.length];
+    // 1. The scene. Until the driver has it ready, the one before stays up.
+    const want = this.sceneIndex % SCENES.length;
+    let sc: Prog;
+    try {
+      if (this.ready(this.sceneProg(want), !this.lazy || !this.shown)) this.shown = want + 1;
+      sc = this.sceneProg(this.shown - 1);
+      // The rest are prepared one at a time while this one plays.
+      if (this.lazy && this.warm < SCENES.length && this.ready(this.sceneProg(this.warm), false)) this.warm++;
+    } catch (e) {
+      this.failed = `The visuals could not start: ${String(e).slice(0, 240)}`;
+      return;
+    }
+    const index = this.shown - 1;
     gl.bindFramebuffer(gl.FRAMEBUFFER, this.scene.fbo);
     gl.viewport(0, 0, w, h);
     gl.useProgram(sc.p);
     const l2 = this.loc(sc, "uRes"); if (l2) gl.uniform2f(l2, w, h);
-    const spectrum = SCENES[this.sceneIndex].id === "spectrum";
+    const spectrum = SCENES[index].id === "spectrum";
     gl.uniform1fv(this.loc(sc, "uB[0]"), spectrum ? f.db : f.bands);
     if (spectrum) gl.uniform4fv(this.loc(sc, "uHistory[0]"), f.history);
     u1(sc, "uHit", reduce ? 0 : f.hit);
@@ -177,7 +224,18 @@ export class Renderer {
     for (const [k, name] of uniforms) u1(sc, name, look[k]);
     gl.uniform2f(this.loc(sc, "uDriftOffset"), f.driftX, f.driftY);
     u1(sc, "uRotation", f.rotation); u1(sc, "uShimmer", f.shimmer); u1(sc, "uSection", f.section);
+    gl.uniform1fv(this.loc(sc, "uTrail[0]"), f.trail);
+    u1(sc, "uTrailAt", f.trailAt); u1(sc, "uBeatClock", f.beatClock % 4096);
+    u1(sc, "uDrop", Math.min(1.2, f.drop)); u1(sc, "uDropAge", f.dropAge); u1(sc, "uBuild", f.build); u1(sc, "uShow", f.show);
+    const night = SCENES[index].id === "fireworks";
+    const sparks = night || f.show >= 0 ? f.fireworks : [];
+    if (night) {
+      this.lightShells(sparks, f, w / h);
+      gl.uniform4fv(this.loc(sc, "uShell[0]"), this.shells);
+      gl.uniform3fv(this.loc(sc, "uShellC[0]"), this.shellC);
+    }
     this.tri();
+    if (sparks.length) this.drawFire(sparks, f, w / h, h, night);
 
     // 2. Transition effects, with last frame fed back for trails.
     const cur = this.fb[this.flip], prev = this.fb[1 - this.flip];
@@ -204,6 +262,7 @@ export class Renderer {
     // Blend in the new scene progressively, reusing the last composite.
     u1(P, "uHold", this.dissolve ? Math.pow(this.dissolve / 0.52, dt * 12) : 0);
     u1(P, "uFirst", this.first);
+    u1(P, "uDropAge", Math.max(0, f.dropAge)); u1(P, "uDropPower", spectrum || reduce || f.drop < 0.004 ? 0 : f.dropPower);
     this.tri();
     this.first = 0;
 
@@ -220,7 +279,78 @@ export class Renderer {
     const lc = this.loc(this.blit, "uTint");
     gl.uniform3fv(lc, look.c3);
     this.tri();
+    if (f.confetti.length) this.drawPaper(f.confetti, f, w / h, h);
     this.flip = 1 - this.flip;
+  }
+
+  /** A shell's two colours: the song's own, with gold and white among them. */
+  private shellColours(b: Burst, f: Frame): [number[], number[]] {
+    const l = f.look, all = f.show >= 0 ? FEAST : [l.c2, l.c5, l.c3, GOLD, l.c1, WHITE];
+    if (b.kind === WORDS) return [GOLD, l.c3];
+    const i = Math.floor(b.seed) % all.length;
+    return [b.kind === WILLOW ? GOLD : all[i], all[(i + 1 + (Math.floor(b.seed / 7) % 3)) % all.length]];
+  }
+
+  /** The eight brightest shells, as lights for the scene. */
+  private lightShells(bursts: Burst[], f: Frame, asp: number) {
+    this.shells.fill(0);
+    const lit = bursts.filter((b) => b.age >= 0).map((b) => ({ b, v: b.power * Math.exp(-1.7 * b.age) * (1 - Math.exp(-30 * b.age)) }))
+      .sort((x, y) => y.v - x.v).slice(0, 8);
+    lit.forEach(({ b, v }, i) => {
+      this.shells.set([b.x * asp, b.y, v * (b.kind === WORDS ? 1.4 : 1), 0], i * 4);
+      this.shellC.set(this.shellColours(b, f)[0], i * 3);
+    });
+  }
+
+  private drawFire(bursts: Burst[], f: Frame, asp: number, h: number, mirror: boolean) {
+    const gl = this.gl, p = this.fire!;
+    gl.useProgram(p.p);
+    gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE);
+    gl.activeTexture(gl.TEXTURE0);
+    if (bursts.some((b) => b.kind === WORDS) && this.words?.year !== f.year) {
+      if (this.words) gl.deleteTexture(this.words.tex);
+      const { data, w: tw, h: th } = wordPoints(String(f.year || new Date().getFullYear()));
+      const tex = gl.createTexture()!;
+      gl.bindTexture(gl.TEXTURE_2D, tex);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, tw, th, 0, gl.RGBA, gl.FLOAT, data);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+      this.words = { tex, year: f.year };
+    }
+    gl.bindTexture(gl.TEXTURE_2D, this.words?.tex ?? null);
+    gl.uniform1i(this.loc(p, "uPoints"), 0);
+    gl.uniform1f(this.loc(p, "uAsp"), asp); gl.uniform1f(this.loc(p, "uPx"), 2 / h);
+    gl.uniform1f(this.loc(p, "uTime"), f.clock % 1000);
+    for (const b of bursts) {
+      const [a, c] = this.shellColours(b, f);
+      gl.uniform4f(this.loc(p, "uO"), b.x * asp, b.y, 0, b.seed);
+      gl.uniform1f(this.loc(p, "uAge"), b.age); gl.uniform1f(this.loc(p, "uKind"), b.kind); gl.uniform1f(this.loc(p, "uPower"), b.power);
+      gl.uniform3fv(this.loc(p, "uCa"), a); gl.uniform3fv(this.loc(p, "uCb"), c);
+      const n = b.age < 0 ? 35 : Math.round(b.n * (this.sparse ? 0.55 : 1)) * GHOSTS;
+      gl.uniform1f(this.loc(p, "uMirror"), -9);
+      gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, n);
+      if (mirror && b.age >= 0 && b.age < 2.4 && !this.sparse) {
+        gl.uniform1f(this.loc(p, "uMirror"), -0.52);
+        gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, n);
+      }
+    }
+    gl.disable(gl.BLEND);
+  }
+
+  private drawPaper(bursts: Burst[], f: Frame, asp: number, h: number) {
+    const gl = this.gl, p = this.paper!, l = f.look;
+    (f.show >= 0 ? FEAST : [l.c1, l.c2, l.c3, l.c4, l.c5, GOLD, WHITE]).forEach((c, i) => this.paperC.set(c, i * 3));
+    gl.useProgram(p.p);
+    gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+    gl.uniform1f(this.loc(p, "uAsp"), asp); gl.uniform1f(this.loc(p, "uPx"), 2 / h);
+    gl.uniform3fv(this.loc(p, "uC[0]"), this.paperC);
+    for (const b of bursts) {
+      gl.uniform4f(this.loc(p, "uO"), b.x * asp, b.y, b.dir, b.seed);
+      gl.uniform1f(this.loc(p, "uAge"), b.age); gl.uniform1f(this.loc(p, "uKind"), b.kind);
+      gl.uniform1f(this.loc(p, "uPower"), b.power); gl.uniform1f(this.loc(p, "uSpread"), b.spread);
+      gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, b.kind === STREAMERS ? 48 : 4, Math.round(b.n * (this.sparse ? 0.5 : 1)));
+    }
+    gl.disable(gl.BLEND);
   }
 
   dispose() {
@@ -229,7 +359,8 @@ export class Renderer {
     if (this.gl && !this.lost) {
       this.free(this.scene);
       this.fb.forEach((f) => this.free(f));
-      this.scenes.forEach((s) => this.gl.deleteProgram(s.p));
+      for (const s of [...this.scenes, this.fire, this.paper]) if (s) this.gl.deleteProgram(s.p);
+      if (this.words) this.gl.deleteTexture(this.words.tex);
       this.gl.deleteProgram(this.post?.p);
       this.gl.deleteProgram(this.blit?.p);
     }

@@ -25,9 +25,11 @@
   const poseOf = (c: Control | null) =>
     c === "low" || c === "mid" || c === "high" ? "pinch"
     : c === "gain" || c === "xfade" || c === "pitch" ? "slide"
-    : c === "play" || c === "pad" ? "point"
+    : c === "filter" ? "pinch"
+    : c === "play" || c === "pad" || c === "echo" || c === "roll" || c === "scratch" || c === "tape" ? "point"
     : c === "fx" || c === "jog" ? "flat" : "rest";
 
+  const isButton = (c: Control | null) => c === "pad" || c === "echo" || c === "roll" || c === "scratch" || c === "tape";
   const move = { stiffness: 0.12, damping: 0.8 };
   const hands = {
     left: { at: new Spring<P>({ x: -300, y: 900, r: 0 }, move), pose: new Spring<Pose>(POSES.rest, { stiffness: 0.2, damping: 0.85 }) },
@@ -52,7 +54,7 @@
       if (now - idleAt[side] < LINGER_MS) return cur;
     } else {
       idleAt[side] = 0;
-      if (cur !== null && now - since[side] < HOLD_MS && raw !== "play" && raw !== "fx" && raw !== "pad") return cur;
+      if (cur !== null && now - since[side] < HOLD_MS && raw !== "play" && raw !== "fx" && !isButton(raw) && raw !== "filter") return cur;
     }
     since[side] = now;
     held[side] = raw;
@@ -132,6 +134,25 @@
       if (!p) return null;
       return [{ x: p.x + p.w / 2, y: p.y + p.h / 2, r: 6 * sg }, "pad"];
     }
+    if (c === "filter") {
+      // On the slider's thumb, riding it along.
+      const f = ctl("fx-filter");
+      if (!f) return null;
+      return [{ x: f.x + 7 + ((clamp(board.desk.filter, -1, 1) + 1) / 2) * (f.w - 14), y: f.y + f.h / 2, r: 8 * sg }, "fx-filter"];
+    }
+    if (isButton(c)) {
+      // The same effect has a Live FX button and a pad: the left hand takes one, the right the other.
+      const n = board.desk.roll?.beats;
+      const ids = c === "echo" ? ["fx-echo", "pad-throw"]
+        : c === "roll" ? (n ? [`fx-roll-${n}`, `pad-${{ 0.25: "s16", 0.5: "s8", 1: "s4", 2: "s2" }[n]}`] : [])
+        : c === "scratch" ? ["fx-scratch", "pad-baby"] : ["pad-tape"];
+      if (side === "right") ids.reverse();
+      for (const id of ids) {
+        const p = ctl(id);
+        if (p?.w) return [{ x: p.x + p.w / 2, y: p.y + p.h / 2, r: 6 * sg }, id];
+      }
+      return null;
+    }
     const pl = ctl(`${side}-platter`);
     if (!pl) return null;
     const cx = pl.x + pl.w / 2, cy = pl.y + pl.h / 2, R = Math.min(pl.w, pl.h) / 2;
@@ -174,6 +195,7 @@
     const s = side === "left" ? board.left : board.right;
     const c = held[side];
     let press = 0, nod = 0, tap = [0, 0];
+    if (c !== "play" && c !== "pad" && board.hold[side]) press = c === "filter" ? 0.6 : 1;
     if (c === "play" || c === "pad") {
       const ms = performance.now() - touchedAt[side];
       press = ms < 280 ? Math.sin((ms / 280) * Math.PI) : 0;

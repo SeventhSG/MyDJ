@@ -76,7 +76,7 @@ def take(paths, contexts, tags, mood, count, previous=None, position=0, total=No
                     - order_bias(a.fingerprint, b.fingerprint, mood, gap, profile=profile))
 
         nearby = sorted(indices, key=cost)[:8]
-        if last is not None and mood in ("normal", "auto"):
+        if last is not None and mood in ("normal", "auto", "hype"):
             prob = predict_row(contexts[songs[last]], genres[last],
                                [(contexts[songs[j]], genres[j]) for j in nearby])
             if prob is not None:

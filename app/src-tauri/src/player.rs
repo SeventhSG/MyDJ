@@ -22,7 +22,7 @@ use crate::eq::{Eq, EqControls};
 use crate::fx::{Fx, FxControls};
 
 pub const SOURCE_RATE: u32 = 44_100;
-const SCRATCH_S: f32 = 0.42;
+const SCRATCH_S: f32 = 0.42;      // the scratch a jump comes in with
 const VOICE_LEAD_S: f64 = 0.35;   // silence before an announcement while the music ducks
 const VOICE_MAX_S: f32 = 40.0;    // longest announcement the voice ring holds
 const DUCK: f32 = 0.28;           // music level under a voice, until Settings says otherwise
@@ -41,30 +41,6 @@ pub struct Sfx {
 const DUCK_ATTACK_S: f32 = 0.18;
 const DUCK_RELEASE_S: f32 = 0.7;
 
-/// A short baby scratch on the first moments of `src` (interleaved stereo at the source rate):
-/// two strokes forward and back over the first 0.16 s, louder while the record moves, ending
-/// exactly at the start so normal playback continues seamlessly.
-fn scratch_intro(src: &[f32]) -> Vec<f32> {
-    let n = (SCRATCH_S * SOURCE_RATE as f32) as usize;
-    let frames = src.len() / 2;
-    let reach = 0.16 * SOURCE_RATE as f32;
-    let mut out = Vec::with_capacity(n * 2);
-    let tau = std::f32::consts::TAU;
-    for i in 0..n {
-        let u = i as f32 / n as f32;
-        let pos = reach * (1.0 - (tau * 2.0 * u).cos()) * 0.5;
-        let speed = (tau * 2.0 * u).sin().abs();
-        let gain = (0.3 + 0.7 * speed) * (i as f32 / 132.0).min(1.0);
-        let j = pos.floor() as usize;
-        let f = pos - j as f32;
-        for c in 0..2 {
-            let a = src.get((j.min(frames.saturating_sub(1))) * 2 + c).copied().unwrap_or(0.0);
-            let b = src.get(((j + 1).min(frames.saturating_sub(1))) * 2 + c).copied().unwrap_or(0.0);
-            out.push((a + (b - a) * f) * gain);
-        }
-    }
-    out
-}
 const RING_SECONDS: f32 = 4.0;
 const TAP_SECONDS: f32 = 2.0; // the phone streamer empties it every few ms
 
@@ -711,7 +687,7 @@ fn feeder_thread(
                     .collect();
                 if scratch_due {
                     scratch_due = false;
-                    input.extend(scratch_intro(&samples));
+                    input.extend(crate::scratch::intro(&samples, SOURCE_RATE, SCRATCH_S));
                 }
                 input.extend(samples);
                 if rate == SOURCE_RATE {

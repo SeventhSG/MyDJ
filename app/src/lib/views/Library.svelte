@@ -6,6 +6,7 @@
   import { app, titleFromPath, type Playlist } from "../state.svelte";
   import { engine, type Track } from "../engine";
   import { clock } from "../board";
+  import PlaylistMenu from "../ui/PlaylistMenu.svelte";
   import FolderPlusIcon from "phosphor-svelte/lib/FolderPlusIcon";
   import FolderIcon from "phosphor-svelte/lib/FolderIcon";
   import FolderOpenIcon from "phosphor-svelte/lib/FolderOpenIcon";
@@ -13,7 +14,8 @@
   import MusicNotesIcon from "phosphor-svelte/lib/MusicNotesIcon";
   import MagnifyingGlassIcon from "phosphor-svelte/lib/MagnifyingGlassIcon";
   import DownloadSimpleIcon from "phosphor-svelte/lib/DownloadSimpleIcon";
-  import XIcon from "phosphor-svelte/lib/XIcon";
+  import MinusCircleIcon from "phosphor-svelte/lib/MinusCircleIcon";
+  import CheckIcon from "phosphor-svelte/lib/CheckIcon";
   import PlusIcon from "phosphor-svelte/lib/PlusIcon";
   import PencilSimpleIcon from "phosphor-svelte/lib/PencilSimpleIcon";
   import TrashIcon from "phosphor-svelte/lib/TrashIcon";
@@ -69,6 +71,14 @@
     if (where.kind === "playlist" && !cur) where = { kind: "all" };
   });
 
+  // Adding songs to the open playlist: the whole library is listed, a tick means "in it".
+  let adding = $state(false);
+  let searchBox = $state<HTMLInputElement>();
+  const have = $derived(new Set(adding && cur ? app.songsIn(cur.id) : []));
+  /** The rows follow the playlist's own order. */
+  const inOrder = $derived(where.kind === "playlist" && !adding);
+  let menu = $state<{ paths: string[]; from: HTMLElement } | null>(null);
+
   const byPath = $derived(new Map(app.tracks.map((t) => [t.path, t])));
   const inAnyPlaylist = $derived(new Set(app.settings.playlists.flatMap((p) => p.songs)));
 
@@ -83,7 +93,7 @@
   });
 
   const basePaths = $derived.by((): string[] => {
-    if (where.kind === "playlist") return cur ? app.songsIn(cur.id) : [];
+    if (where.kind === "playlist" && !adding) return cur ? app.songsIn(cur.id) : [];
     if (where.kind === "unsorted") return app.tracks.map((t) => t.path).filter((p) => !inAnyPlaylist.has(p));
     if (where.kind === "disk") {
       const dir = where.dir;
@@ -112,7 +122,7 @@
       out.push(row);
     }
     // "order" outside a playlist means title A-Z; inside a playlist it keeps the playlist's own order.
-    const k = sortKey === "order" && where.kind !== "playlist" ? "title" : sortKey;
+    const k = sortKey === "order" && !inOrder ? "title" : sortKey;
     if (k === "order") return out;
     const val = (r: Row): string | number | null => {
       switch (k) {
@@ -178,7 +188,44 @@
     browsing = false;
     renaming = false;
     confirmDelete = false;
+    if (adding) stopAdding();
+    menu = null;
+    toTop();
+  }
+
+  let table = $state<HTMLElement>();
+  function toTop() {
     scrollTop = 0;
+    if (table) table.scrollTop = 0;
+  }
+
+  function startAdding() {
+    adding = true;
+    creating = false;
+    renaming = false;
+    confirmDelete = false;
+    query = "";
+    genreFilter = "";
+    toTop();
+    setTimeout(() => searchBox?.focus());
+  }
+
+  function stopAdding() {
+    adding = false;
+    query = "";
+    genreFilter = "";
+    toTop();
+  }
+
+  function addOrTakeOut(path: string) {
+    if (!cur) return;
+    if (have.has(path)) app.takeOut(cur.id, [path]);
+    else app.addToPlaylist(cur.id, [path]);
+  }
+
+  function openMenu(paths: string[], e: MouseEvent) {
+    const from = e.currentTarget as HTMLElement;
+    menu = menu?.from === from ? null : { paths, from };
   }
 
   function crumbs(): Playlist[] {
@@ -192,13 +239,13 @@
   }
 
   function sortBy(k: SortKey) {
-    const now = sortKey === "order" && where.kind !== "playlist" ? "title" : sortKey;
+    const now = sortKey === "order" && !inOrder ? "title" : sortKey;
     if (now === k) { sortKey = k; sortDir = sortDir === 1 ? -1 : 1; }
     else { sortKey = k; sortDir = 1; }
   }
 
   // The sort dropdown mirrors the header clicks: one value per key and direction.
-  const sortValue = $derived(`${sortKey === "order" && where.kind !== "playlist" ? "title" : sortKey}:${sortDir}`);
+  const sortValue = $derived(`${sortKey === "order" && !inOrder ? "title" : sortKey}:${sortDir}`);
   const sortLabel: Record<SortKey, string> = {
     order: "Playlist order", title: "Title", artist: "Artist", added: "Added",
     genre: "Genre", bpm: "BPM", key: "Key", time: "Time",
@@ -213,7 +260,7 @@
       ["key:1", "Key"],
       ["time:1", "Shortest first"], ["time:-1", "Longest first"],
     ];
-    if (where.kind === "playlist") opts.unshift(["order:1", "Playlist order"]);
+    if (inOrder) opts.unshift(["order:1", "Playlist order"]);
     if (!opts.some(([v]) => v === sortValue)) {
       const [k, d] = sortValue.split(":");
       opts.push([sortValue, `${sortLabel[k as SortKey]}${d === "-1" ? " (reversed)" : ""}`]);
@@ -226,6 +273,20 @@
     if (!SORT_KEYS.includes(k as SortKey)) return;
     sortKey = k as SortKey;
     sortDir = d === "-1" ? -1 : 1;
+  }
+
+  /** The tick box of row i. With Shift, every row from the last one ticked gets the same state. */
+  let lastTick = "";
+  function tick(path: string, i: number, e: MouseEvent) {
+    const j = e.shiftKey && lastTick ? rows.findIndex((r) => r.path === lastTick) : -1;
+    lastTick = path;
+    const span = j < 0 ? [path] : rows.slice(Math.min(i, j), Math.max(i, j) + 1).map((r) => r.path);
+    if (adding && cur) {
+      if (span.length === 1) addOrTakeOut(path);
+      else if (have.has(path)) app.takeOut(cur.id, span);
+      else app.putIn(cur.id, span);
+    } else if (span.length === 1) toggle(path);
+    else app.selected = picked.has(path) ? app.selected.filter((p) => !span.includes(p)) : [...new Set([...app.selected, ...span])];
   }
 
   function toggle(path: string) {
@@ -262,6 +323,7 @@
     if (creating) open_[creating] = true;
     creating = false;
     go({ kind: "playlist", id: p.id });
+    if (!paths.length && app.tracks.length) startAdding();      // an empty playlist: straight to choosing its songs
   }
 
   function startRename() {
@@ -279,22 +341,15 @@
     if (!cur) return;
     const parent = cur.parent;
     const n = app.subtree(cur.id).length;
-    app.deletePlaylist(cur.id);
-    app.toast(n > 1 ? `Deleted the playlist and ${n - 1} inside it. The songs stay in the library.` : "Playlist deleted. Its songs stay in the library.");
+    const undo = app.deletePlaylist(cur.id);
+    app.toast(n > 1 ? `Deleted the playlist and ${n - 1} inside it. The songs stay in the library.` : "Playlist deleted. Its songs stay in the library.", "info", undo);
     go(parent ? { kind: "playlist", id: parent } : { kind: "all" });
-  }
-
-  function addPickedTo(id: string) {
-    const paths = app.selected.filter((p) => byPath.has(p));
-    if (!paths.length) return;
-    app.addToPlaylist(id, paths);
-    app.toast(`Added ${paths.length} song${paths.length === 1 ? "" : "s"} to ${app.playlist(id)?.name}`);
   }
 
   function removePickedHere() {
     if (!cur) return;
     const paths = rows.filter((r) => picked.has(r.path)).map((r) => r.path);
-    for (const p of app.subtree(cur.id)) app.removeFromPlaylist(p.id, paths);
+    app.takeOut(cur.id, paths);
     app.selected = app.selected.filter((p) => !paths.includes(p));
   }
 
@@ -427,15 +482,21 @@
           <input class="input renin" bind:value={nameDraft} autofocus
             onkeydown={(e) => { if (e.key === "Enter") finishRename(); if (e.key === "Escape") renaming = false; }} onblur={finishRename} />
         {:else}
-          <h1 class="h1">{title}</h1>
+          <h1 class="h1">{adding ? `Add songs to ${title}` : title}</h1>
         {/if}
         <p class="sub">
+          {#if adding}Tick a song to put it in, tick it again to take it out. {have.size} in {title} now.{:else}
           {rows.length} song{rows.length === 1 ? "" : "s"}{app.selected.length ? `, ${app.selected.length} picked for the set` : ""}
-          {#if cur}{#if app.playlistGenre(cur.id) && !cur.genre}, genre {app.playlistGenre(cur.id)} from its parent{/if}{/if}
+          {#if cur}{#if app.playlistGenre(cur.id) && !cur.genre}, genre {app.playlistGenre(cur.id)} from its parent{/if}{/if}{/if}
         </p>
       </div>
       <div class="actions">
+        {#if adding}
+          <button class="btn" onclick={openYouTube}><DownloadSimpleIcon size={15} /> Get songs from YouTube</button>
+          <button class="btn primary" onclick={stopAdding}><CheckIcon size={15} weight="bold" /> Done</button>
+        {:else}
         {#if cur}
+          <button class="btn" onclick={startAdding}><PlusIcon size={15} weight="bold" /> Add songs</button>
           {#if cur.parent}
             <button class="btn ghost" title="Up one level" onclick={() => go({ kind: "playlist", id: cur.parent! })}><ArrowUpIcon size={15} /></button>
           {/if}
@@ -474,11 +535,12 @@
         {:else}
           <button class="btn primary" disabled={rows.length < 2 && pickedList.length < 2} onclick={prepHere}><SparkleIcon size={15} weight="bold" /> {pickedList.length >= 2 ? `Prep ${pickedList.length} picked` : `Prep ${where.kind === "all" ? "set" : "this"}`}</button>
         {/if}
+        {/if}
       </div>
     </header>
 
     <div class="tilewrap">
-    {#if cur && app.children(cur.id).length}
+    {#if cur && !adding && app.children(cur.id).length}
       <div class="tiles">
         {#each app.children(cur.id) as c (c.id)}
           <button class="tile" onclick={() => go({ kind: "playlist", id: c.id })}>
@@ -515,7 +577,7 @@
     <div class="tools">
       <label class="search">
         <MagnifyingGlassIcon size={15} />
-        <input class="input" placeholder="Search songs or genres" bind:value={query} />
+        <input class="input" placeholder={adding ? "Search your library" : "Search songs or genres"} bind:value={query} bind:this={searchBox} oninput={toTop} />
       </label>
       <select class="input sel" bind:value={genreFilter} aria-label="Show one genre">
         <option value="">Every genre</option>
@@ -525,18 +587,13 @@
         onchange={(e) => pickSort((e.currentTarget as HTMLSelectElement).value)}>
         {#each sortOptions as [v, label] (v)}<option value={v}>{label}</option>{/each}
       </select>
-      {#if pickedHere}
+      {#if pickedHere && !adding}
         <div class="bulk">
           <span class="small">{pickedHere} picked</span>
-          <select class="input sel" aria-label="Add the picked songs to a playlist"
-            onchange={(e) => { const v = (e.currentTarget as HTMLSelectElement).value; if (v === "__new") startCreate(null); else if (v) addPickedTo(v); (e.currentTarget as HTMLSelectElement).value = ""; }}>
-            <option value="">Add to playlist...</option>
-            <option value="__new">+ New playlist with these</option>
-            {#each app.settings.playlists as p (p.id)}<option value={p.id}>{p.name}</option>{/each}
-          </select>
+          <button class="btn" aria-haspopup="dialog" onclick={(e) => openMenu(rows.filter((r) => picked.has(r.path) && !r.missing).map((r) => r.path), e)}><PlusIcon size={14} /> Add to playlist</button>
+          {#if cur}<button class="btn" onclick={removePickedHere}><MinusCircleIcon size={14} /> Remove from {cur.name}</button>{/if}
           <input class="input gin" list="genres" placeholder="Genre" bind:value={bulkGenre} onkeydown={(e) => e.key === "Enter" && setPickedGenre()} />
           <button class="btn" onclick={setPickedGenre}>Tag</button>
-          {#if cur}<button class="btn" onclick={removePickedHere}>Remove from {cur.name}</button>{/if}
           <button class="btn ghost" onclick={() => (app.selected = [])}>Clear picks</button>
         </div>
       {/if}
@@ -556,29 +613,38 @@
       <div class="empty">
         {#if query || genreFilter}
           <p class="muted">Nothing matches{query ? ` "${query}"` : ""}{genreFilter ? ` in ${genreFilter}` : ""}.</p>
-        {:else if cur}
+          {#if adding}<button class="btn" onclick={openYouTube}><DownloadSimpleIcon size={15} /> Get it from YouTube</button>{/if}
+        {:else if cur && !adding}
           <h2 class="h2">{cur.name} is empty</h2>
-          <p class="muted">Open All songs, pick songs with the boxes, then use "Add to playlist".</p>
-          <button class="btn" onclick={() => go({ kind: "all" })}>Open all songs</button>
+          <p class="muted">Choose songs from your library, or get new ones from YouTube.</p>
+          <div class="actions">
+            <button class="btn primary" onclick={startAdding}><PlusIcon size={15} weight="bold" /> Add songs</button>
+            <button class="btn" onclick={openYouTube}><DownloadSimpleIcon size={15} /> Get songs from YouTube</button>
+          </div>
         {:else}
           <p class="muted">No audio files here yet.</p>
         {/if}
       </div>
     {:else}
-      <div class="rows" bind:clientHeight={viewH} onscroll={(e) => (scrollTop = (e.currentTarget as HTMLElement).scrollTop)}>
+      <div class="rows" bind:this={table} bind:clientHeight={viewH} onscroll={(e) => { scrollTop = (e.currentTarget as HTMLElement).scrollTop; menu = null; }}>
         <div class="row head">
-          <input type="checkbox" aria-label="Pick all" checked={rows.every((t) => picked.has(t.path))} onchange={toggleAll} />
+          {#if adding && cur}
+            <button class="iconbtn all" title={`Add all ${rows.length} listed songs`} aria-label={`Add all ${rows.length} listed songs`} disabled={rows.every((t) => have.has(t.path))}
+              onclick={() => app.putIn(cur.id, rows.map((t) => t.path))}><PlusIcon size={12} weight="bold" /></button>
+          {:else}
+            <input type="checkbox" aria-label="Pick all" checked={rows.every((t) => picked.has(t.path))} onchange={toggleAll} />
+          {/if}
           <span class="hcell idx mh">#</span>
           {#each [["title", "Title"], ["artist", "Artist"], ["genre", "Genre"], ["bpm", "BPM"], ["key", "Key"], ["time", "Time"]] as [k, label]}
-            <button class="hcell" class:mh={k === "artist" || k === "genre" || k === "time"} class:num={k === "bpm" || k === "time"} class:on={(sortKey === "order" && where.kind !== "playlist" ? "title" : sortKey) === k} onclick={() => sortBy(k as SortKey)}>{label}{#if (sortKey === "order" && where.kind !== "playlist" ? "title" : sortKey) === k}<i class="arrow">{sortDir === 1 ? "▴" : "▾"}</i>{/if}</button>
+            <button class="hcell" class:mh={k === "artist" || k === "genre" || k === "time"} class:num={k === "bpm" || k === "time"} class:on={(sortKey === "order" && !inOrder ? "title" : sortKey) === k} onclick={() => sortBy(k as SortKey)}>{label}{#if (sortKey === "order" && !inOrder ? "title" : sortKey) === k}<i class="arrow">{sortDir === 1 ? "▴" : "▾"}</i>{/if}</button>
           {/each}
           <span></span>
         </div>
         <div style:height={`${rows.length * ROW_H}px`} class="space">
           {#each rows.slice(first, last) as t, i (t.path)}
             {@const c = credit(t.title)}
-            <div class="row" class:sel={picked.has(t.path)} class:onset={inSet.has(t.path)} style:transform={`translateY(${(first + i) * ROW_H}px)`}>
-              <input type="checkbox" aria-label={`Pick ${t.title}`} checked={picked.has(t.path)} onchange={() => toggle(t.path)} />
+            <div class="row" class:sel={adding ? have.has(t.path) : picked.has(t.path)} class:onset={inSet.has(t.path)} style:transform={`translateY(${(first + i) * ROW_H}px)`}>
+              <input type="checkbox" aria-label={adding ? `${t.title} in ${title}` : `Pick ${t.title}`} checked={adding ? have.has(t.path) : picked.has(t.path)} onclick={(e) => tick(t.path, first + i, e)} />
               <span class="mono idx mh">{first + i + 1}</span>
               <span class="ta" title={t.path}><span class="ta1">{c.title}{#if t.missing}<em class="err"> not on disk</em>{:else if t.error}<em class="err"> could not read</em>{/if}</span><span class="ta2">{c.artist || "Unknown artist"}</span></span>
               <span class="t mh" title={t.path}>{c.title}{#if t.missing}<em class="err"> not on disk</em>{:else if t.error}<em class="err"> could not read</em>{/if}</span>
@@ -589,12 +655,19 @@
               <span class="mono key">{#if t.camelot}<i style:background={keyHue(t.camelot)}></i>{/if}{t.camelot ?? "-"}</span>
               <span class="mono num mh">{t.duration ? clock(t.duration) : "-"}</span>
               <span class="racts">
+                {#if adding}
+                  <button class="btn sm put" class:ghost={have.has(t.path)} aria-label={`${have.has(t.path) ? "Take out" : "Add"} ${t.title}`} onclick={() => addOrTakeOut(t.path)}>{#if have.has(t.path)}<CheckIcon size={13} weight="bold" /> Added{:else}<PlusIcon size={13} /> Add{/if}</button>
+                {:else}
                 {#if app.timeline && !t.missing}
                   <button class="btn sm ghost req" onclick={() => app.request(t.path)} title="Play after the next song"><MusicNotesPlusIcon size={14} /> Request</button>
                 {/if}
+                {#if !t.missing}
+                  <button class="iconbtn" title="Add to playlist" aria-label={`Add ${t.title} to a playlist`} aria-haspopup="dialog" onclick={(e) => openMenu([t.path], e)}><PlusIcon size={14} /></button>
+                {/if}
                 {#if cur}
-                  <button class="iconbtn" title={`Remove from ${cur.name}`} aria-label={`Remove ${t.title} from ${cur.name}`}
-                    onclick={() => { for (const p of app.subtree(cur.id)) app.removeFromPlaylist(p.id, [t.path]); }}><XIcon size={13} /></button>
+                  <button class="iconbtn" title={`Remove from ${cur.name} (the file stays)`} aria-label={`Remove ${t.title} from ${cur.name}`}
+                    onclick={() => app.takeOut(cur.id, [t.path])}><MinusCircleIcon size={15} /></button>
+                {/if}
                 {/if}
               </span>
             </div>
@@ -604,6 +677,8 @@
     {/if}
   </div>
 </section>
+
+{#if menu}{#key menu}<PlaylistMenu paths={menu.paths} from={menu.from} onclose={() => (menu = null)} />{/key}{/if}
 
 <style>
   /* A DJ browser: a full-height tree on the left, the track table filling the rest. */
@@ -667,7 +742,7 @@
   /* The table: dense rows, hairlines, numbers right-aligned in mono, the key with its colour. */
   .rows { position: relative; overflow: auto; border: 1px solid var(--line); border-radius: var(--radius); background: var(--panel); min-height: 0; }
   .space { position: relative; }
-  .row { display: grid; grid-template-columns: 16px 32px minmax(0, 1.4fr) minmax(0, 1fr) 120px 44px 52px 52px 112px; gap: 12px; align-items: center; padding: 0 12px; height: 32px; border-bottom: 1px solid color-mix(in oklab, var(--line) 70%, transparent); font-size: 13px; position: relative; }
+  .row { display: grid; grid-template-columns: 16px 32px minmax(0, 1.4fr) minmax(0, 1fr) 120px 44px 52px 52px 148px; gap: 12px; align-items: center; padding: 0 12px; height: 32px; border-bottom: 1px solid color-mix(in oklab, var(--line) 70%, transparent); font-size: 13px; position: relative; }
   .space .row { position: absolute; left: 0; right: 0; top: 0; }
   .space .row:hover { background: color-mix(in oklab, var(--raise) 70%, var(--panel)); }
   .row.head { position: sticky; top: 0; height: 30px; background: var(--raise); border-bottom: 1px solid var(--line); z-index: 1; }
@@ -689,6 +764,8 @@
   .gcell::placeholder { color: var(--muted); }
   .racts { display: flex; justify-content: end; align-items: center; gap: 2px; opacity: 0.85; }
   .err { color: var(--danger); font-style: normal; font-size: 12px; font-weight: 400; }
+  .put { min-width: 78px; }
+  .all { width: 20px; height: 20px; margin-left: -2px; }
   .skel span { height: 10px; border-radius: 3px; background: var(--well); }
   .skel { grid-template-columns: 1fr 80px 60px; }
   .empty { display: grid; align-content: center; justify-items: start; gap: 12px; padding: 40px; border: 1px dashed var(--line-hi); border-radius: var(--radius); }

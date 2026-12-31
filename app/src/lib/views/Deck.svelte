@@ -521,10 +521,10 @@
           {/if}
         {/if}
       </div>
-      <div class="card"><FxPad {beat} /></div>
+      <div class="card"><FxPad {beat} deck={fxDeck} desk={board.desk} /></div>
       <div class="card pads" class:away={showSounds}>
         <button class="swap-panel" onclick={() => (showSounds = true)}>Sounds</button>
-        <Launchpad {beat} deck={fxDeck} ai={aiPad} />
+        <Launchpad {beat} deck={fxDeck} ai={aiPad} desk={board.desk} />
       </div>
       <div class="card sounds" class:away={!showSounds}>
         <button class="swap-panel" onclick={() => (showSounds = false)}>Pads</button>

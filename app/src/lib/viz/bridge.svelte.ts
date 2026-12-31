@@ -8,6 +8,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { engine, onPosition } from "../engine";
 import { app } from "../state.svelte";
 import { onPhone, phone } from "../phone.svelte";
+import { midnightNow } from "./midnight.svelte";
 import { slim, type SlimTimeline, type VizSource } from "./signal";
 
 /** Shared between the viewer and the controls: is the visuals view filling the whole window. */
@@ -19,6 +20,8 @@ export const appSource: VizSource = {
   playing: () => app.playing,
   timeline: () => cachedSlim(),
   lite: () => app.lite,
+  prefs: () => app.settings,
+  midnight: midnightNow,
   bands: async () => {
     if (!onPhone || !phone.listening || !phone.lag) {
       delayed.length = 0;
@@ -95,14 +98,26 @@ export function popoutSource(): { source: VizSource; dispose: () => void } {
   } catch { /* no event bridge here */ }
   // The main window may still be starting: ask again until a plan has arrived.
   const ask = setInterval(() => { if (!answered) void emit("viz://hello").catch(() => {}); }, 2000);
-  const lite = () => { try { return JSON.parse(localStorage.getItem("mydj.settings") ?? "{}").visuals === "light"; } catch { return false; } };
+  // Settings are read when they change, not on every frame: the playlists in them can be long.
+  let prefs = { lite: false, confetti: true, strobe: false };
+  const readPrefs = () => {
+    try {
+      const s = JSON.parse(localStorage.getItem("mydj.settings") ?? "{}");
+      prefs = { lite: s.visuals === "light", confetti: s.confetti !== false, strobe: s.strobe === true };
+    } catch { /* keep the last ones */ }
+  };
+  const changed = (e: StorageEvent) => { if (e.key === "mydj.settings") readPrefs(); };
+  readPrefs();
+  window.addEventListener("storage", changed);
   const source: VizSource = {
     now: () => t + Math.min(0.5, (performance.now() - at) / 1000) * speed,
     // The audio core stops reporting while paused, so a gap in the reports means a pause.
     playing: () => performance.now() - lastEvent < 600,
     timeline: () => plan,
-    lite,
+    lite: () => prefs.lite,
+    prefs: () => prefs,
+    midnight: midnightNow,
     bands: () => engine.bands(),
   };
-  return { source, dispose: () => { clearInterval(ask); subs.forEach((p) => p.then((f) => f()).catch(() => {})); } };
+  return { source, dispose: () => { window.removeEventListener("storage", changed); clearInterval(ask); subs.forEach((p) => p.then((f) => f()).catch(() => {})); } };
 }

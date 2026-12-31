@@ -5,14 +5,17 @@
   import Library from "$lib/views/Library.svelte";
   import Settings from "$lib/views/Settings.svelte";
   import Addons from "$lib/views/Addons.svelte";
+  import { badges } from "$lib/addonPages.svelte";
   import Announce from "$lib/views/Announce.svelte";
   import MegaphoneIcon from "phosphor-svelte/lib/MegaphoneIcon";
   import Lights from "$lib/ui/Lights.svelte";
   import Visualizer from "$lib/ui/Visualizer.svelte";
-  import { appSource, startVizHost } from "$lib/viz/bridge.svelte";
+  import { appSource, startVizHost, vizUi } from "$lib/viz/bridge.svelte";
   import ApertureIcon from "phosphor-svelte/lib/ApertureIcon";
   import Celebrate from "$lib/ui/Celebrate.svelte";
   import { season, countdown, celebrating, startSeasonClock } from "$lib/season.svelte";
+  import MidnightShow from "$lib/ui/MidnightShow.svelte";
+  import { midnight, startMidnight, stopMidnight } from "$lib/viz/midnight.svelte";
   import ClipMaker from "$lib/ui/ClipMaker.svelte";
   import GetSongs from "$lib/ui/GetSongs.svelte";
   import AiSetup from "$lib/views/AiSetup.svelte";
@@ -60,9 +63,15 @@
     }
     await app.init();
     startSeasonClock();
+    if (!onPhone) startMidnight(app);
     // Phone mode on the PC: keep the link for phones open (it does nothing while turned off).
-    if ("__TAURI_INTERNALS__" in window && !onPhone && !import.meta.env.VITEST) { void host.start(); startVizHost(); }
+    if ("__TAURI_INTERNALS__" in window && !onPhone && !import.meta.env.VITEST) { void host.start(); startVizHost(); void badges.start(); }
   });
+
+  // Once opened, the Addons view stays: a half-written answer in an addon's page is not lost
+  // when the DJ looks at the decks.
+  let addonsSeen = $state(false);
+  $effect(() => { if (app.view === "addons") addonsSeen = true; });
 
   const NAV = [
     { id: "deck", label: "Decks", icon: VinylRecordIcon },
@@ -99,7 +108,9 @@
   const holiday = $derived(app.themeNow() === "holiday");
   const snowing = $derived(!onPhone && holiday && app.settings.snow && !app.lite && app.view !== "visuals" && !(app.view === "deck" && app.playing));
   const ny = $derived(holiday && app.settings.newYear ? countdown(season.now) : null);
-  const party = $derived(holiday && app.settings.newYear && celebrating(season.now));
+  // The midnight show brings its own confetti to the visuals; over the decks the banner does it.
+  const party = $derived(midnight.phase === "show" ? app.view !== "visuals" && Date.now() - midnight.at < 22_000 + 0 * season.now
+    : holiday && app.settings.newYear && celebrating(season.now) && midnight.phase === "off" && app.view !== "visuals");
 
   const deviceName = $derived(app.devices.find((d) => d.id === app.settings.device)?.name ?? "System default");
 </script>
@@ -118,6 +129,7 @@
         <button class="tab" class:on={app.view === n.id} onclick={() => (app.view = n.id)} aria-label={n.label} aria-current={app.view === n.id ? "page" : undefined}>
           <n.icon size={15} weight={app.view === n.id ? "fill" : "regular"} />
           <span>{n.label}</span>
+          {#if n.id === "addons" && badges.total}<b class="badge" aria-label="{badges.total} waiting">{badges.total}</b>{/if}
         </button>
       {/each}
     </nav>
@@ -134,6 +146,9 @@
     </div>
     <div class="right">
       {#if ny}<span class="ny" class:live={ny.live} title="New Year countdown"><span class:mono={ny.live}>{ny.text}</span>{#if ny.live}<span class="muted">{" "}to midnight</span>{/if}</span>{/if}
+      {#if midnight.armed && midnight.phase === "off"}
+        <button class="btn sm" onclick={stopMidnight} title="At 00:00, if a set is playing: a countdown, the sub drop and fireworks. Click to turn it off for tonight.">Stop midnight show</button>
+      {/if}
       {#if app.update}
         {#if app.updateStage === "ready"}
           <button class="btn sm upd" onclick={() => app.updateNow()} disabled={app.playing} title={app.playing ? "Updates when the music stops" : "Close, update and open again"}>Update to {app.update.version}</button>
@@ -161,14 +176,15 @@
     {:else if app.view === "library"}<Library />
     {:else if app.view === "visuals"}<Visualizer source={appSource} />
     {:else if app.view === "announce"}<Announce />
-    {:else if app.view === "settings"}<Settings />
-    {:else}<Addons />{/if}
+    {:else if app.view === "settings"}<Settings />{/if}
+    {#if addonsSeen}<div class="keep" hidden={app.view !== "addons"}><Addons /></div>{/if}
   </main>
 </div>
 {/if}
 {#if snowing}<div class="snow" aria-hidden="true"><i class="far"></i><i class="near"></i></div>{/if}
 {#if party}<Celebrate year={new Date(season.now).getFullYear()} still={onPhone ? app.settings.visuals === "light" : app.lite} />{/if}
 
+{#if !onPhone}<MidnightShow visuals={app.view === "visuals"} full={vizUi.immersive} onvisuals={() => (app.view = "visuals")} />{/if}
 {#if app.setupOpen}<AiSetup />{/if}
 {#if app.getSongs}<GetSongs />{/if}
 {#if app.clip}{#key app.clip}<ClipMaker want={app.clip} />{/key}{/if}
@@ -177,7 +193,7 @@
 
 <div class="toasts" class:phone={onPhone} aria-live="polite">
   {#each app.toasts as t (t.id)}
-    <div class="toast" class:error={t.kind === "error"}>{t.text}{#if t.count > 1}<span class="n"> x{t.count}</span>{/if}</div>
+    <div class="toast" class:error={t.kind === "error"}>{t.text}{#if t.count > 1}<span class="n"> x{t.count}</span>{/if}{#if t.undo}<button class="undo" onclick={() => { t.undo?.(); app.toasts = app.toasts.filter((x) => x.id !== t.id); }}>Undo</button>{/if}</div>
   {/each}
 </div>
 
@@ -209,6 +225,10 @@
   .tab.on::after { content: ""; position: absolute; left: 10px; right: 10px; bottom: -1px; height: 2px; border-radius: 2px 2px 0 0; background: var(--accent); }
   .tab.on :global(svg) { color: var(--accent); }
 
+  .badge { min-width: 18px; padding: 0 5px; border-radius: 9px; background: var(--accent); color: var(--accent-ink); font-size: 11px; font-weight: 700; line-height: 18px; text-align: center; }
+  .keep { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+  .keep[hidden] { display: none; }
+
   .ai { display: flex; align-items: center; gap: 12px; padding-left: 16px; border-left: 1px solid var(--line); margin: 8px 0; min-width: 0; }
   .aiswitch { display: inline-flex; align-items: center; gap: 8px; height: 28px; padding: 0 10px 0 6px; border: 1px solid var(--line-hi); background: var(--raise); border-radius: var(--radius-sm); font-size: 12px; font-weight: 600; color: var(--text); white-space: nowrap; }
   .aiswitch:hover { border-color: var(--muted); }
@@ -231,6 +251,7 @@
   .toasts.phone .toast { max-width: 100%; padding: 14px 18px; border: 0; border-radius: 14px; background: var(--text); color: var(--bg); font-size: 14px; }
   .toast { max-width: 380px; padding: 10px 14px; border-radius: var(--radius-sm); background: var(--raise); border: 1px solid var(--line-hi); box-shadow: 0 8px 24px #0008; font-size: 13px; animation: tin 180ms var(--ease-out); }
   .toast.error { border-color: color-mix(in oklab, var(--danger) 60%, var(--line)); }
+  .toast .undo { margin-left: 10px; padding: 0 2px; border: 0; background: none; font-weight: 600; text-decoration: underline; text-underline-offset: 3px; }
   .toast .n { color: var(--muted); font-variant-numeric: tabular-nums; }
   @keyframes tin { from { opacity: 0; transform: translateY(6px); } }
 

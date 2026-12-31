@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { rearmMidnight } from "../viz/midnight.svelte";
   import Creativity from "../ui/Creativity.svelte";
   import Equalizer from "../ui/Equalizer.svelte";
   import { isMac, KEY_STORE, OWN_VOICE } from "../platform";
@@ -303,6 +304,22 @@
         {:else if app.settings.visuals === "light"}Half-rate deck, no animated hands or live spectrum. For older or busy PCs.
         {:else}Everything moves, whatever the PC.{/if}
       </p>
+      {#if !onPhone}
+        <label class="switch">
+          <input type="checkbox" checked={app.settings.midnightShow} onchange={(e) => { app.settings.midnightShow = (e.currentTarget as HTMLInputElement).checked; app.save(); if (app.settings.midnightShow) rearmMidnight(); }} />
+          <span class="tg"></span><span>Midnight show on 31 December</span>
+        </label>
+        <p class="small muted">Only while a set plays. The last 60 seconds count down with a build and a riser, then at 00:00 the sub drop, a cheer and a minute of fireworks. It has a Stop button the whole time. The set itself does not move, so a song's own drop is not lined up with midnight.</p>
+        <label class="switch">
+          <input type="checkbox" checked={app.settings.confetti} onchange={(e) => { app.settings.confetti = (e.currentTarget as HTMLInputElement).checked; app.save(); }} />
+          <span class="tg"></span><span>Confetti on drops</span>
+        </label>
+        <label class="switch">
+          <input type="checkbox" checked={app.settings.strobe} onchange={(e) => { app.settings.strobe = (e.currentTarget as HTMLInputElement).checked; app.save(); }} />
+          <span class="tg"></span><span>Strobe on big drops</span>
+        </label>
+        <p class="small muted">Flashing light can trigger seizures in people with photosensitive epilepsy, so ask the room first. Never more than three flashes a second, and never with reduced motion.</p>
+      {/if}
     </div>
   </div>
 

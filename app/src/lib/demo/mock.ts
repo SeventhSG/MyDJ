@@ -133,7 +133,7 @@ export function installDemo() {
     // A made-up voice helper, so the Addons page has something to show in the demo.
     if (cmd === "addons_state") return {
       folder: "C:/Users/demo/AppData/Roaming/MyDJ/addons", port: 47800, listen: "", allow: [], bound: ["127.0.0.1:47800"], errors: [],
-      addons: [{ id: "voice-helper", name: "Voice helper", version: "1.2.0", description: "Ask for songs and skips by voice.", enabled: true, permissions: ["deck.read", "deck.control", "library.request"] }],
+      addons: [{ id: "voice-helper", name: "Voice helper", version: "1.2.0", description: "Ask for songs and skips by voice.", enabled: true, hasKey: true, program: false, page: false, running: false, badge: 0, permissions: ["deck.read", "deck.control", "library.request"] }],
       activity: [{ t: Date.now() / 1000 - 90, addon: "Voice helper", action: "deck.skip", ok: true }, { t: Date.now() / 1000 - 400, addon: "Voice helper", action: "library.request", ok: true }],
     };
     return null;

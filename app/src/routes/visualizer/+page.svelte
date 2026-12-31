@@ -6,6 +6,8 @@
   import Visualizer from "$lib/ui/Visualizer.svelte";
   import VisualDisplay from "$lib/ui/VisualDisplay.svelte";
   import { popoutSource } from "$lib/viz/bridge.svelte";
+  import MidnightShow from "$lib/ui/MidnightShow.svelte";
+  import { followMidnight } from "$lib/viz/midnight.svelte";
   import { applyTheme, seasonalTheme } from "$lib/themes";
 
   function theme() {
@@ -25,7 +27,8 @@
     const on = (e: StorageEvent) => { if (e.key === "mydj.settings") theme(); };
     window.addEventListener("storage", on);
     document.title = "MyDJ Visuals";
-    return () => { window.removeEventListener("storage", on); popout?.dispose(); };
+    const unfollow = channel ? undefined : followMidnight();
+    return () => { unfollow?.(); window.removeEventListener("storage", on); popout?.dispose(); };
   });
 </script>
 
@@ -33,6 +36,7 @@
   <VisualDisplay {channel} />
 {:else if popout}
   <div class="page"><Visualizer source={popout.source} popout /></div>
+  <MidnightShow visuals full />
 {/if}
 
 <style>

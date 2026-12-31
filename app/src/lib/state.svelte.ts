@@ -3,7 +3,7 @@
 import { engine, onAddonCall, addons, type AddonCall, onAi, onPlayerError, onPosition, type Device, type EngineSetup, type Timeline, type Track, type YtSong, remote, onRemoteChanged, onRemoteVolume } from "./engine";
 import { onPhone, phone } from "./phone.svelte";
 import { checkUpdate, type Update } from "./update";
-import { matchSongs, songId } from "./match";
+import { matchSongs, sameSong, songId } from "./match";
 import { BANDS, EQ_MAX, validGains } from "./eq";
 import { boardAt } from "./board";
 import { applyTheme, seasonalTheme } from "./themes";
@@ -46,6 +46,9 @@ type Settings = {
   snow: boolean;         // light snowfall over the app with the holiday theme
   lights: boolean;       // string lights along the top bar with the holiday theme
   newYear: boolean;      // the New Year countdown and the midnight moment with the holiday theme
+  midnightShow: boolean; // 31 December, while a set plays: the countdown and the show at 00:00
+  confetti: boolean;     // the visuals throw confetti on big drops
+  strobe: boolean;       // the visuals strobe on big drops, at most three flashes a second
 };
 
 /** A playlist is a folder in the library: it holds songs and other playlists. Its genre is
@@ -87,6 +90,9 @@ const DEFAULTS: Settings = {
   snow: true,
   lights: true,
   newYear: true,
+  midnightShow: true,
+  confetti: true,
+  strobe: false,
 };
 
 function load(): Settings {
@@ -111,7 +117,7 @@ function load(): Settings {
   }
 }
 
-export type Toast = { id: number; kind: "info" | "error"; text: string; count: number };
+export type Toast = { id: number; kind: "info" | "error"; text: string; count: number; undo?: () => void };
 
 export type FetchItem = {
   batch: string; i: number; query: string; folder?: string;
@@ -120,6 +126,13 @@ export type FetchItem = {
   song?: YtSong;   // picked from a playlist or a search, so it can be tried again
   blocked?: boolean;   // YouTube's bot check, or the sign-in that could not be read
 };
+
+/** Engine errors can carry file paths (and with them the Windows user name). Addons get a plain
+ *  sentence instead; the details stay in the engine log on this PC. */
+function plain(e: unknown): string {
+  const msg = (e instanceof Error ? e.message : String(e)).slice(0, 300);
+  return /[A-Za-z]:[\\/]|\\\\|\/Users\/|\/home\/|Traceback|File "/.test(msg) ? "MyDJ could not do that. The details are in its engine log." : msg;
+}
 
 export class App {
   view = $state<View>("deck");
@@ -407,10 +420,17 @@ export class App {
     this.savePlaylists(this.settings.playlists.map((p) => (p.id === id ? { ...p, ...patch, name: (patch.name ?? p.name).trim() || p.name } : p)));
   }
 
-  /** Delete a playlist and its sub-playlists. The songs stay in the library. */
-  deletePlaylist(id: string) {
-    const gone = new Set(this.subtree(id).map((p) => p.id));
+  /** Delete a playlist and its sub-playlists. The songs stay in the library. Returns the undo. */
+  deletePlaylist(id: string): () => void {
+    const was = this.subtree(id).map((p) => ({ ...p, songs: [...p.songs] }));
+    const gone = new Set(was.map((p) => p.id));
     this.savePlaylists(this.settings.playlists.filter((p) => !gone.has(p.id)));
+    return () => {
+      const now = new Set(this.settings.playlists.map((p) => p.id));
+      const back = was.filter((p) => !now.has(p.id));
+      const known = new Set([...now, ...back.map((p) => p.id)]);
+      this.savePlaylists([...this.settings.playlists, ...back.map((p) => (p.parent && !known.has(p.parent) ? { ...p, parent: null } : p))]);
+    };
   }
 
   /** Sets the engine saved to disk (for example the one playing when the app was closed)
@@ -556,6 +576,42 @@ export class App {
     this.savePlaylists(this.settings.playlists.map((p) => (p.id === id ? { ...p, songs: p.songs.filter((s) => !drop.has(s)) } : p)));
   }
 
+  /** Add songs to a playlist and say so, with an undo. */
+  putIn(id: string, paths: string[]) {
+    const p = this.playlist(id);
+    if (!p) return;
+    const has = new Set(p.songs);
+    const fresh = [...new Set(paths)].filter((x) => !has.has(x));
+    if (!fresh.length) return this.toast(`Already in ${p.name}`);
+    this.addToPlaylist(id, fresh);
+    this.toast(`Added ${fresh.length === 1 ? this.songName(fresh[0]) : `${fresh.length} songs`} to ${p.name}`, "info",
+      () => this.removeFromPlaylist(id, fresh));
+  }
+
+  /** Take songs out of a playlist (and, with deep, the playlists inside it), with an undo that
+   *  puts each back where it was. Only the list changes, never the file. */
+  takeOut(id: string, paths: string[], deep = true) {
+    const top = this.playlist(id);
+    if (!top) return;
+    const drop = new Set(paths);
+    const was = new Map((deep ? this.subtree(id) : [top]).filter((p) => p.songs.some((x) => drop.has(x)))
+      .map((p) => [p.id, [...p.songs]] as const));
+    if (!was.size) return;
+    const n = new Set([...was.values()].flat().filter((x) => drop.has(x)));
+    this.savePlaylists(this.settings.playlists.map((p) => (was.has(p.id) ? { ...p, songs: p.songs.filter((x) => !drop.has(x)) } : p)));
+    this.toast(`Took ${n.size === 1 ? this.songName([...n][0]) : `${n.size} songs`} out of ${top.name}. Still in your library.`, "info", () =>
+      this.savePlaylists(this.settings.playlists.map((p) => {
+        const old = was.get(p.id);
+        if (!old) return p;
+        const now = new Set(p.songs), before = new Set(old);
+        return { ...p, songs: [...old.filter((x) => now.has(x) || drop.has(x)), ...p.songs.filter((x) => !before.has(x))] };
+      })));
+  }
+
+  private songName(path: string): string {
+    return `"${this.tracks.find((t) => t.path === path)?.title ?? titleFromPath(path)}"`;
+  }
+
   setSongGenre(paths: string[], genre: string) {
     const next = { ...this.settings.songGenre };
     for (const p of paths) {
@@ -584,13 +640,20 @@ export class App {
       this.toast(String(e), "error");
       return;
     }
+    this.forgetSet();
+    this.toast("The decks are clear");
+  }
+
+  private forgetSet() {
+    this.autoStart = false;
+    this.playing = false;
     this.timeline = null;
     this.focus = "off";
     this.ready = [];
+    this.judged = {};
     this.adding = 0;
     this.t = 0;
     this.aiMode = false;
-    this.toast("The decks are clear");
   }
 
   private async rejoin() {
@@ -674,14 +737,15 @@ export class App {
     this.save();
   }
 
-  toast(text: string, kind: Toast["kind"] = "info") {
+  toast(text: string, kind: Toast["kind"] = "info", undo?: () => void) {
     // A repeated message joins the toast already showing it (with a count) instead of stacking,
     // and at most three show at once, so a burst of errors never covers the deck.
-    const same = this.toasts.find((t) => t.text === text && t.kind === kind);
+    // One with an undo stays on its own: it takes back exactly what it says.
+    const same = undo ? undefined : this.toasts.find((t) => t.text === text && t.kind === kind && !t.undo);
     const id = ++this.toastId;
     const rest = this.toasts.filter((t) => t !== same);
-    this.toasts = [...rest, { id, kind, text, count: (same?.count ?? 0) + 1 }].slice(-3);
-    setTimeout(() => (this.toasts = this.toasts.filter((t) => t.id !== id)), kind === "error" ? 7000 : 3500);
+    this.toasts = [...rest, { id, kind, text, count: (same?.count ?? 0) + 1, undo }].slice(-3);
+    setTimeout(() => (this.toasts = this.toasts.filter((t) => t.id !== id)), undo ? 10000 : kind === "error" ? 7000 : 3500);
   }
 
   private onSetup(s: EngineSetup) {
@@ -702,6 +766,9 @@ export class App {
       this.importSavedSets();
       // A restarted engine has forgotten which songs it still has to learn.
       if (this.lastScan && this.settings.folders.length) void this.rescan();
+    } else if (name === "cleared") {
+      this.intent++;
+      this.forgetSet();
     } else if (name === "judged" && typeof data?.index === "number") {
       this.judged = { ...this.judged, [data.index]: { score: data.score, grade: data.grade, verdict: data.verdict, notes: data.notes ?? [] } };
     } else if (name === "timeline" && data?.decks) {
@@ -779,13 +846,13 @@ export class App {
 
   /** Download songs (links or names, one per line). Each joins the library the moment it is
    *  there; with request on, each also goes into the running set after the next song. */
-  async download(text: string, opts: { songs?: YtSong[]; request?: boolean; playlist?: string | null; folder?: string; sub?: string } = {}) {
-    const batch = Math.random().toString(36).slice(2, 10);
+  async download(text: string, opts: { songs?: YtSong[]; request?: boolean; playlist?: string | null; folder?: string; sub?: string; batch?: string; strict?: boolean } = {}): Promise<string[]> {
+    const batch = opts.batch ?? Math.random().toString(36).slice(2, 10);
     const queries = text.split("\n").filter((l) => l.trim());
     const n = queries.length + (opts.songs?.length ?? 0);
     this.myBatches.set(batch, { request: !!opts.request, playlist: opts.playlist ?? null, n });
     try {
-      const { files, folder } = await engine.fetch(queries, opts.songs ?? [], opts.folder, opts.sub, batch);
+      const { files, folder } = await engine.fetch(queries, opts.songs ?? [], opts.folder, opts.sub, batch, opts.strict);
       const norm = (p: string) => p.replace(/[\/]+$/, "").replace(/\//g, "\\").toLowerCase();
       const f = norm(folder);
       const inside = this.settings.folders.some((d) => f === norm(d) || f.startsWith(norm(d) + "\\"));
@@ -794,9 +861,11 @@ export class App {
       const failed = this.fetches.filter((x) => x.batch === batch && x.status === "error").length;
       if (n > 3 && files.length) this.toast(`${files.length} of ${n} songs downloaded`);
       if (failed) this.toast(`${failed} song${failed === 1 ? "" : "s"} could not be downloaded. The list in Get songs says why.`, "error");
+      return files;
     } catch (e) {
       this.toast(`Download failed: ${e instanceof Error ? e.message : e}`, "error");
       this.fetches = this.fetches.map((x) => x.batch === batch && !["done", "error", "cancelled"].includes(x.status) ? { ...x, status: "error", error: String(e) } : x);
+      return [];
     }
   }
 
@@ -1062,6 +1131,48 @@ export class App {
     return true;
   }
 
+  // ---- songs that addons asked for. Only a video id comes in; the engine looks it up itself.
+  private addonJobs: { id: string; addon: string; video: string; batch: string; status: "getting" | "preparing" | "ready" | "failed" | "stopped"; title: string; error: string; song: string | null }[] = [];
+
+  private addonDownload(c: AddonCall, video: string) {
+    const live = (s: string) => s === "getting" || s === "preparing";
+    const same = this.addonJobs.find((j) => j.addon === c.addon && j.video === video && live(j.status));
+    if (same) return same;
+    if (this.addonJobs.filter((j) => j.addon === c.addon && live(j.status)).length >= 5) throw new Error("Five songs are on their way already. Wait for one of them");
+    const batch = "a" + Math.random().toString(36).slice(2, 10);
+    this.addonJobs = [{ id: batch, addon: c.addon, video, batch, status: "getting" as const, title: "", error: "", song: null }, ...this.addonJobs].slice(0, 100);
+    const job = this.addonJobs[0];
+    const run = async () => {
+      const files = await this.download("", { songs: [{ id: video, title: "", channel: "" }], batch, strict: true });
+      if (job.status === "stopped") return;
+      const it = this.fetches.find((x) => x.batch === batch);
+      job.title = it?.title || job.title;
+      if (!files.length) throw new Error(it?.error || "The song could not be downloaded");
+      job.status = "preparing";
+      // Learned already or in the queue for it: this waits for the answer and costs nothing twice.
+      const { tracks } = await engine.analyze(files.slice(0, 1));
+      if (!tracks.length || tracks[0].error) throw new Error("MyDJ could not analyse this song");
+      if ((job.status as string) === "stopped") return;
+      job.song = songId(files[0]);
+      job.status = "ready";
+    };
+    run().catch((e) => {
+      if (job.status === "stopped") return;
+      job.status = "failed";
+      job.error = plain(e);
+    });
+    this.toast(`${c.name} is getting a song from YouTube`);
+    return job;
+  }
+
+  private jobView(j: App["addonJobs"][number]) {
+    const it = this.fetches.find((x) => x.batch === j.batch);
+    return {
+      job: j.id, video: j.video, status: j.status, title: j.title || it?.title || "", song: j.song, error: j.error || null,
+      percent: j.status === "getting" ? Math.round(it?.percent ?? 0) : j.status === "failed" || j.status === "stopped" ? 0 : 100,
+    };
+  }
+
   // ---- addons. The Rust core has checked the addon's key and permission already.
 
   /** Songs in the library that match a spoken name, best first. */
@@ -1093,11 +1204,7 @@ export class App {
       const data = await this.addonAction(c);
       await addons.reply(c.id, true, data);
     } catch (e) {
-      // Engine errors can carry file paths (and with them the Windows user name). Addons get
-      // a plain sentence instead; the details stay in the engine log on this PC.
-      let msg = (e instanceof Error ? e.message : String(e)).slice(0, 300);
-      if (/[A-Za-z]:[\\/]|\\\\|\/Users\/|\/home\/|Traceback|File "/.test(msg)) msg = "MyDJ could not do that. The details are in its engine log.";
-      await addons.reply(c.id, false, msg).catch(() => {});
+      await addons.reply(c.id, false, plain(e)).catch(() => {});
     }
   }
 
@@ -1115,12 +1222,14 @@ export class App {
           mood: this.settings.mood,
           volume: Math.round(this.settings.volume * 100) / 100,
           now: now ? {
-            title: now.title, bpm: Math.round(now.bpm), key: now.key ?? null,
+            id: songId(now.path), title: now.title, bpm: Math.round(now.bpm), key: now.key ?? null,
             elapsed: Math.max(0, Math.round(this.t - now.start)),
             left: Math.max(0, Math.round(now.end - this.t)),
           } : null,
           upNext: now ? songs.slice(now.index + 1, now.index + 6).map((d) => d.title) : [],
           songsInSet: songs.length,
+          // Every song still to come, in order, so an addon can tell a guest how many are left.
+          queue: [...(now ? songs.slice(now.index + 1) : songs), ...(tl?.queue ?? [])].slice(0, 300).map((d) => ({ id: songId(d.path), title: d.title })),
           librarySize: this.tracks.length,
           preparing: this.preparing,
           progress: this.progress ? { task: this.progress.task, done: this.progress.i ?? null, of: this.progress.n ?? null, song: this.progress.title ?? null } : null,
@@ -1182,13 +1291,44 @@ export class App {
         return { results: this.findSongs(q, Math.min(Number(a.limit) || 5, 10)).map((f) => ({ id: songId(f.path), title: f.title })) };
       }
       case "request": {
-        const q = str(a.query, 120);
-        if (!q) throw new Error("Say which song");
-        const found = this.findSongs(q, 3);
+        const q = str(a.query, 120), id = str(a.id, 16);
+        if (!q && !id) throw new Error("Say which song");
+        // An id from search or library names one exact song; words go to the best match.
+        const exact = id && this.tracks.find((t) => songId(t.path) === id);
+        if (id && !exact) throw new Error("That song is not in the library any more");
+        const found = exact ? [{ path: exact.path, title: exact.title }] : this.findSongs(q, 3);
         if (!found.length) throw new Error(`No song matching "${q}" in the library`);
         const r = await this.requestSong(found[0].path);
         this.toast(`${c.name}: ${r.title} ${r.when}`);
-        return { title: r.title, when: r.when, after: r.after, others: found.slice(1).map((f) => f.title) };
+        return { id: songId(found[0].path), title: r.title, when: r.when, after: r.after, others: found.slice(1).map((f) => f.title) };
+      }
+      case "find-online": {
+        const q = str(a.query, 150), id = str(a.id, 20);
+        if (!q && !id) throw new Error("Say which song");
+        if (id && !/^[\w-]{11}$/.test(id)) throw new Error("That is not a YouTube video id");
+        const { results } = await engine.findOnline(id ? "" : q, id, Math.min(8, Math.max(1, Math.floor(Number(a.limit) || 4))));
+        const songs = this.tracks.map((t) => ({ path: t.path, title: t.title, file: titleFromPath(t.path), duration: t.duration }));
+        return { results: results.map((r) => {
+          const have = sameSong(songs, r);
+          return { ...r, library: have ? { id: songId(have.path), title: have.title } : null };
+        }) };
+      }
+      case "download": {
+        const id = str(a.id, 20);
+        if (!/^[\w-]{11}$/.test(id)) throw new Error("Give the id of one YouTube video");
+        if (!this.settings.nonCommercial) throw new Error("Downloads are off. Turn on personal use under Settings first");
+        return this.jobView(this.addonDownload(c, id));
+      }
+      case "downloads":
+        return { downloads: this.addonJobs.filter((j) => j.addon === c.addon).map((j) => this.jobView(j)) };
+      case "download-stop": {
+        const j = this.addonJobs.find((j) => j.addon === c.addon && j.id === str(a.job, 20));
+        if (!j) throw new Error("No such download");
+        if (j.status === "getting" || j.status === "preparing") {
+          if (j.status === "getting") await engine.fetchCancel(j.batch).catch(() => {});
+          j.status = "stopped";
+        }
+        return this.jobView(j);
       }
       case "skip":
       case "back": {

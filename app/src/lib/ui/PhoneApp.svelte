@@ -48,6 +48,7 @@
   import PauseIcon from "phosphor-svelte/lib/PauseIcon";
   import SkipForwardIcon from "phosphor-svelte/lib/SkipForwardIcon";
   import SparkleIcon from "phosphor-svelte/lib/SparkleIcon";
+  import EjectIcon from "phosphor-svelte/lib/EjectIcon";
 
   /** The PC is paired and its data is here. Saved decks work without it. */
   let { ready }: { ready: boolean } = $props();
@@ -85,6 +86,16 @@
   let napping = $state(false);
   let intro = $state(true);
   let lineEl = $state<HTMLElement>();
+
+  // Reset asks once, as on the PC: a second tap within 4 s clears the decks.
+  let armed = $state(false);
+  let armTimer: ReturnType<typeof setTimeout> | undefined;
+  function reset() {
+    clearTimeout(armTimer);
+    if (!armed) { armed = true; armTimer = setTimeout(() => (armed = false), 4000); return; }
+    armed = false;
+    void app.resetDecks();
+  }
 
   const player = $derived(offline.current ? offline : livePlayer);
   const song = $derived(deckAt(player.timeline, player.t));
@@ -166,6 +177,8 @@
               <button class="mchip" aria-pressed={app.aiMode} onclick={() => (app.aiMode = !app.aiMode)}>{#if app.aiMode}<CheckIcon size={18} weight="bold" />{/if}AI DJ</button>
               <i></i>
               {#each ENERGY as [v, name] (v)}<button class="mchip" aria-pressed={app.focus === v} onclick={() => void app.setFocus(v)}>{#if app.focus === v}<CheckIcon size={18} weight="bold" />{/if}{name}</button>{/each}
+              <i></i>
+              <button class="mchip" aria-pressed={armed} onclick={reset}><EjectIcon size={18} />{armed ? "Tap again to clear" : "Reset decks"}</button>
             </div>
           {/snippet}
         </PhoneDeck>

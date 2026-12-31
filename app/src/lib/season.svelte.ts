@@ -11,6 +11,9 @@ const offset = (() => {
   return Number.isFinite(t) ? t - Date.now() : 0;
 })();
 
+/** The time the season runs on: the computer's clock (plus the preview's pretend time). */
+export const clockNow = () => Date.now() + offset;
+
 export const season = $state({ now: Date.now() + offset });
 
 const CELEBRATE_MS = 22_000;   // how long the midnight moment stays up

@@ -5,10 +5,10 @@
   // FX in the player (slip mode: the set keeps running underneath).
   import { engine, type DeckPlan } from "../engine";
   import { app } from "../state.svelte";
-  import { timeToGrid } from "../board";
+  import { scratchLen, timeToGrid, type Desk } from "../board";
   import { fxSpeed } from "./FxPad.svelte";
 
-  let { beat, deck, ai = null }: { beat: number; deck: DeckPlan | null; ai?: string | null } = $props();
+  let { beat, deck, ai = null, desk }: { beat: number; deck: DeckPlan | null; ai?: string | null; desk: Desk } = $props();
 
   type Pad = { id: string; label: string; key: string; kind: "hold" | "tap"; tip: string };
   const PADS: Pad[] = [
@@ -24,8 +24,8 @@
     { id: "b2", label: "BUILD 2", key: "s", kind: "tap", tip: "A two-bar build into the bar line after next" },
     { id: "break", label: "BREAK", key: "d", kind: "tap", tip: "Muffle everything until the next bar line, then slam back" },
     { id: "tape", label: "TAPE", key: "f", kind: "hold", tip: "Hold: the set slows like a tape machine; let go to come back" },
-    { id: "baby", label: "BABY", key: "z", kind: "tap", tip: "Baby scratch on the last beat" },
-    { id: "chirp", label: "CHIRP", key: "x", kind: "tap", tip: "Chirp scratch on the last beat" },
+    { id: "baby", label: "BABY", key: "z", kind: "tap", tip: "Baby scratch, landing on the beat" },
+    { id: "chirp", label: "CHIRP", key: "x", kind: "tap", tip: "Chirp scratch, landing on the beat" },
     { id: "gate", label: "GATE", key: "c", kind: "hold", tip: "Hold: the master chops on eighth notes" },
     { id: "kill", label: "CLEAR", key: "v", kind: "tap", tip: "Every pad effect off" },
   ];
@@ -37,11 +37,20 @@
     if (ai === "FAKE DROP" || ai === "DRUM BREAK") return "break";
     if (ai === "DROP") return "kill";
     if (ai === "RUN IT BACK") return "tape";
-    if (ai === "BEAT ROLL") return "s4";
-    if (ai === "BEAT OUT" || ai === "BASS DOWN") return "down";
-    if (ai === "BASS UP") return "up";
+    if (ai === "BEAT ROLL") return desk.roll ? null : "s4";
+    if (ai === "BEAT OUT" || ai === "BASS DOWN") return desk.filter ? null : "down";
+    if (ai === "BASS UP") return desk.filter ? null : "up";
     return null;
   });
+  // Pads lit for the effects heard in the mix. Display only: none of this is ever sent.
+  const aiLit = $derived([
+    aiId,
+    desk.echo && "throw",
+    desk.roll && { 0.25: "s16", 0.5: "s8", 1: "s4", 2: "s2" }[desk.roll.beats],
+    desk.scratch && (desk.scratch.kind === "tape" ? "tape" : "baby"),
+    desk.filter > 0 ? "up" : desk.filter < 0 ? "down" : null,
+  ]);
+  const aiName = $derived((desk.filter && (ai === "BASS DOWN" || ai === "BASS UP") ? null : ai) ?? (desk.echo ? "ECHO" : desk.roll ? "ROLL" : desk.scratch ? (desk.scratch.kind === "tape" ? "TAPE STOP" : "SCRATCH") : desk.filter ? "FILTER" : null));
   const sentence = (x: string) => x.charAt(0) + x.slice(1).toLowerCase();
 
   let lit = $state<Record<string, boolean>>({});
@@ -120,8 +129,11 @@
       }
       case "tape": send({ speed: 0.75 }); break;
       case "baby": case "chirp":
-        send({ scratchStyle: p.id === "baby" ? 0 : 1, scratchBeat: b });
-        later(2 * b * 1000, () => off(p.id));
+        {
+          const len = scratchLen(deck, app.t, b, app.outputSpeed);
+          send({ scratchStyle: p.id === "baby" ? 0 : 1, scratchBeat: b, scratchLen: len });
+          later(len * 1000, () => off(p.id));
+        }
         break;
       case "gate": {
         let on = true;
@@ -168,11 +180,11 @@
 <div class="lp">
   <div class="head">
     <span class="label">Pads</span>
-    <span class="ai" class:on={!!ai} data-ctl="pads">{ai ? `AI: ${sentence(ai)}` : "Keys 1-4, Q-R, A-F, Z-V"}</span>
+    <span class="ai" class:on={!!aiName} data-ctl="pads">{aiName ? `AI: ${sentence(aiName)}` : "Keys 1-4, Q-R, A-F, Z-V"}</span>
   </div>
   <div class="grid">
     {#each PADS as p (p.id)}
-      <button class="pad mono" class:on={lit[p.id]} class:aion={aiId === p.id} data-ctl={aiId === p.id ? "ai-pad" : undefined} class:hold={p.kind === "hold"} title={`${p.tip} (${p.key.toUpperCase()})`}
+      <button class="pad mono" class:on={lit[p.id]} class:aion={aiLit.includes(p.id)} data-ctl={aiId === p.id ? "ai-pad" : `pad-${p.id}`} class:hold={p.kind === "hold"} title={`${p.tip} (${p.key.toUpperCase()})`}
         onpointerdown={(e) => { (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId); down(p); }}
         onpointerup={() => up(p)} onpointercancel={() => up(p)}>
         <span>{p.label}</span><i>{p.key.toUpperCase()}</i>
@@ -195,7 +207,7 @@
     display: grid; place-items: center; padding: 0 4px;
   }
   .pad.hold { box-shadow: inset 0 -2px 0 var(--line-hi); }
-  .pad.aion { border-color: color-mix(in oklab, var(--accent) 60%, var(--line)); color: var(--text); }
+  .pad.aion { border-color: var(--accent); background: color-mix(in oklab, var(--accent) 38%, var(--raise)); color: var(--text); }
   .pad i { position: absolute; right: 3px; top: 2px; font-style: normal; font-size: 7px; opacity: 0.45; }
   .pad:hover { border-color: var(--line-hi); color: var(--text); }
   .pad.on { background: var(--accent); color: var(--accent-ink); border-color: transparent; }

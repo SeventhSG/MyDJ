@@ -58,10 +58,12 @@ a singer mid-word.
   every song, 15 to 35 seconds each.
 - **Real DJ moves, not crossfades.** Lyric loops scratched into the next drop, rolls, mashups, a
   vocal over the next beat, drums first intros, acapella drops, bass swaps, builds, a back and
-  forth trade, and a beat juggle. The showy ones only go to pairs that truly sync. Soft songs only
+  forth trade, and a beat juggle. The showy ones only go to pairs that truly sync. Two songs that do
+  not can get a Filter Echo: three echoes, a moment of silence, then the next song hits. Soft songs only
   get the gentle moves.
 - **Tuned by ear.** The song order and the moves were picked in blind listening tests: loops that
   run on, drums that do not line up and landings on nothing special now cost a transition its place.
+  A small model fitted on 230 listening votes has a say in every move.
 - **Vocal aware.** It separates the voice from the beat, so the next singer comes in at the start
   of a line and never on top of the last one.
 - **Matches tempo, key and genre.** Every pair is graded on tempo and on the Camelot wheel. Genres
@@ -84,7 +86,7 @@ a singer mid-word.
   </tr>
   <tr>
     <td valign="top"><b>Get songs.</b> Paste a YouTube or YouTube Music playlist, tick the songs you want, choose the folder. Songs you already have are left out.</td>
-    <td valign="top"><b>Visuals.</b> Scenes that move with the beat, full screen or in a second window for the TV.</td>
+    <td valign="top"><b>Visuals.</b> Scenes that move with the beat, with confetti on the big drops, full screen or in a second window for the TV.</td>
   </tr>
   <tr>
     <td width="50%"><img src="docs/images/equalizer.webp" alt="The equalizer in Settings: six bands and presets"></td>
@@ -98,6 +100,8 @@ a singer mid-word.
 
 - **Live controls.** Requests slot in after the next song. Filter, echo, rolls, scratches, builds,
   a soundboard and a speed control that slows the whole mix down.
+- **Midnight show.** On 31 December, while a set plays, the last minute counts down and 00:00 brings
+  the sub drop, a cheer and fireworks. One button stops it.
 - **Announcements.** Type it and MyDJ says it over the music, now or at a set time.
 - **Your own sounds, in key.** Drop a pack of keyed risers and booms (one file per root note,
   the note at the end of the name, like `Riser C.wav` or `Boom F#_Gb.wav`) into
@@ -110,7 +114,7 @@ a singer mid-word.
 - **Light on older PCs.** The engine idles at about 150 MB and only loads its AI models while it
   learns a song.
 - **Addons.** A helper such as a voice assistant can run the deck. Off until you turn one on, each
-  with its own key and only the permissions it asked for. See [docs/ADDONS.md](docs/ADDONS.md).
+  with its own key and only the permissions it asked for. An addon can bring its own page inside MyDJ. See [docs/ADDONS.md](docs/ADDONS.md).
 
 ## MyDJ on your phone
 

@@ -1,4 +1,6 @@
 // Shared song palette and motion, followed by feedback and a dithered screen pass.
+import { FIREWORKS, LIGHTS, PARTY_HEAD, TIDE, TUNNEL } from "./party";
+
 export const VERT = `#version 300 es
 void main() {
   vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2));
@@ -17,6 +19,7 @@ uniform vec3 uC1, uC2, uC3, uC4, uC5;
 uniform vec2 uDriftOffset;
 out vec4 o;
 const float TAU = 6.28318530718;
+${PARTY_HEAD}
 // Delayed spring travelling along the material. The camera stays fixed.
 float swell(float distanceFromKick) {
   float age = max(0.0, uHitAge - 0.14 * distanceFromKick);
@@ -97,6 +100,10 @@ void main() {
     y = mix(y, braid, 0.86 * uWeave);
     float wave = swell(x + 0.26 * k);
     y += wave * (0.17 * (k - 0.5) + 0.082 * sin(loom + k * 4.0));
+    // Each kick leaves the middle and runs out along the ribbons, spreading them as it passes.
+    float gone = 0.07 + 0.72 * x + 0.05 * k;
+    float kick = 0.2 * (trail(gone - 0.06) + trail(gone + 0.06)) + 0.3 * (trail(gone - 0.025) + trail(gone + 0.025));
+    y += kick * uWave * (0.115 * (k - 0.42) + 0.030 * sin(fi * 2.4 + loom)) * (1.0 - 0.45 * x);
     float w = uThick * (0.052 + 0.034 * cos(arc - fold) + 0.018 * react);
     float d = uv.y - y;
     float edge = abs(d);
@@ -106,7 +113,7 @@ void main() {
     float thread = (1.0 - smoothstep(0.0, 0.24, abs(fract(threads) - 0.5)))
       * (1.0 - smoothstep(0.12, 0.52, fwidth(threads))) * exp(-abs(d) / w);
     vec3 c = tone(k + 0.106 * sin(arc + t * 0.12), 1.0);
-    float sheen = 0.57 + 0.25 * cos(fold) + 0.18 * react + 0.24 * abs(wave);
+    float sheen = 0.57 + 0.25 * cos(fold) + 0.18 * react + 0.24 * abs(wave) + 0.42 * kick + 0.3 * uDrop;
     col *= 1.0 - 0.23 * weight * silk;
     col += weight * sheen * (c * (0.43 * silk + 0.16 * thread)
       + mix(c, uC3, 0.24) * uGlow * (0.4 * rim + 0.28 * exp(-edge * 135.0)) * (0.84 + 0.16 * uBeat));
@@ -159,6 +166,11 @@ void main() {
   col += mix(tone(0.3, 1.0), vec3(1.0), 0.5) * exp(-abs(r - (r0 - 0.012)) / max(aa, 0.0035)) * (0.62 + 0.25 * uBeat) * uGlow;
   // Echo ring and the shock leaving on the beat.
   col += tone(0.5, 1.0) * exp(-abs(r - (0.39 + form * 0.75 + 0.02 * uMid)) * 110.0) * 0.11;
+  for (int i = 0; i < 3; i++) {
+    float fi = float(i), out_ = 0.44 + 0.095 * fi, kick = trail(0.10 + 0.13 * fi + 0.10 * abs(sin(angle * 2.0 + fi)));
+    float dd = abs(r - out_ - 0.050 * kick * (0.6 + 0.4 * cos((4.0 + 2.0 * fi) * angle + uTime * 0.4)) - 0.05 * uDrop);
+    col += tone(0.35 + 0.28 * fi, 1.0) * (0.05 + 0.95 * kick * kick + 0.5 * uDrop) * uGlow * (0.55 * (1.0 - smoothstep(0.0, max(2.0 * aa, 0.0022), dd)) + 0.20 * exp(-dd * 70.0)) * (1.0 - 0.2 * fi);
+  }
   float sr = r0 + 0.03 + 0.33 * uPhase;
   col += tone(0.6, 1.0) * exp(-abs(r - sr) * 90.0) * (1.0 - uPhase) * (1.0 - uPhase) * 0.34 * uBeat;
   // A far ring of dots turning slowly the other way.
@@ -186,7 +198,7 @@ void main() {
     float react = band(0.05 + k * 0.5);
     float x = uv.x * asp * (1.1 + 0.2 * fi) + 0.4 * uSeed;
     float wob = fbm(vec2(x * 0.8 + t * 0.07 * (1.0 + fi * 0.3), fi * 5.0 + t * 0.05));
-    float top = 0.38 + 0.11 * fi + (wob - 0.5) * 0.55 + 0.085 * react + 0.012 * uBeat
+    float top = 0.38 + 0.11 * fi + (wob - 0.5) * 0.55 + 0.085 * react + 0.012 * uBeat + 0.11 * trail(0.04 + abs(uv.x - 0.5) * 1.1 + 0.1 * k)
       + 0.094 * swell(abs(uv.x - 0.5) * 1.6 + k * 0.23);
     float curtain = exp(-abs(uv.y - top) * 4.3) * smoothstep(0.0, 0.15, uv.y);
     float bend = x + uWeave * (uv.y - top) * sin(3.0 * x + t * 0.24 + fi) * 0.38;
@@ -295,6 +307,10 @@ export const SCENES = [
   { id: "aurora", name: "Aurora", src: HEAD + AURORA },
   { id: "spectrum", name: "Spectrum", src: HEAD + SPECTRUM },
   { id: "orbit", name: "Orbit", src: HEAD + ORBIT },
+  { id: "tide", name: "Tide", src: HEAD + TIDE },
+  { id: "lights", name: "Lights", src: HEAD + LIGHTS },
+  { id: "tunnel", name: "Tunnel", src: HEAD + TUNNEL },
+  { id: "fireworks", name: "Fireworks", src: HEAD + FIREWORKS },
 ] as const;
 
 /** The transition effects. The previous finished frame comes back in slightly enlarged and faded
@@ -305,7 +321,7 @@ precision highp float;
 uniform sampler2D uScene, uPrev;
 uniform vec2 uRes;
 uniform float uTime, uAber, uBlur, uJit, uTrail, uZoom, uDesat, uFirst, uHold;
-uniform float uMove, uVariation, uProgress, uEnvelope;
+uniform float uMove, uVariation, uProgress, uEnvelope, uDropAge, uDropPower;
 uniform vec3 uLight;
 out vec4 o;
 float h11(float n) { return fract(sin(n * 127.1) * 43758.5453); }
@@ -374,6 +390,16 @@ void main() {
     }
     c = p / aspect;
     light *= e;
+  }
+  if (uDropPower > 0.0) {
+    // The drop: a pressure wave bends the picture on its way out, with light bursting behind it.
+    vec2 aspect = vec2(uRes.x / uRes.y, 1.0), p = c * aspect;
+    float r = length(p), front = r - 1.35 * (1.0 - exp(-1.9 * uDropAge)), e = uDropPower * exp(-2.3 * uDropAge);
+    float ring = exp(-9.0 * abs(front));
+    c = p * (1.0 - 0.15 * e * ring * clamp(front * 16.0, -1.0, 1.0)) / aspect;
+    float ray = pow(0.5 + 0.5 * sin(atan(p.y, p.x) * 14.0 + 5.0 * h11(floor(uDropPower * 97.0))), 5.0)
+      + pow(0.5 + 0.5 * sin(atan(p.y, p.x) * 23.0 - 1.4 * uDropAge), 9.0);
+    light += e * (0.34 * exp(-60.0 * abs(front)) + 0.12 * ring + 0.20 * ray * exp(-1.8 * r) * smoothstep(0.0, 0.12, r));
   }
   vec2 u = 0.5 + c * (1.0 - uZoom);
   vec3 col;

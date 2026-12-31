@@ -1,6 +1,6 @@
 // Thin typed layer over the Rust core: engine calls, playback, devices, and events.
 
-import { invoke } from "@tauri-apps/api/core";
+import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
 export type EnergyPoint = [position: number, energy: number];
@@ -35,7 +35,7 @@ export type DeckPlan = {
   musical_key?: string;
   end: number;
   env: Env;
-  loops: [number, number][];
+  loops: [start: number, end: number, passes?: number[], highpass?: [number, number][]][];
   scratches: [number, number, string][];
   remix?: [number, string, number, string][];   // the AI's remix moments: [hit time, kind, build start, build style]
   echo: number | null;
@@ -85,6 +85,8 @@ export type EngineSetup = {
 export type AddonInfo = {
   id: string; name: string; version: string; description: string;
   permissions: string[]; enabled: boolean; hasKey: boolean;
+  /** It brings a program and a page of its own; `running` and `badge` are the program's. */
+  program: boolean; page: boolean; running: boolean; badge: number;
 };
 export type AddonsState = {
   folder: string; port: number; addons: AddonInfo[]; listen: string; allow: string[];
@@ -105,7 +107,19 @@ export const addons = {
   key: (id: string, fresh = false) => invoke<string>("addon_key", { id, fresh }),
   network: (listen: string, allow: string[]) => invoke<void>("addons_network", { listen, allow }),
   reply: (id: number, ok: boolean, data: unknown) => invoke<void>("addon_reply", { id, ok, data }),
+  /** From an addon's page to its own program. */
+  send: (id: string, data: unknown) => invoke<void>("addon_page_send", { id, data }),
+  pageUrl: (id: string) => convertFileSrc(id, "mydj-addon"),
 };
+
+/** From an addon's program to its own page. */
+export function onAddonPage(cb: (id: string, data: unknown) => void): Promise<UnlistenFn> {
+  return listen<{ id: string; data: unknown }>("addon://page", (e) => cb(e.payload.id, e.payload.data));
+}
+
+export function onAddonBadge(cb: (id: string, badge: number) => void): Promise<UnlistenFn> {
+  return listen<{ id: string; badge: number }>("addon://badge", (e) => cb(e.payload.id, e.payload.badge));
+}
 
 export function onAddonCall(cb: (c: AddonCall) => void): Promise<UnlistenFn> {
   return listen<AddonCall>("addon://call", (e) => cb(e.payload));
@@ -147,14 +161,16 @@ export const engine = {
   // Dev builds only: a comment on one transition, and how many are noted towards a fine tune.
   note: (index: number, text: string) => ai<Noted>("move.note", { index, text }),
   noted: () => ai<Noted>("move.noted"),
-  fx: (o: { filter?: number; echo?: boolean; echoS?: number; rollS?: number; scratchBeat?: number; scratchStyle?: number; speed?: number; eq?: [number, number, number] }) =>
-    invoke<void>("fx_set", { filter: o.filter, echo: o.echo, echoS: o.echoS, rollS: o.rollS, scratchBeat: o.scratchBeat, scratchStyle: o.scratchStyle, speed: o.speed, eq: o.eq }),
+  fx: (o: { filter?: number; echo?: boolean; echoS?: number; rollS?: number; scratchBeat?: number; scratchStyle?: number; scratchLen?: number; speed?: number; eq?: [number, number, number] }) =>
+    invoke<void>("fx_set", { filter: o.filter, echo: o.echo, echoS: o.echoS, rollS: o.rollS, scratchBeat: o.scratchBeat, scratchStyle: o.scratchStyle, scratchLen: o.scratchLen, speed: o.speed, eq: o.eq }),
   searchYouTube: (query: string, n = 6) => ai<{ results: YtResult[] }>("youtube.search", { query, n }),
   listYouTube: (url: string) => ai<YtList>("youtube.list", { url }),
+  /** For addons: the best matches for a typed song, or the one video with this id. */
+  findOnline: (query: string, id: string, n: number) => ai<{ results: { id: string; title: string; channel: string; duration: number }[] }>("youtube.find", { query, id, n }),
   youTubeSignIn: (change: { browser?: string; file?: string; off?: boolean } = {}) => ai<YtSignIn>("youtube.signin", { ...change }),
   searchSoundCloud: (query: string) => ai<{ results: ScResult[] }>("soundcloud.search", { query }),
-  fetch: (queries: string[], songs: YtSong[], to?: string, sub?: string, batch?: string) =>
-    ai<{ files: string[]; folder: string }>("fetch", { queries, songs, to, sub, batch }),
+  fetch: (queries: string[], songs: YtSong[], to?: string, sub?: string, batch?: string, strict?: boolean) =>
+    ai<{ files: string[]; folder: string }>("fetch", { queries, songs, to, sub, batch, strict }),
   fetchCancel: (batch: string, i?: number) => ai<unknown>("fetch.cancel", { batch, i }),
   playFrom: (t: number, scratch?: boolean) => invoke<void>("play_from", { t, scratch }),
   fine: (want: { index: number; key: string }[]) => ai<{ fine: Record<string, number[][]> }>("set.fine", { want }),

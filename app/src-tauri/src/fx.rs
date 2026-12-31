@@ -7,8 +7,7 @@
 //!   filter   one knob: below the middle a low-pass closes down, above it a high-pass opens up
 //!   echo     beat-synced delay; switching it off lets the tail ring out instead of cutting it
 //!   roll     repeats the last stretch of audio (a fraction of a beat to a bar) while held
-//!   scratch  a hand scratch on the last beat: baby strokes, then chirps, with the record's tone
-//!            following its speed (slow movement sounds duller and quieter, like vinyl)
+//!   scratch  the sharpest sound of the last beats scratched in time over the music (scratch.rs)
 //!   eq       three bands like a DJ isolator (low, mid, high): 0 kills a band, 1 leaves it, up
 //!            to 1.5 lifts it. The bands are split and summed back, so all at 1 is the dry signal
 //!   speed    the whole set's speed, pitch and tempo together like a turntable; the player
@@ -18,6 +17,8 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
+use crate::scratch::Scratch;
+
 /// Settings the app writes and the callback reads (f32 values stored as bits).
 pub struct FxControls {
     pub filter: AtomicU32,     // -1..1, 0 = off
@@ -26,6 +27,7 @@ pub struct FxControls {
     pub roll_s: AtomicU32,     // 0 = off, else the looped length in seconds
     pub scratch_beat: AtomicU32, // > 0: start a scratch with this beat length (seconds); the callback clears it
     pub scratch_style: AtomicU32, // 0 baby, 1 chirp
+    pub scratch_len: AtomicU32, // seconds to the beat it should land on, 0 = two beats
     pub speed: AtomicU32,      // target playback speed, 1 = as rendered
     pub eq: [AtomicU32; 3],    // low, mid, high band levels: 0 kill, 1 flat, 1.5 most boost
     pub reset: AtomicBool,
@@ -40,6 +42,7 @@ impl FxControls {
             roll_s: AtomicU32::new(0f32.to_bits()),
             scratch_beat: AtomicU32::new(0f32.to_bits()),
             scratch_style: AtomicU32::new(0),
+            scratch_len: AtomicU32::new(0f32.to_bits()),
             speed: AtomicU32::new(1f32.to_bits()),
             eq: [AtomicU32::new(1f32.to_bits()), AtomicU32::new(1f32.to_bits()), AtomicU32::new(1f32.to_bits())],
             reset: AtomicBool::new(false),
@@ -52,7 +55,7 @@ fn load(a: &AtomicU32) -> f32 {
 }
 
 #[derive(Clone, Copy, Default)]
-struct Biquad {
+pub(crate) struct Biquad {
     b0: f32,
     b1: f32,
     b2: f32,
@@ -67,7 +70,12 @@ impl Biquad {
         self.set_q(rate, fc, high, 0.85);
     }
 
-    fn set_q(&mut self, rate: f32, fc: f32, high: bool, q: f32) {
+    pub(crate) fn clear(&mut self) {
+        self.z1 = [0.0; 2];
+        self.z2 = [0.0; 2];
+    }
+
+    pub(crate) fn set_q(&mut self, rate: f32, fc: f32, high: bool, q: f32) {
         let w = std::f32::consts::TAU * (fc / rate).min(0.45);
         let (s, c) = w.sin_cos();
         let alpha = s / (2.0 * q);
@@ -85,7 +93,7 @@ impl Biquad {
     }
 
     #[inline]
-    fn run(&mut self, ch: usize, x: f32) -> f32 {
+    pub(crate) fn run(&mut self, ch: usize, x: f32) -> f32 {
         let y = self.b0 * x + self.z1[ch];
         self.z1[ch] = self.b1 * x - self.a1 * y + self.z2[ch];
         self.z2[ch] = self.b2 * x - self.a2 * y;
@@ -191,18 +199,12 @@ pub struct Fx {
     // history of the dry master, for rolls and scratches
     hist: Vec<f32>,
     hpos: usize,
-    // roll / scratch source, copied out of the history when one starts
+    // roll source, copied out of the history when one starts
     grab: Vec<f32>,
-    grab_len: usize,
     roll_len: usize,
     roll_k: usize,
     roll_gain: f32,
-    // scratch
-    scr_n: usize,
-    scr_k: usize,
-    scr_beat: f32,
-    scr_style: u32,
-    scr_lp: [f32; 4],
+    scratch: Scratch,
     // echo
     dly: Vec<f32>,
     dpos: usize,
@@ -272,15 +274,10 @@ impl Fx {
             hist: vec![0.0; r * 4 * 2],
             hpos: 0,
             grab: vec![0.0; r * 3 * 2],
-            grab_len: 0,
             roll_len: 0,
             roll_k: 0,
             roll_gain: 0.0,
-            scr_n: 0,
-            scr_k: 0,
-            scr_beat: 0.5,
-            scr_style: 0,
-            scr_lp: [0.0; 4],
+            scratch: Scratch::new(rate),
             dly: vec![0.0; r * 3 * 2],
             dpos: 0,
             echo_wet: 0.0,
@@ -295,7 +292,7 @@ impl Fx {
     fn clear(&mut self) {
         self.roll_len = 0;
         self.roll_gain = 0.0;
-        self.scr_n = 0;
+        self.scratch.stop();
         self.dly.iter_mut().for_each(|x| *x = 0.0);
         self.echo_wet = 0.0;
         self.filt.z1 = [0.0; 2];
@@ -314,20 +311,7 @@ impl Fx {
             self.grab[2 * k] = self.hist[2 * j];
             self.grab[2 * k + 1] = self.hist[2 * j + 1];
         }
-        self.grab_len = n;
         n
-    }
-
-    #[inline]
-    fn grab_at(&self, pos: f32, ch: usize) -> f32 {
-        // Linear read with wrap inside the grabbed stretch.
-        let n = self.grab_len.max(1);
-        let p = pos.rem_euclid(n as f32);
-        let i = p.floor() as usize;
-        let f = p - i as f32;
-        let a = self.grab[2 * (i % n) + ch];
-        let b = self.grab[2 * ((i + 1) % n) + ch];
-        a + (b - a) * f
     }
 
     /// Process interleaved stereo frames in place. `speed` is the set's playback speed right
@@ -345,15 +329,18 @@ impl Fx {
         let sb = load(&ctl.scratch_beat);
         if sb > 0.0 {
             ctl.scratch_beat.store(0f32.to_bits(), Ordering::Relaxed);
-            self.scr_beat = sb.clamp(0.25, 1.2);
-            self.scr_style = ctl.scratch_style.load(Ordering::Relaxed);
-            // The record holds the last beat: strokes go over it for two beats.
-            self.take((self.scr_beat * rate) as usize);
-            self.scr_n = (2.0 * self.scr_beat * rate) as usize;
-            self.scr_k = 0;
+            let beat = sb.clamp(0.25, 1.2);
+            let len = load(&ctl.scratch_len);
+            let dur = if len > 0.0 { len.clamp(beat, 3.0 * beat) } else { 2.0 * beat };
+            // The record is pressed from the last two beats or so (long enough to hold a stroke).
+            let hn = self.hist.len() / 2;
+            let back = ((2.0 * beat).max(0.9) * rate) as usize;
+            let (hist, from) = (&self.hist, self.hpos + hn - back);
+            let style = ctl.scratch_style.load(Ordering::Relaxed);
+            self.scratch.start(back, |i, ch| hist[2 * ((from + i) % hn) + ch], dur, beat, style);
             self.roll_len = 0;
         }
-        if roll_s > 0.0 && self.roll_len == 0 && self.scr_n == 0 {
+        if roll_s > 0.0 && self.roll_len == 0 && !self.scratch.active() {
             self.roll_len = self.take((roll_s * rate) as usize);
             self.roll_k = 0;
         } else if roll_s <= 0.0 && self.roll_len > 0 && self.roll_gain <= 0.0 {
@@ -410,42 +397,11 @@ impl Fx {
             }
 
             // ---- scratch (slip)
-            if self.scr_n > 0 && self.scr_k < self.scr_n {
-                let t = self.scr_k as f32 / rate;
-                let beat = self.scr_beat;
-                // one stroke per beat for the first beat, two per beat after
-                let (period, t0) = if t < beat { (beat, 0.0) } else { (beat / 2.0, beat) };
-                let u = ((t - t0) / period).fract();
-                let depth = 0.22 * beat.min(0.5) * rate; // samples of record travel
-                let fw = u < 0.45;
-                let x = if fw { 0.5 * (1.0 - (std::f32::consts::PI * u / 0.45).cos()) } else { 0.5 * (1.0 + (std::f32::consts::PI * (u - 0.45) / 0.55).cos()) };
-                let dxdu = if fw { 0.5 * std::f32::consts::PI / 0.45 * (std::f32::consts::PI * u / 0.45).sin() } else { -0.5 * std::f32::consts::PI / 0.55 * (std::f32::consts::PI * (u - 0.45) / 0.55).sin() };
-                let speed = (dxdu * depth / (period * rate)).abs();
-                let pos = x * depth;
-                let mut gate = 1.0f32;
-                if self.scr_style == 1 {
-                    gate = ((0.42 - u) / 0.03).clamp(0.0, 1.0) * (u / 0.02).clamp(0.0, 1.0);
-                }
-                let fc = (16000.0 * speed).clamp(120.0, 18000.0);
-                let a = 1.0 - (-std::f32::consts::TAU * fc / rate).exp();
-                let lvl = if speed < 1.0 { speed.powf(0.6) } else { 1.0 };
-                let mut out = [0.0f32; 2];
-                for ch in 0..2 {
-                    let s0 = self.grab_at(pos, ch);
-                    self.scr_lp[ch] += a * (s0 - self.scr_lp[ch]);
-                    self.scr_lp[ch + 2] += a * (self.scr_lp[ch] - self.scr_lp[ch + 2]);
-                    out[ch] = self.scr_lp[ch + 2] * lvl * gate;
-                }
-                // in and out over 4 ms
-                let e = (0.004 * rate) as usize;
-                let w = if self.scr_k < e { self.scr_k as f32 / e as f32 } else if self.scr_n - self.scr_k < e { (self.scr_n - self.scr_k) as f32 / e as f32 } else { 1.0 };
-                // the live set ducks under the scratch, as if the fader were on the scratch deck
-                l = l * (1.0 - 0.85 * w) + out[0] * w;
-                r = r * (1.0 - 0.85 * w) + out[1] * w;
-                self.scr_k += 1;
-                if self.scr_k >= self.scr_n {
-                    self.scr_n = 0;
-                }
+            if self.scratch.active() {
+                // over the beat, which steps back a little under it
+                let (s, w) = self.scratch.next();
+                l = l * (1.0 - 0.5 * w) + s[0];
+                r = r * (1.0 - 0.5 * w) + s[1];
             }
 
             // ---- filter (crossfaded in and out around the middle of the knob)
