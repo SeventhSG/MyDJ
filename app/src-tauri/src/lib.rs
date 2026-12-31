@@ -1,9 +1,11 @@
+mod addon_programs;
 mod addons;
 mod eq;
 mod fx;
 mod platform;
 mod player;
 mod remote;
+mod scratch;
 mod setup;
 mod spectrum;
 mod sidecar;
@@ -36,7 +38,7 @@ const AI_COMMANDS: &[&str] = &[
     "set.clear",
     "engine.reload",
     "fetch", "fetch.cancel",
-    "youtube.search", "youtube.list", "youtube.signin", "soundcloud.search",
+    "youtube.search", "youtube.find", "youtube.list", "youtube.signin", "soundcloud.search",
     "voice.list",
     "clip.make", "clip.write", "clip.finish", "clip.drop",
     "offline.make", "offline.list", "offline.read", "offline.drop", "offline.cancel",
@@ -146,7 +148,7 @@ async fn phone_call(h: tauri::AppHandle, cmd: String, a: Value) -> Result<Value,
         "fx_set" => {
             fx_set(
                 st, de(g("filter"))?, de(g("echo"))?, de(g("echoS"))?, de(g("rollS"))?,
-                de(g("scratchBeat"))?, de(g("scratchStyle"))?, de(g("speed"))?, de(g("eq"))?,
+                de(g("scratchBeat"))?, de(g("scratchStyle"))?, de(g("scratchLen"))?, de(g("speed"))?, de(g("eq"))?,
             );
             Ok(none)
         }
@@ -235,6 +237,7 @@ fn fx_set(
     roll_s: Option<f32>,
     scratch_beat: Option<f32>,
     scratch_style: Option<u32>,
+    scratch_len: Option<f32>,
     speed: Option<f32>,
     eq: Option<[f32; 3]>,
 ) {
@@ -263,6 +266,8 @@ fn fx_set(
         fx.scratch_style.store(v.min(1), Ordering::Relaxed);
     }
     if let Some(v) = scratch_beat {
+        // the length first: the beat is what starts it
+        fx.scratch_len.store(scratch_len.unwrap_or(0.0).clamp(0.0, 4.0).to_bits(), Ordering::Relaxed);
         fx.scratch_beat.store(v.clamp(0.0, 1.2).to_bits(), Ordering::Relaxed);
     }
 }
@@ -365,7 +370,14 @@ type AddonsState = Arc<addons::Addons>;
 #[tauri::command]
 fn addons_state(addons: State<'_, AddonsState>) -> Value {
     addons.rescan();
+    addons.inner().run_programs();
     addons.state()
+}
+
+/// A message from an addon's page to its own program. MyDJ's window sends it on for the frame.
+#[tauri::command]
+fn addon_page_send(addons: State<'_, AddonsState>, id: String, data: Value) -> Result<(), String> {
+    addons.from_page(&id, data)
 }
 
 #[tauri::command]
@@ -682,6 +694,10 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
+        .register_uri_scheme_protocol("mydj-addon", |ctx, req| {
+            let id = req.uri().path().trim_matches('/').to_string();
+            addon_programs::page_reply(ctx.app_handle().state::<AddonsState>().page(&id))
+        })
         .setup(|app| {
             let handle = app.handle().clone();
             let err_handle = handle.clone();
@@ -760,6 +776,7 @@ pub fn run() {
                     let _ = v.destroy();
                 }
                 window.state::<AppState>().closing.store(true, Ordering::SeqCst);
+                window.state::<AddonsState>().stop_programs();
                 setup::stop();
                 if let Ok(ai) = window.state::<AppState>().ai() {
                     ai.shutdown();
@@ -790,6 +807,7 @@ pub fn run() {
             addon_key,
             addons_network,
             addon_reply,
+            addon_page_send,
             voice_say,
             voice_prepare,
             voice_play,

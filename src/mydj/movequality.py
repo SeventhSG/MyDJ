@@ -64,10 +64,23 @@ def judge_plan(verdict, plan):
     if plan.extra.get("fit") == "poor":
         notes.append((12 if tech in ("mashup", "double_drop", "trade") else 8,
                       "The two songs have a weak tempo or key match"))
-    if tech in KEY_LAYERED and kd >= 3:
-        notes.append((6 + 4 * (kd - 2), "Both melodies play together in keys that clash"))
+    if tech in (*KEY_LAYERED, "drums_in") and kd >= 3:
+        from .tastemodel import on
+        short = tech in ("blend", "filter_swap") and plan.length_bars <= 4 and stretch <= 4.0 and on()
+        notes.append((3 if short else 6 + 4 * (kd - 2), "Both melodies play together in keys that clash"))
     if stretch > 4.0:
         notes.append((3 * (stretch - 4.0), f"The tempo is stretched {stretch:.1f}%, past what a DJ would"))
+    # Faults Ozan heard that scored 96 and 100 (2026-12-31).
+    muted = float(plan.extra.get("voice_wait") or 0.0)
+    if muted > 0.3:
+        notes.append((min(40.0, 8 + 14 * (muted - 0.3)), f"B drops without its singer: the voice is held back {muted:.1f} s"))
+    for pat in plan.extra.get("rolls") or ():
+        jump = max((max(x, y) / min(x, y) for x, y in zip(pat, pat[1:]) if min(x, y) > 0), default=1.0)
+        if jump > 2.1:
+            notes.append((8, "The roll jumps: its repeats do not shorten evenly"))
+            break
+    if tech == "filter_echo" and plan.extra.get("fit") in ("good", "perfect") and genre_gap(*(plan.extra.get("switch") or ("", ""))) != 2:
+        notes.append((40, "A silence between two songs that match: the music should have kept going"))
     if ratio not in (1, 1.0) and tech in KEY_LAYERED:
         notes.append((6, "Half or double time under both beats"))
     sw = plan.extra.get("switch")

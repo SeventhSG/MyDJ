@@ -37,11 +37,11 @@ import numpy as np
 # 2026-12-17 listening: "mid song it just stopped the beat ... I couldn't hear the bass". Two
 # moments in every song was a habit, not a moment: a normal set gets one small one every other
 # song, and never the bar without drums or the two bars without bass.
-PER_SONG = {"chill": 1, "normal": 1, "hype": 3}
-SONG_GAP = {"chill": 2, "normal": 2, "hype": 1}   # songs from one small moment to the next
+PER_SONG = {"chill": 1, "normal": 1, "hype": 1}   # hype had 3 until 2026-12-29
+SONG_GAP = {"chill": 2, "normal": 2, "hype": 2}   # songs from one small moment to the next
 KINDS = {"chill": ("filter_build",),
          "normal": ("roll_in", "drop_out", "bass_ride"),
-         "hype": ("bass_ride", "roll_in", "drop_out", "drum_break", "filter_build")}
+         "hype": ("bass_ride", "filter_build", "roll_in", "drop_out")}
 MARGIN_BARS = 8          # keep clear of the transitions on both sides
 GAP_BARS = 16            # between two moments in one song
 EPS = 0.004
@@ -55,12 +55,12 @@ RISER = {"normal": 0.08, "hype": 0.1}
 BOOM = {"normal": 0.22, "hype": 0.28}
 # Hype sets (2026-12-12, "big drops sometimes, and other methods too"): songs between two big
 # moments, by how hype the song itself is. The songs in between get the small moments.
-BIG_EVERY = {"hype": 2, "groove": 3}
+BIG_EVERY = {"hype": 3, "groove": 5}
 # Rolls share one ration with the handovers ("we use roll a lot", 2026-12-24: 48 rolls in 117
 # songs, half of them here): none in a song within this many songs of another roll.
 ROLL_GAP = 4
 ROLL_MOVES = ("roll_drop", "loop_roll")
-RUN_BACK_EVERY = 3       # songs between two run-backs (hype only): a showpiece, not a habit
+RUN_BACK_EVERY = 6       # songs between two run-backs (hype only): a showpiece, not a habit
 
 
 def _flat_one(pts: list[tuple[float, float]], t0: float, t1: float) -> bool:
@@ -377,10 +377,15 @@ def _quiet_gap(d, c, t_gap: float, t_land: float) -> None:
 def _slam(d, t_land: float, bar: float) -> None:
     """The bass comes back on the drop harder than it was, and settles over two bars."""
     pts = d.env["low"]
-    if any(t_land - 0.01 < t <= t_land + 2 * bar + 2.0 for t, _ in pts):
-        return
-    before = [v for t, v in pts if t <= t_land - 0.01]
+    # The build's own last point sits EPS before the drop. It used to count as someone else's
+    # move here, so after a bass dip the bass stayed out for the rest of the song (2026-12-31).
+    before = [v for t, v in pts if t < t_land - EPS / 2]
     lo = before[-1] if before else 1.0
+    if any(t_land - EPS / 2 <= t <= t_land + 2 * bar + 2.0 for t, _ in pts):
+        # A transition moves the bass right after: no extra slam, but never leave it down.
+        if lo < 1.0 and not any(abs(t - t_land) <= EPS / 2 for t, _ in pts):
+            d.add_env("low", [(t_land - EPS, lo), (t_land, 1.0)])
+        return
     d.add_env("low", [(t_land - EPS, lo), (t_land, SLAM), (t_land + 2 * bar, 1.0)])
 
 

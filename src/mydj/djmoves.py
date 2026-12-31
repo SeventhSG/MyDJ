@@ -129,6 +129,7 @@ def solo_cands(c: dict) -> list[TransitionPlan]:
         pat = GATES[_seed(ta.fingerprint, tb.fingerprint, s) % len(GATES)]
         b0 = d - nb
         under = (c["locked"] and abs(c["r"] - 1.0) < 1e-6 and b0 >= 0 and c["regular"](tb, b0, d)
+                 and not c.get("b_holed") and not c.get("a_holed")   # chopping between a beat and a stop: silence
                  and min(tb.bar_energy_db[b0:d]) >= -9.0 and not c["quiet"](c["lb"], range(b0, d), -11.0))
         if under:
             add("gate_chop", nb, 2.5 + (1.0 if hit else 0.0),
@@ -138,7 +139,7 @@ def solo_cands(c: dict) -> list[TransitionPlan]:
 
 
     # scratch_out: A's last word, scratched over A's last bar with only its beat under it.
-    if c["b_loud"] and a_end is not None and t_L - bar_a <= a_end <= t_L + 0.1 \
+    if c["b_loud"] and c["a_beat"] and a_end is not None and t_L - bar_a <= a_end <= t_L + 0.1 \
             and s - 1 < len(vmA.bar_activity) and vmA.bar_activity[s - 1] >= 0.3:
         w = _last_word(c["words_a"], vmA, a_end, t_L - bar_a - beatA, beatA)
         if w is not None:

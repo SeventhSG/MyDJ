@@ -827,7 +827,7 @@ class Session:
                            verdict=v["verdict"], notes=v["notes"][:3])
             A, B = mix.decks[tr.a].ta, mix.decks[tr.b].ta
             record(A.fingerprint, B.fingerprint, p.technique, p.extra.get("mood", self.mood), v, source="live")
-            if v["score"] < 65 and p.extra.get("alternatives") and not p.extra.get("manual_choice"):
+            if v["score"] < 65 and p.extra.get("backups") and not p.extra.get("manual_choice"):
                 self._recover(judged_mix, k, v["score"])
         except Exception as e:  # noqa: BLE001 - a verdict is a nice extra, never a reason to stop
             print(f"judge {k} failed: {e}", file=sys.stderr)
@@ -840,7 +840,7 @@ class Session:
             if pair in self._recovered or mix.transitions[k].plan.extra.get("manual_choice"):
                 return
             self._recovered.add(pair)
-        for move in mix.transitions[k].plan.extra.get("alternatives", ()):
+        for move in mix.transitions[k].plan.extra.get("backups", ()):
             try:
                 if self.change_move(k, move, mix, score):
                     return
@@ -854,7 +854,8 @@ class Session:
             if original is None or self.mix is not original or type(k) is not int or not 0 <= k < len(original.transitions):
                 raise ValueError("The queue changed. Choose a move again.")
             tr = original.transitions[k]
-            if not isinstance(move, str) or move not in tr.plan.extra.get("alternatives", ()):
+            if not isinstance(move, str) or move not in (
+                    *tr.plan.extra.get("alternatives", ()), *(tr.plan.extra.get("backups", ()) if old_score is not None else ())):
                 raise ValueError("That move is unavailable.")
             order, plans = list(self.order), self._plans.copy()
             mood, moods = self.mood, self._moods(order)
@@ -886,7 +887,8 @@ class Session:
                 with lk:
                     metas[i] = _deck_meta(self._prepare_file(i, d, trial=True), d)
             verdict = self._score(candidate, k, metas)
-            if verdict["score"] < max(70, old_score + 8):
+            # Good, or at least far better than what would have played.
+            if verdict["score"] < min(max(70, old_score + 8), old_score + 20):
                 return False
         else:
             candidate.transitions[k].plan.extra["manual_choice"] = True
@@ -1109,6 +1111,9 @@ def _deck_key(d) -> dict:
     for pl in d.platters:
         v = dict(vars(pl))
         v["start"] = sh(pl.start)
+        if pl.kind == "scratch":
+            from .render import SCRATCH_LEVEL
+            v["level"] = SCRATCH_LEVEL           # a cached deck keeps the loudness it was rendered at
         plats.append(v)
     return {
         "v": 6, "path": d.ta.path, "in": [round(d.in_start, 4), round(d.in_end, 4)],
@@ -1253,7 +1258,10 @@ def timeline(mix, ctx: dict | None = None, genres: dict | None = None) -> dict:
             "wave_key": _wave_key(d),
             "start": round(float(d.g_start), 3), "end": round(float(d.t_last), 3),
             "env": {k: [[round(float(t), 3), round(float(v), 3)] for t, v in pts] for k, pts in d.env.items()},
-            "loops": [[round(lp.start, 3), round(lp.end, 3)] for lp in d.loops],
+            # [start, end, seconds of each pass, high-pass points if any]: the UI's pads and filter read these.
+            "loops": [[round(lp.start, 3), round(lp.end, 3), [round(float(p), 4) for p in lp.pattern]]
+                      + ([[[round(float(t), 3), round(float(v), 3)] for t, v in lp.hp]] if lp.hp else [])
+                      for lp in d.loops],
             "scratches": [[round(pl.start, 3), round(pl.end, 3), pl.kind] for pl in d.platters
                           if pl.kind not in ("riser", "impact", "throw", "reverse")],   # sounds, not hands on the record
             "echo": round(d.echo[0], 3) if d.echo else None,
@@ -1314,6 +1322,7 @@ def handle(s: Session, cmd: str, a: dict):
         return s.focus_set(str(a.get("kind", "off")), str(a.get("value", "")))
     if cmd == "set.clear":
         s.clear()
+        s.out.event("cleared")   # the other screens (PC or phone) clear their decks too
         return {"cleared": True}
     if cmd == "engine.reload":
         return {"reloaded": reload_engine(s, force=True)}
@@ -1463,6 +1472,16 @@ def handle(s: Session, cmd: str, a: dict):
         from .ytsource import search
 
         return {"results": search(str(a.get("query", "")), int(a.get("n", 6)), signin=bool(a.get("signin", True)))}
+    if cmd == "youtube.find":
+        # For addons: the right version of a typed song, or what one video is.
+        from .ytfind import find, video, why
+
+        if a.get("id"):
+            return {"results": [video(str(a["id"]))]}
+        try:
+            return {"results": find(str(a.get("query", "")), int(a.get("n", 4)))}
+        except Exception as e:  # noqa: BLE001
+            raise RuntimeError(why(e)) from None
     if cmd == "youtube.list":
         from .ytsource import playlist
 
@@ -1488,7 +1507,7 @@ def handle(s: Session, cmd: str, a: dict):
         if a.get("sub"):
             folder = folder / safe_name(a["sub"], 80)
         batch = str(a.get("batch") or "")
-        files = fetch(a.get("queries") or [], folder, songs=a.get("songs"), batch=batch, signin=bool(a.get("signin", True)), on_status=lambda m: s.out.event("progress", task="fetch", message=m),
+        files = fetch(a.get("queries") or [], folder, songs=a.get("songs"), batch=batch, strict=bool(a.get("strict")), signin=bool(a.get("signin", True)), on_status=lambda m: s.out.event("progress", task="fetch", message=m),
                       on_item=lambda it: s.out.event("fetch", batch=batch, folder=str(folder.resolve()), **it))
         # The folder the songs landed in, so the UI adds it to the library (or rescans it) without
         # guessing it from a file path.
@@ -1524,15 +1543,15 @@ def handle(s: Session, cmd: str, a: dict):
 
 # Slow, but must not wait behind song analysis: an announcement is due now.
 OWN_THREAD = {"clip.make", "clip.write", "clip.finish", "clip.drop", "voice.say", "voice.list", "sfx.list", "sfx.decode", "deck.export", "deck.import", "update.fetch",
-              "set.fine", "fetch", "fetch.cancel", "youtube.search", "youtube.list", "youtube.signin", "soundcloud.search", "offline.make", "offline.list", "offline.read", "offline.drop"}   # a download takes minutes: never block the deck behind it   # long file work must not wait behind analysis
+              "set.fine", "fetch", "fetch.cancel", "youtube.search", "youtube.find", "youtube.list", "youtube.signin", "soundcloud.search", "offline.make", "offline.list", "offline.read", "offline.drop"}   # a download takes minutes: never block the deck behind it   # long file work must not wait behind analysis
 
 QUICK = {"ping", "player.position", "stream.stop", "stream.start", "set.state", "set.clear", "move.skip", "move.rate", "move.note", "move.noted", "offline.cancel"}
 
 
 # Modules that hold no state worth keeping: reloaded in place when their source changes, so a
 # fix to the mixing engine applies without restarting the app. Order matters (dependencies first).
-RELOADABLE = ("keys", "planner", "mood", "words", "tricks", "planner_vocal", "smooth", "render", "ratings", "judge",
-              "remix", "setprep", "movequality", "vocalreply", "movemodel", "ordercache", "ordermodel", "orderworkers", "livemix", "ytsource", "ytsignin")
+RELOADABLE = ("tastemodel", "keys", "planner", "mood", "words", "tricks", "planner_vocal", "smooth", "scratch", "render", "ratings", "judge",
+              "remix", "setprep", "movequality", "vocalreply", "movemodel", "ordercache", "ordermodel", "orderworkers", "livemix", "ytsource", "ytsignin", "ytfind")
 
 
 def reload_engine(s: "Session", force: bool = False) -> list[str]:

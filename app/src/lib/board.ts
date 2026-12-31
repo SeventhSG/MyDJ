@@ -4,7 +4,8 @@
 
 import type { DeckPlan, Timeline, TransitionPlan } from "./engine";
 
-export type Control = "gain" | "low" | "mid" | "high" | "fx" | "xfade" | "play" | "pitch" | "jog" | "pad";
+export type Control = "gain" | "low" | "mid" | "high" | "fx" | "xfade" | "play" | "pitch" | "jog" | "pad"
+  | "filter" | "echo" | "roll" | "scratch" | "tape";
 export const CONTROLS = ["high", "mid", "low", "gain"] as const;
 
 export type Side = {
@@ -26,7 +27,111 @@ export type Board = {
   next: TransitionPlan | null;     // the next transition after t
   crossfade: number;               // 0 = left only, 1 = right only
   focus: { left: Control | null; right: Control | null }; // what each hand is on
+  hold: { left: boolean; right: boolean };                // that hand's finger is down on a button
+  desk: Desk;                      // the effects in the mix right now, as the pads and Live FX show them
 };
+
+/** What the mix is doing that has a button or slider on screen. The effects are already in the
+ * rendered audio: this is for display only and is never sent back to the player. */
+export type Desk = {
+  filter: number;                  // -1..1 like the Filter slider: below 0 low-pass, above 0 high-pass
+  filterDeck: number | null;
+  echo: { deck: number; at: number } | null;
+  roll: { deck: number; at: number; beats: 0.25 | 0.5 | 1 | 2 } | null;
+  scratch: { deck: number; at: number; kind: "scratch" | "tape" } | null;
+};
+const ECHO_TAIL_S = 4;
+const NO_DESK: Desk = { filter: 0, filterDeck: null, echo: null, roll: null, scratch: null };
+
+type Sweep = { from: number; to: number; band: "low" | "high" };
+const sweeps = new WeakMap<DeckPlan, Sweep[]>();
+
+/** The filter moves in a deck's EQ lines: the lows (a high-pass) or the highs (a low-pass)
+ * draining over more than a beat while the other end stays. A bass swap is quicker than that. */
+function sweepsOf(deck: DeckPlan): Sweep[] {
+  let out = sweeps.get(deck);
+  if (out) return out;
+  out = [];
+  const beat = (deck.bar_s || 2) / 4;
+  for (const [band, other, floor, keep] of [["low", "high", 0.4, 0.85], ["high", "low", 0.55, 0.65]] as const) {
+    const p = deck.env[band] ?? [];
+    for (let i = 0; i + 1 < p.length; i++) {
+      if (p[i][1] < 0.95 || p[i + 1][1] >= p[i][1] - 0.01) continue;
+      let j = i + 1;
+      while (j + 1 < p.length && p[j + 1][1] <= p[j][1] + 0.001) j++;
+      /** When the falling line passes this level. */
+      const passes = (v: number) => {
+        for (let k = i; k < j; k++) {
+          if (p[k + 1][1] <= v) return p[k][0] + ((p[k + 1][0] - p[k][0]) * (p[k][1] - v)) / (p[k][1] - p[k + 1][1] || 1);
+        }
+        return null;
+      };
+      const from = passes(0.95), deep = passes(floor);
+      if (from !== null && deep !== null && deep - from >= 1.2 * beat && envAt(deck.env[other], deep) >= keep) {
+        const back = p.slice(j + 1).find((x) => x[1] >= 0.9);
+        out.push({ from, to: Math.min(deck.end, back ? back[0] : deck.end), band });
+      }
+      i = j - 1;
+    }
+  }
+  sweeps.set(deck, out);
+  return out;
+}
+
+export function deskAt(tl: Timeline | null, t: number): Desk {
+  if (!tl) return NO_DESK;
+  const desk: Desk = { ...NO_DESK };
+  const filter = (v: number, deck: number) => {
+    if (Math.abs(v) >= 0.04 && Math.abs(v) > Math.abs(desk.filter)) { desk.filter = v; desk.filterDeck = deck; }
+  };
+  for (const d of tl.decks) {
+    // The echo rings on after its song has left the deck.
+    if (d.echo !== null && t >= d.echo && t <= d.echo + ECHO_TAIL_S) desk.echo = { deck: d.index, at: d.echo };
+    for (const [a, b, passes, hp] of d.loops) {
+      if (t < a || t >= b) continue;
+      if (hp?.length) filter(Math.min(1, envAt(hp, t)), d.index);
+      let end = a;
+      const pass = passes?.find((x) => (end += x) > t);
+      if (!pass) continue;
+      const n = pass / ((d.bar_s || 2) / 4);       // beats per pass; a whole bar has no roll button
+      if (n <= 2.5) desk.roll = { deck: d.index, at: a, beats: n < 0.375 ? 0.25 : n < 0.75 ? 0.5 : n < 1.5 ? 1 : 2 };
+    }
+    for (const [a, b, kind] of d.scratches) {
+      if (t >= a && t <= b) desk.scratch = { deck: d.index, at: a, kind: kind === "brake" || kind === "spinback" ? "tape" : "scratch" };
+    }
+    if (t < d.start || t > d.end || envAt(d.env.gain, t) < 0.05) continue;
+    for (const s of sweepsOf(d)) {
+      if (t < s.from || t >= s.to) continue;
+      const drop = 1 - envAt(d.env[s.band], t);
+      filter(s.band === "low" ? Math.min(0.9, drop) : -Math.min(0.9, drop * 1.2), d.index);
+    }
+  }
+  return desk;
+}
+
+/** Which hand goes to the desk, a moment before the effect is heard. Decks alternate sides. */
+function handsOnDesk(tl: Timeline, t: number, focus: Board["focus"]): Board["hold"] {
+  const soon = deskAt(tl, t + 0.45), hold = { left: false, right: false };
+  const side = (deck: number) => (deck % 2 === 0 ? "left" : "right");
+  const struck = (at: number) => t >= at - 0.05 && t <= at + 0.3;
+  const put = (who: "left" | "right", c: Control, down: boolean) => {
+    if (focus[who] === "play") return;
+    focus[who] = c;
+    hold[who] = down;
+  };
+  // Least urgent first: a later move takes the hand over.
+  if (soon.filterDeck !== null) put(side(soon.filterDeck), "filter", true);
+  if (soon.echo && t < soon.echo.at + 0.7) put(side(soon.echo.deck), "echo", struck(soon.echo.at));
+  if (soon.roll) put(side(soon.roll.deck), "roll", t >= soon.roll.at - 0.05);
+  const s = soon.scratch;
+  if (s) {
+    // One hand stays on the record; the other, if it has nothing to do, hits the button.
+    put(side(s.deck), "fx", false);
+    const other = side(s.deck + 1);
+    if (t < s.at + 0.7 && (focus[other] === null || focus[other] === "jog")) put(other, s.kind, struck(s.at));
+  }
+  return hold;
+}
 
 export function envAt(points: [number, number][] | undefined, t: number, fallback = 1): number {
   if (!points || points.length === 0) return fallback;
@@ -119,6 +224,13 @@ export function timeToGrid(deck: DeckPlan, time: number, snap: "beat" | "bar", l
   return Math.max(0, deck.phase0 + index * step - time);
 }
 
+/** How long a scratch started now should last (real seconds) so its last stroke lands on a beat:
+ * the first beat at least one and a quarter away. */
+export function scratchLen(deck: DeckPlan | null, time: number, beat: number, speed: number): number {
+  const left = deck && timeToGrid(deck, time, "beat", 1.25 * beat * speed);
+  return left === null ? 2 * beat : left / speed;
+}
+
 export function beatInBar(deck: DeckPlan, t: number): number {
   const grid = deck.grid;
   if (grid?.bars.length && grid.beats.length) {
@@ -179,7 +291,7 @@ function busyControl(deck: DeckPlan | null, t: number, incoming: boolean, look =
 }
 
 export function boardAt(tl: Timeline | null, t: number): Board {
-  const empty: Board = { left: sideFor(null, t), right: sideFor(null, t), live: null, next: null, crossfade: 0, focus: { left: null, right: null } };
+  const empty: Board = { left: sideFor(null, t), right: sideFor(null, t), live: null, next: null, crossfade: 0, focus: { left: null, right: null }, hold: { left: false, right: false }, desk: NO_DESK };
   if (!tl || tl.decks.length === 0) return empty;
   const live = tl.transitions.find((x) => t >= x.start - 1.5 && t <= x.end + 0.5) ?? null;
   const next = tl.transitions.find((x) => x.start > t) ?? null;
@@ -194,16 +306,20 @@ export function boardAt(tl: Timeline | null, t: number): Board {
   }
   const left = sideFor(leftDeck, t), right = sideFor(rightDeck, t);
   const gl = left.values.gain, gr = right.values.gain;
+  const focus: Board["focus"] = {
+    left: busyControl(leftDeck, t, !!live && leftDeck?.index === live.b),
+    right: busyControl(rightDeck, t, !!live && rightDeck?.index === live.b),
+  };
+  const hold = handsOnDesk(tl, t, focus);
   return {
     left,
     right,
     live,
     next,
     crossfade: gl + gr > 0.001 ? gr / (gl + gr) : (cur % 2 === 0 ? 0 : 1),
-    focus: {
-      left: busyControl(leftDeck, t, !!live && leftDeck?.index === live.b),
-      right: busyControl(rightDeck, t, !!live && rightDeck?.index === live.b),
-    },
+    focus,
+    hold,
+    desk: deskAt(tl, t),
   };
 }
 
@@ -229,6 +345,7 @@ export const MOVE_NAMES: Record<string, string> = {
   trade: "Back and forth",
   ease: "Ease over",
   filter_out: "Filter out",
+  filter_echo: "Filter echo",
   bass_swap: "Bass swap",
   drop_swap: "Drop swap",
   vocal_throw: "Echo throw",

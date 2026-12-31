@@ -24,6 +24,27 @@ export function words(s: string): string[] {
     .filter(Boolean);
 }
 
+const DRESS = new Set("official video audio music lyrics lyric visualizer visualiser clip mv hd hq 4k ft feat the video oficial ofitsialno remastered remaster".split(" "));
+const core = (s: string) => new Set(words(s).filter((w) => !DRESS.has(w) && !/^(19|20)\d\d$/.test(w)));
+const equal = (a: Set<string>, b: Set<string>) => a.size > 0 && a.size === b.size && [...a].every((w) => b.has(w));
+
+/** The song of the library that an online video is, or null: the same words in the name, dressing
+ *  such as "Official Video" aside, and about the same length. A name without its artist only
+ *  counts when the lengths agree to the second or so: many songs share a title. */
+export function sameSong<T extends { title: string; file: string; duration?: number }>(songs: T[], v: { title: string; channel: string; duration: number }): T | null {
+  const title = core(v.title), channel = core(v.channel), bare = new Set([...title].filter((w) => !channel.has(w)));
+  const full = new Set([...title, ...channel]);
+  let weak: T | null = null;
+  for (const t of songs) {
+    const off = t.duration ? Math.abs(t.duration - v.duration) : null;
+    for (const have of [core(t.title), core(t.file)]) {
+      if ((equal(have, title) && have.size > bare.size || equal(have, full)) && (off === null || off < 20)) return t;
+      if ((equal(have, bare) || equal(have, title)) && off !== null && off < 3) weak ??= t;
+    }
+  }
+  return weak;
+}
+
 /** Best matches first. A query word matches a word of the title or file name that starts with it.
  *  All words matching counts most, then the words in the same order, then a title that is exactly
  *  the query (so "creep" finds Creep before Creep (Slowed)). Shorter titles win ties. */

@@ -1,6 +1,6 @@
 <script lang="ts">
-  // Live visuals for the set: ribbons, a halo and an aurora that move with the
-  // music and change on the beat. They take their colour from each song's key and put a different
+  // Live visuals for the set: waves, a stage of lights, a tunnel and fireworks that move with the
+  // bass, change on the beat and burst on the drops. They take their colour from each song's key and put a different
   // effect on each kind of transition. Runs in the main window (and full screen there) or in a
   // window of its own. The picture is drawn from the plan's beat grid and the live spectrum.
   import { onMount } from "svelte";
@@ -98,7 +98,7 @@
     if (el?.closest?.("input, textarea, select, [contenteditable]") || e.ctrlKey || e.metaKey || e.altKey) return;
     if (e.key === "Escape" && full) { e.preventDefault(); toggleFull(false); return; }
     if (e.key === "f" || e.key === "F") { e.preventDefault(); toggleFull(); return; }
-    const n = Number(e.key);
+    const n = e.key === "0" ? 10 : Number(e.key);
     if (n >= 1 && n <= SCENES.length + 1) { e.preventDefault(); pick(n === 1 ? "auto" : SCENES[n - 2].id); poke(); }
   }
 
@@ -131,15 +131,16 @@
   $effect(() => {
     const c = canvas;
     if (!c) return;
-    const r = new Renderer(c);
+    const r = new Renderer(c, true);
     if (r.failed) { failed = r.failed; return; }
     const sig = new Signal(source);
     const reduce = matchMedia("(prefers-reduced-motion: reduce)").matches;
     let box = { w: c.clientWidth || 800, h: c.clientHeight || 450 };
     const ro = new ResizeObserver(([e]) => { box = { w: e.contentRect.width, h: e.contentRect.height }; });
     ro.observe(c);
-    const rotation = ["halo", "silk", "halo", "aurora", "silk", "halo", "silk", "aurora"]
+    const rotation = ["halo", "tide", "lights", "silk", "fireworks", "halo", "tunnel", "silk", "tide", "aurora", "lights"]
       .map(id => SCENES.findIndex(scene => scene.id === id));
+    const lights = SCENES.findIndex(s => s.id === "lights"), finale = SCENES.findIndex(s => s.id === "fireworks");
     let fastFor = 0, lastReading = -Infinity;
     let raf = 0, last = performance.now(), ema = 1 / 60, slowFor = 0, shownDeck = -2;
     const lost = (e: Event) => e.preventDefault();
@@ -149,7 +150,8 @@
       raf = requestAnimationFrame(tick);
       if (document.visibilityState !== "visible") { last = now; return; }
       const lite = source.lite();
-      if (lite && now - last < 31) return;               // light visuals: half rate
+      // Light visuals: half rate. Fast screens are held near 70: the music engine needs the card too.
+      if (now - last < (lite ? 31 : 12.5)) return;
       const dt = Math.min(0.1, (now - last) / 1000);
       last = now;
       // Keep the frame rate: when frames run late for a moment, draw fewer pixels.
@@ -171,7 +173,10 @@
       if (f.deck !== shownDeck || f.next !== next) { shownDeck = f.deck; title = f.title; next = f.next; }
       // Count midpoints from the plan so a seek or a newly opened window stays in sync.
       const autoScene = f.changes ? rotation[(f.changes - 1) % rotation.length] : 0;
-      r.sceneIndex = mode === "auto" ? autoScene : Math.max(0, SCENES.findIndex((s) => s.id === mode));
+      r.sparse = lite;
+      r.sceneIndex = f.show >= 0 ? finale                                        // midnight
+        : mode === "auto" && f.dropPower >= 0.9 && f.dropAge >= 0 && f.dropAge < 11 ? lights   // a big drop: the light show
+        : mode === "auto" ? autoScene : Math.max(0, SCENES.findIndex((s) => s.id === mode));
       const nm = SCENES[r.sceneIndex].name;
       if (mode === "spectrum" && (nm !== sceneName || now - lastReading >= 100)) {
         readings = f.fresh ? spectrumStats(f.db) : [];
@@ -237,20 +242,10 @@
     {/if}
 
     <div class="bar" role="toolbar" aria-label="Visuals">
-      {#if mobile}
-        <select aria-label="Scene" value={mode} onchange={(e) => pick(e.currentTarget.value as Mode)}>
-          <option value="auto">Auto / {sceneName}</option>
-          {#each SCENES as s (s.id)}<option value={s.id}>{s.name}</option>{/each}
-        </select>
-      {:else}
-      <div class="scenes" role="group" aria-label="Scene">
-        <button class="chip" class:on={mode === "auto"} aria-pressed={mode === "auto"} onclick={() => pick("auto")}
-          title="Changes scene during transitions (1)">Auto{#if mode === "auto" && sceneName}<span class="cur">{sceneName}</span>{/if}</button>
-        {#each SCENES as s, i (s.id)}
-          <button class="chip" class:on={mode === s.id} aria-pressed={mode === s.id} onclick={() => pick(s.id)} title={`${s.name} (${i + 2})`}>{s.name}</button>
-        {/each}
-      </div>
-      {/if}
+      <select aria-label="Scene" title="Scene (keys 1 to 0)" value={mode} onchange={(e) => { pick(e.currentTarget.value as Mode); e.currentTarget.blur(); }}>
+        <option value="auto">Auto / {sceneName}</option>
+        {#each SCENES as s (s.id)}<option value={s.id}>{s.name}</option>{/each}
+      </select>
       <span class="sep"></span>
       {#if mobile && native?.castVisuals}
         <button class="cast" class:on={casting} aria-pressed={casting} onclick={() => native?.castVisuals?.(!casting)}>
@@ -297,35 +292,33 @@
   .note.low p { font-size: 13px; color: color-mix(in oklab, #f2f0eb 66%, transparent); font-weight: 400; }
   .note .btn { margin-top: 6px; }
 
-  .bar { position: absolute; left: 50%; bottom: 20px; transform: translateX(-50%); display: flex; align-items: center; gap: 4px; padding: 4px; max-width: calc(100% - 24px);
+  .bar { position: absolute; right: 16px; bottom: 16px; display: flex; align-items: center; gap: 4px; padding: 4px; max-width: calc(100% - 24px);
     border: 1px solid var(--line-hi); border-radius: var(--radius); background: color-mix(in oklab, var(--panel) 90%, transparent);
     transition: opacity 240ms var(--ease-out), transform 240ms var(--ease-out); }
-  .viz.quiet .bar:not(:focus-within):not(:hover) { opacity: 0; transform: translateX(-50%) translateY(8px); pointer-events: none; }
-  .scenes { display: flex; gap: 2px; min-width: 0; overflow-x: auto; scrollbar-width: none; }
-  .chip { height: 28px; padding: 0 12px; border: 0; border-radius: var(--radius-sm); background: none; color: var(--muted); font-size: 13px; font-weight: 500; white-space: nowrap; display: inline-flex; align-items: center; gap: 8px;
-    transition: color 120ms var(--ease-out), background 120ms var(--ease-out); }
-  .chip:hover { color: var(--text); background: var(--raise); }
-  .chip.on { color: var(--accent); background: color-mix(in oklab, var(--accent) 14%, transparent); }
-  .cur { font-size: 11px; font-weight: 400; color: var(--muted); }
+  .viz.quiet .bar:not(:focus-within):not(:hover) { opacity: 0; transform: translateY(8px); pointer-events: none; }
+  select { height: 28px; max-width: 170px; padding: 0 6px; border: 0; border-radius: var(--radius-sm); background: transparent; color: var(--text); font: 500 13px var(--sans); }
+  option { background: var(--panel); color: var(--text); }
+  /* The song and "Next" stop short of the corner controls. */
+  .viz:not(.mobile) .now { padding-right: 290px; }
+  .viz:not(.mobile) .now span { max-width: 100%; }
   .sep { width: 1px; height: 18px; background: var(--line-hi); margin: 0 4px; flex: none; }
   .icon { width: 28px; height: 28px; display: inline-grid; place-items: center; border: 0; border-radius: var(--radius-sm); background: none; color: var(--text-2); flex: none;
     transition: color 120ms var(--ease-out), background 120ms var(--ease-out), transform 90ms var(--ease-out); }
   .icon:hover { color: var(--text); background: var(--raise); }
-  .icon:active, .chip:active { transform: scale(0.96); }
-  .mobile .bar { bottom: 10px; white-space: nowrap; }
+  .icon:active { transform: scale(0.96); }
+  .mobile .bar { left: 50%; right: auto; bottom: 10px; transform: translateX(-50%); white-space: nowrap; }
   .mobile .note:not(.low) { width: min(90%, 340px); padding: 18px; border-radius: var(--radius);
     background: color-mix(in oklab, var(--panel) 90%, transparent); }
   .mobile select, .cast, .mobile .icon { height: 42px; min-width: 42px; color: var(--text); background: transparent; border: 0; }
   .mobile select { padding: 0 6px; max-width: 42vw; font: inherit; }
-  .mobile option { background: var(--panel); }
   .cast { display: flex; align-items: center; gap: 6px; padding: 0 8px; }
   .cast.on { color: var(--accent); }
   .mobile.full.quiet .bar { opacity: 0; pointer-events: none; }
   .mobile.full.quiet .now { opacity: 0; }
   @media (max-height: 500px) { .mobile .now { display: none; } }
-  @media (max-width: 720px) { .now { padding: 56px 16px 76px; } .cur { display: none; } }
+  @media (max-width: 720px) { .now, .viz:not(.mobile) .now { padding: 56px 16px 76px; } }
   @media (prefers-reduced-motion: reduce) {
-    .bar, .now, .chip, .icon { transition: none; }
-    .icon:active, .chip:active { transform: none; }
+    .bar, .now, .icon { transition: none; }
+    .icon:active { transform: none; }
   }
 </style>

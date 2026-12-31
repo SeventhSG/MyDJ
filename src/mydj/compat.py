@@ -154,7 +154,10 @@ def adjust(cands, m: Match, mood_name: str) -> None:
         else:
             key_only = m.tempo_gap <= TEMPO_PERFECT and m.tempo_k == 1.0
             if key_only and t in SHORT_EQ and getattr(p, "length_bars", 99) <= SHORT_EQ_BARS:
-                d -= 1.0          # a short EQ swap, the way DJs get past a key clash
+                # A short EQ swap, the way DJs get past a key clash. His votes: long mixes 7 of 10
+                # liked on clashing keys, soft exits 10 of 33, so with the taste model it costs nothing.
+                from .tastemodel import on
+                d -= 0.0 if on() else 1.0
                 p.score += d
                 p.reasons.append(f"{m.text()}: a short {SHORT_EQ_BARS}-bar EQ swap, so the keys barely meet ({d:+.1f})")
                 continue

@@ -85,11 +85,12 @@ def judge(ya: np.ndarray, yb: np.ndarray, w0: float, t_start: float, t_end: floa
     if not ref.any() or not win.any():
         return {"score": None, "grade": "?", "verdict": "too short to judge", "notes": [], "m": {}}
     ref_med, ref_min = float(np.median(lv[ref])), float(lv[ref].min())
+    meant = tech == "filter_echo"                       # its silence is the move: no dead air, no sudden stop
 
     # Dip: the quietest 300 ms of the handover against A's own quietest moment before it.
     dip = float(min(0.0, lv[win].min() - ref_min))
     meas["dip_db"] = round(dip, 1)
-    if dip < -3:
+    if dip < -3 and not meant:
         notes.append(((-dip - 3) * 2.5, f"the level sags {-dip:.0f} dB at the handover"))
 
     # Jump: louder after the drop than a drop needs.
@@ -109,7 +110,7 @@ def judge(ya: np.ndarray, yb: np.ndarray, w0: float, t_start: float, t_end: floa
         fall, k = _max_fall(fine[wf], 8)
         excess = fall - own
         meas["stop_db"] = round(float(excess), 1)
-        if excess > 4:
+        if excess > 4 and not meant:
             at = tf[i0 + k] - t_end
             where = "as B lands" if abs(at) < 0.6 else "before the drop" if at < 0 else "after the drop"
             notes.append(((excess - 4) * 1.5, f"the music stops dead {where} ({fall:.0f} dB in 20 ms)"))
@@ -121,7 +122,7 @@ def judge(ya: np.ndarray, yb: np.ndarray, w0: float, t_start: float, t_end: floa
         own_hole = _longest(low[ref] < floor) * HOP
         hole = _longest(low[win] < floor) * HOP
         meas["bass_hole_s"] = round(max(0.0, hole - own_hole), 2)
-        if hole - own_hole > 0.4:
+        if hole - own_hole > 0.4 and not meant:
             notes.append(((hole - own_hole - 0.4) * 8, f"no bass for {hole:.1f} s"))
 
     # Bass clash: both decks' low bands loud at once.
@@ -165,7 +166,7 @@ def judge(ya: np.ndarray, yb: np.ndarray, w0: float, t_start: float, t_end: floa
         if own and at is not None:
             ab = at - float(np.percentile(own, 90))
             meas["abrupt_db"] = round(ab, 1)
-            if ab > 3:
+            if ab > 3 and not meant:
                 notes.append(((ab - 3) * 2.0, f"the switch is abrupt: the whole sound changes at once ({ab:.0f} dB)"))
 
     # Two voices at once.

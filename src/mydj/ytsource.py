@@ -216,16 +216,16 @@ def _ours(e: Exception) -> bool:
     return str(e) in (ytsignin.BLOCKED, ytsignin.BLOCKED_SIGNED, ytsignin.UNREADABLE)
 
 
-def search(query: str, n: int = 6, signin: bool = True) -> list[dict]:
+def search(query: str, n: int = 6, signin: bool = True, full: bool = False) -> list[dict]:
     """The top YouTube results for a name, to pick the right one from. Metadata only, nothing is
-    downloaded: id, title, channel, length, link and a thumbnail."""
+    downloaded: id, title, channel, length, link and a thumbnail. full adds what ytfind ranks by."""
     q = " ".join(str(query).split())[:200]
     if not q:
         return []
     opts = {"quiet": True, "no_warnings": True, "extract_flat": True, "skip_download": True,
             "socket_timeout": 15, "noplaylist": True}
     try:
-        info = _extract(opts, f"ytsearch{max(1, min(int(n), 10))}:{q}", signin)
+        info = _extract(opts, f"ytsearch{max(1, min(int(n), 20))}:{q}", signin)
     except Exception as e:  # noqa: BLE001
         if _ours(e):
             raise
@@ -238,6 +238,9 @@ def search(query: str, n: int = 6, signin: bool = True) -> list[dict]:
         out.append({"id": e["id"], "title": e.get("title") or "", "channel": e.get("channel") or e.get("uploader") or "",
                     "duration": e.get("duration"), "url": e.get("url") or f"https://www.youtube.com/watch?v={e['id']}",
                     "thumb": (thumbs[-1].get("url") if thumbs else None)})
+        if full:
+            out[-1] |= {"views": e.get("view_count") or 0, "verified": bool(e.get("channel_is_verified")),
+                        "live": e.get("live_status") in ("is_live", "is_upcoming", "post_live") or bool(e.get("is_live"))}
     return out
 
 
@@ -437,12 +440,14 @@ def _connect():
 
 
 def fetch(queries, library: Path | None = None, on_status=print, on_item=None, timeout: float = 900.0,
-          songs=None, batch: str = "", signin: bool = True) -> list[Path]:
+          songs=None, batch: str = "", signin: bool = True, strict: bool = False) -> list[Path]:
     """Download songs as MP3 into the library: links from almost any site, song names searched on
     YouTube, or songs picked from a list ({id, title, channel}). They run one after another;
     on_item reports each one as it moves (status, percent, title) and the moment its file is there,
     so it can join the library and the set right away. Returns every file that arrived.
-    signin off keeps the user's YouTube sign-in out of it, whatever is set."""
+    signin off keeps the user's YouTube sign-in out of it, whatever is set. strict is for songs an
+    addon asked for: every video is looked up first, and live streams, long videos and big files
+    are refused (ytfind)."""
     if not noncommercial():
         raise RuntimeError("YouTube downloads need the non-commercial setting on.")
     library = Path(library or default_library())
@@ -473,7 +478,7 @@ def fetch(queries, library: Path | None = None, on_status=print, on_item=None, t
     try:
         on_status(NOTICE)
         _, client = _connect()
-        _run_batch(items, client, library, work, batch, report, timeout, files, signin)
+        _run_batch(items, client, library, work, batch, report, timeout, files, signin, strict)
     finally:
         _stop.pop(batch, None)
         shutil.rmtree(work, ignore_errors=True)
@@ -486,7 +491,7 @@ OVER = ("done", "error", "cancelled")
 
 
 def _run_batch(items, client, library: Path, work: Path, batch: str, report, timeout: float, files: list[Path],
-               signin: bool = True) -> None:
+               signin: bool = True, strict: bool = False) -> None:
     from . import ytsignin
 
     jobs: dict[int, str] = {}
@@ -519,6 +524,14 @@ def _run_batch(items, client, library: Path, work: Path, batch: str, report, tim
             it["status"] = "cancelled"
         else:
             try:
+                if strict:
+                    from .ytfind import video
+
+                    if "song" not in it:
+                        raise RuntimeError("only a chosen video can be downloaded this way")
+                    v = video(it["song"]["id"])
+                    it["song"] = {k: v[k] for k in ("id", "title", "channel")}
+                    it["title"] = song_name(v["title"], v["channel"])
                 it["url"], name = _target(it["query"])
                 if "song" not in it:
                     it["title"] = name if name != it["query"] else ""
@@ -563,6 +576,10 @@ def _run_batch(items, client, library: Path, work: Path, batch: str, report, tim
             if st == "done":
                 got = [Path(f) for f in (job.get("files") or ([job["filepath"]] if job.get("filepath") else []))]
                 got = [f for f in got if f.is_file()]
+                if strict:
+                    from .ytfind import MOST_BYTES
+
+                    got = [f for f in got if f.stat().st_size <= MOST_BYTES]
                 try:
                     song = it.get("song")
                     kept = [_shelve(f, library, it["title"] if song else f.stem,
@@ -602,6 +619,10 @@ def _run_batch(items, client, library: Path, work: Path, batch: str, report, tim
                     report(dict(it))
                     continue
                 it["status"], it["error"] = ("cancelled" if st == "cancelled" else "error"), str(err)
+                if strict and it["status"] == "error":
+                    from .ytfind import why
+
+                    it["error"] = why(err)
             elif st in ("downloading", "running", "processing", "converting") or it["percent"] > 0:
                 begun.setdefault(it["i"], time.time())
                 it["status"] = "downloading"

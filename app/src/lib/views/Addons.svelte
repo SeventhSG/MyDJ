@@ -1,8 +1,10 @@
 <script lang="ts">
-  import { onMount } from "svelte";
+  import { onMount, untrack } from "svelte";
   import PuzzlePieceIcon from "phosphor-svelte/lib/PuzzlePieceIcon";
   import { addons, onAddonsChanged, type AddonsState } from "../engine";
   import { app } from "../state.svelte";
+  import { badges } from "../addonPages.svelte";
+  import AddonFrame from "../ui/AddonFrame.svelte";
 
   let st = $state<AddonsState | null>(null);
   let loadError = $state("");
@@ -18,16 +20,19 @@
     deck: "Skip, go back, pause, resume and set the volume",
     announce: "Speak over the mix",
     set: "Build a new set from the library and start it",
+    download: "Look songs up on YouTube and download the ones it picks into your library",
   };
   const ACTIONS: Record<string, string> = {
     status: "checked the deck", search: "searched the library", request: "requested a song",
     skip: "skipped", back: "went back", pause: "paused", resume: "resumed", volume: "set the volume",
     announce: "made an announcement", library: "read the library", prepare: "started a new set",
+    "find-online": "looked a song up on YouTube", download: "started a download", "download-stop": "stopped a download",
   };
 
   async function load(fillForm = false) {
     try {
       st = await addons.state();
+      badges.take(st.addons);
       loadError = "";
       if (fillForm) {
         listen = st.listen;
@@ -39,10 +44,17 @@
   }
 
   onMount(() => {
-    load(true);
-    const un = onAddonsChanged(() => load());
+    const un = onAddonsChanged(() => { if (app.view === "addons") load(); });
     return () => { un.then((f) => f()); };
   });
+
+  // Back on this view: an addon may have been installed or updated in the meantime.
+  $effect(() => { if (app.view === "addons") untrack(() => load(!st)); });
+
+  // Addons with a page of their own come first, each under its name. "manage" is the list.
+  const pages = $derived(st?.addons.filter((a) => a.enabled && a.page) ?? []);
+  let picked = $state<string | null>(null);
+  const tab = $derived(picked === "manage" || !pages.length ? "manage" : pages.some((p) => p.id === picked) ? picked! : pages[0].id);
 
   async function toggle(id: string, on: boolean) {
     try {
@@ -107,10 +119,26 @@
   const fmt = (t: number) => new Date(t * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 </script>
 
-<section class="prefs addons">
+{#if pages.length}
+  <div class="tabs">
+    <div class="seg" role="group" aria-label="Addons">
+      {#each pages as p (p.id)}
+        <button aria-pressed={tab === p.id} onclick={() => (picked = p.id)}>{p.name}{#if badges.by[p.id]}<b>{badges.by[p.id]}</b>{/if}</button>
+      {/each}
+      <button aria-pressed={tab === "manage"} onclick={() => (picked = "manage")}>Manage addons</button>
+    </div>
+  </div>
+{/if}
+{#each pages as p (`${p.id} ${p.version}`)}
+  <div class="page" hidden={tab !== p.id}>
+    {#if !p.running}<p class="stopped" role="status">{p.name} is not running. MyDJ keeps starting it. If this stays, turn it off and on under Manage addons.</p>{/if}
+    <AddonFrame id={p.id} name={p.name} running={p.running} />
+  </div>
+{/each}
+<section class="prefs addons" hidden={tab !== "manage"}>
   <div class="prefs-in">
   <h1 class="h1">Addons</h1>
-  <p class="muted lead">Addons are helpers outside MyDJ, such as a voice assistant, that run the deck for you. Each one gets its own key and only the parts of MyDJ it asked for.</p>
+  <p class="muted lead">Addons are helpers, such as a voice assistant, that run the deck for you. Each one gets its own key and only the parts of MyDJ it asked for.</p>
 
   {#if loadError}
     <p class="err small">Could not read the addons: {loadError}</p>
@@ -140,10 +168,11 @@
             <span class="label">Can</span>
             <ul class="perms">
               {#each a.permissions as p}<li>{PERMS[p] ?? p}</li>{/each}
-              {#if !a.permissions.length}<li class="muted">Nothing yet: its manifest asks for no permissions</li>{/if}
+              {#if a.program}<li>Run its own program on this PC, with the rights of your Windows account. Only turn it on if you trust who made it</li>{/if}
+              {#if !a.permissions.length && !a.program}<li class="muted">Nothing yet: its manifest asks for no permissions</li>{/if}
             </ul>
           </div>
-          {#if a.enabled}
+          {#if a.enabled && !a.program}
             <div class="field">
               <span class="label">Key</span>
               <div class="inline">
@@ -214,6 +243,11 @@
 </section>
 
 <style>
+  .tabs { flex: none; padding: 12px 32px; border-bottom: 1px solid var(--line); }
+  .seg b { margin-left: 6px; padding: 0 5px; border-radius: 8px; background: var(--accent); color: var(--accent-ink); font-size: 11px; }
+  .page { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+  .page[hidden], .prefs[hidden] { display: none; }
+  .stopped { margin: 0; padding: 10px 32px; background: var(--panel); border-bottom: 1px solid var(--line); font-size: 13px; }
   .empty { display: flex; gap: 16px; align-items: start; padding: 24px; border: 1px dashed var(--line-hi); border-radius: var(--radius); color: var(--muted); }
   .empty p { margin: 6px 0 0; max-width: 56ch; }
   .empty .h2 { color: var(--text); }

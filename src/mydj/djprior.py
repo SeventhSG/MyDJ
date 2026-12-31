@@ -28,7 +28,7 @@ KIND = {"blend": "long", "mashup": "long", "trade": "long", "bass_swap": "long",
         "cut": "drop", "echo_cut": "drop", "roll_drop": "drop", "acapella_drop": "drop", "echo_out": "drop",
         "spinback": "drop", "brake": "drop",
         "lyric_loop": "loop", "loop_roll": "loop", "vocal_over_loop": "loop", "bend": "loop",
-        "ease": "soft", "filter_out": "soft", "fade": "soft",
+        "ease": "soft", "filter_out": "soft", "fade": "soft", "filter_echo": "soft",
         # djmoves (2026-12-13)
         "drop_swap": "drop", "vocal_throw": "drop", "reverse_in": "drop", "stutter_in": "loop", "gate_chop": "drop",
         "scratch_out": "drop", "freeze_wash": "soft", "ride": "long", "double_drop": "long", "juggle": "quick"}
