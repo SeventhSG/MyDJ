@@ -548,10 +548,15 @@
         </div>
         {#each upNext as d, i}
           {@const tr = tl?.transitions[d.index - 1]}
-          <div class="qrow" title={[d.genre, d.vibe].filter(Boolean).join(", ")}>
+          <!-- svelte-ignore a11y_no_static_element_interactions -->
+          <div class="qrow song" class:going={app.jumping === d.path} title={["Double click to go to this song", d.genre, d.vibe].filter(Boolean).join(", ")}
+            ondblclick={(e) => { if (!(e.target as HTMLElement).closest("select")) void app.jumpTo(d.path); }}>
             <span class="mono muted">{String(i + 1).padStart(2, "0")}</span>
-            <span class="qt">{d.title}</span>
-            {#if tr && tr.alternatives?.length}
+            <button class="qt" aria-label={`${d.title}. Press Enter to go to this song`}
+              onkeydown={(e) => { if (e.key === "Enter") { e.preventDefault(); void app.jumpTo(d.path); } }}>{d.title}</button>
+            {#if app.jumping === d.path}
+              <span class="getting" role="status">Getting ready</span>
+            {:else if tr && tr.alternatives?.length}
               <select class="move-choice" aria-label={`Transition into ${d.title}`} title="Choose a transition before the outgoing deck is buffered"
                 disabled={changing || ((app.playing || T > 0) && (tl?.decks[tr.a]?.start ?? 0) < T + 75)}
                 value={tr.move} onchange={(e) => { const move = e.currentTarget.value; e.currentTarget.value = tr.move; void choose(tr.a, move); }}>
@@ -565,7 +570,9 @@
           {#if !tl?.queue?.length}<p class="muted">That is the last song. Add a request from the library.</p>{/if}
         {/each}
         {#each tl?.queue ?? [] as q, i (q.path)}
-          <div class="qrow waiting" title="In the set. Its transition is still being planned.">
+          <!-- svelte-ignore a11y_no_static_element_interactions -->
+          <div class="qrow waiting" title="In the set. Its transition is still being planned."
+            ondblclick={() => app.toast(`${q.title} is still being planned into the set. Try again in a moment.`)}>
             <span class="mono muted">{String(upNext.length + i + 1).padStart(2, "0")}</span>
             <span class="qt">{q.title}</span>
             <span class="mono muted">{q.bpm?.toFixed(0) ?? ""}</span><span class="mono muted">{q.key ?? ""}</span>
@@ -814,6 +821,11 @@
   .move-choice:disabled { color: var(--text-2); }
   .qrow .mono:first-child { text-align: left; }
   .qt { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  button.qt { padding: 0; border: 0; background: none; color: inherit; font: inherit; text-align: left; cursor: default; }
+  .qrow.song { user-select: none; touch-action: manipulation; border-radius: 4px; }
+  .qrow.song:hover { background: var(--raise); }
+  .qrow.going .qt { color: var(--accent); }
+  .getting { grid-column: 3 / -1; width: max-content; justify-self: end; font-size: 11px; color: var(--accent); }
   .qrow.waiting .qt { color: var(--muted); }
 
   /* Compact (most screens, 1080p included): a little less air. */

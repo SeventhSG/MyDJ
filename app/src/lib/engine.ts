@@ -131,13 +131,19 @@ export function onAddonsChanged(cb: () => void): Promise<UnlistenFn> {
 
 export const ai = <T = unknown>(cmd: string, args: Record<string, unknown> = {}) => invoke<T>("ai_call", { cmd, args });
 
+/** Files MyDJ can make again: how much, and what could not be deleted. */
+export interface CacheReport { bytes: number; files: number; failed: number; why: string }
+
 export const engine = {
   ping: () => ai<{ pong: boolean }>("ping"),
   openLogs: () => invoke<void>("open_logs"),
   setupStatus: () => invoke<EngineSetup | null>("engine_setup"),
   setupRetry: () => invoke<boolean>("engine_setup_retry"),
   scan: (folders: string[]) => ai<{ files: string[]; added?: Record<string, number | null> }>("library.scan", { folders }),
-  analyze: (paths: string[]) => ai<{ tracks: Track[] }>("library.analyze", { paths }),
+  /** The genre MyDJ hears in songs it has learned, by path. Reads its cache only. */
+  genres: (paths: string[]) => ai<{ genres: Record<string, string> }>("library.genres", { paths }),
+  /** first: somebody waits for this one song, so it goes in front of background learning. */
+  analyze: (paths: string[], first = false) => ai<{ tracks: Track[] }>("library.analyze", first ? { paths, first } : { paths }),
   plan: (paths: string[], mood: string, keepOrder: boolean, genres: Record<string, string> = {}, creativity = 50,
          vibeMix = false, journey?: EnergyPoint[]) =>
     ai<Timeline>("set.plan", { paths, mood, keep_order: keepOrder, genres, creativity, vibe_mix: vibeMix, journey }),
@@ -199,6 +205,9 @@ export const engine = {
   voiceDrop: (id: number) => invoke<void>("voice_drop", { id }),
   voiceDuck: (level: number) => invoke<void>("voice_duck", { level }),
   /** The soundboard: every sound file in the sounds folder. */
+  prepareAt: (index: number, t: number) => ai<{ rendered: number[] }>("set.prepare", { index, t }),
+  cacheSize: () => ai<CacheReport>("cache.size"),
+  cacheClear: () => ai<CacheReport>("cache.clear"),
   sounds: () => ai<{ sounds: Sound[]; folder: string }>("sfx.list"),
   soundsFolder: () => invoke<void>("sfx_folder"),
   soundsLoad: (ids: string[]) => invoke<number>("sfx_load", { ids }),

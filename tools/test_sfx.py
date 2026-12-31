@@ -17,6 +17,8 @@ class PadTests(unittest.TestCase):
         self.folder.mkdir()
         (self.folder / ".made").touch()
         self.enterContext(patch.object(sfx, "sounds_dir", return_value=self.folder))
+        self.pack = sfx.PACK
+        self.enterContext(patch.object(sfx, "PACK", self.root / "none"))
 
     def decode(self, name, data):
         sf.write(self.folder / name, data, sfx.RATE)
@@ -47,3 +49,26 @@ class PadTests(unittest.TestCase):
         for name in ("../outside.wav", str(self.root / "outside.wav"), ".made", "missing.wav"):
             with self.assertRaises(ValueError):
                 sfx.decode(name, self.root)
+
+    def test_shipped_sounds_arrive_once(self):
+        shipped = [f for f in self.pack.iterdir() if f.suffix.lower() in sfx.EXTS]
+        self.assertEqual(len(shipped), 26)
+        credits = (self.pack / "MyDJ sounds credits.txt").read_text(encoding="utf-8")
+        (self.folder / ".made").unlink()
+        (self.folder / "air horn.MP3").write_bytes(b"mine")
+        with patch.object(sfx, "PACK", self.pack):
+            pads = sfx.board()["sounds"]
+            self.assertEqual(len(pads), 29)                       # with the three MyDJ makes
+            for f in shipped:
+                self.assertIn(f"{f.stem} | ", credits)
+                self.assertNotEqual(sfx._kind(f.stem), "other", f.name)
+            self.assertEqual((self.folder / "air horn.MP3").read_bytes(), b"mine")
+            for f in shipped:
+                if f.stem != "Air horn":
+                    self.assertGreater(sfx.decode(f.name, self.root)["seconds"], 0.05)
+            (self.folder / "Laser.mp3").unlink()
+            self.assertNotIn("Laser", [p["name"] for p in sfx.board()["sounds"]])
+
+
+if __name__ == "__main__":
+    unittest.main()

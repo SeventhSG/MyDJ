@@ -864,7 +864,7 @@ pub const PHONE_COMMANDS: &[&str] = &[
 /// The engine commands a phone may run. Anything else stays at the PC: what installs, or reads and
 /// writes files anywhere (deck files, transition videos).
 pub const PHONE_AI: &[&str] = &[
-    "ping", "library.scan", "library.analyze", "set.plan", "set.state", "set.fine", "set.request", "set.append",
+    "ping", "library.scan", "library.analyze", "library.genres", "set.plan", "set.state", "set.fine", "set.request", "set.append",
     "set.focus", "set.saved", "set.clear", "move.rate", "move.note", "move.noted", "sfx.list", "voice.list",
     "fetch", "fetch.cancel", "youtube.search", "youtube.list", "soundcloud.search",
     "offline.make", "offline.list", "offline.read", "offline.drop", "offline.cancel",
@@ -920,7 +920,7 @@ pub fn phone_ai(settings: &Value, cmd: &str, mut args: Value) -> Result<Value, S
             }
             args = json!({ "folders": list });
         }
-        "library.analyze" | "set.plan" | "set.append" | "set.request" => {
+        "library.analyze" | "library.genres" | "set.plan" | "set.append" | "set.request" => {
             let songs = match cmd {
                 "set.request" => args.get("path").and_then(Value::as_str).map(|p| vec![p.to_string()]),
                 _ => args.get("paths").and_then(strings),

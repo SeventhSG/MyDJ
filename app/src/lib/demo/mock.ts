@@ -11,6 +11,8 @@ const local = Object.values(import.meta.glob("./demo.local.json", { eager: true,
   (typeof bundled & { fine?: Record<string, number[][]> }) | undefined;
 const demo = local ?? bundled;
 
+let demoCache = 21.4 * 2 ** 30;
+
 export function installDemo() {
   const saved = JSON.parse(localStorage.getItem("mydj.settings") ?? "{}");
   if (!saved.folders?.length) localStorage.setItem("mydj.settings", JSON.stringify({ ...saved, folders: ["C:/Music/New Year"] }));
@@ -27,8 +29,47 @@ export function installDemo() {
     if (cmd === "ai_call") {
       const c = args.cmd as string;
       if (c === "ping") return { pong: true, version: 1 };
-      if (c === "library.scan") return { files: demo.files };
-      if (c === "library.analyze") return { tracks };
+      if (c === "library.scan") return { files: new URLSearchParams(location.search).has("twice") ? [...demo.files, demo.files[0]] : demo.files };
+      if (c === "library.analyze") return new URLSearchParams(location.search).has("badsong")
+        ? { tracks: (args.args.paths as string[]).map((path) => ({ path, error: "The disk is full" })) } : { tracks };
+      if (c === "set.prepare") {
+        await new Promise((r) => setTimeout(r, 2000));
+        return { rendered: [args.args.index] };
+      }
+      if (c === "cache.size") return { bytes: demoCache, files: demoCache ? 6890 : 0, failed: 0, why: "" };
+      if (c === "cache.clear") {
+        await new Promise((r) => setTimeout(r, 1500));
+        if (new URLSearchParams(location.search).has("slow")) throw "MyDJ is listening to a song. It pauses after this one: try again in a minute or two.";
+        const bytes = demoCache; demoCache = 0;
+        return { bytes, files: 6890, failed: 0, why: "" };
+      }
+      if (c === "library.genres") return { genres: Object.fromEntries((args.args.paths as string[]).map((p, i) => [p, ["Hip hop", "Pop folk", "Dance", "Pop"][i % 4]])) };
+      // ?slow: a prep and a deck import that take their time, with everything the real engine sends.
+      const slow = new URLSearchParams(location.search).get("slow");
+      const tell = (name: string, data: object) => emit("ai://event", { name, data });
+      const rest = (ms: number) => new Promise((r) => setTimeout(r, ms));
+      if (c === "set.plan" && slow !== null) {
+        const paths = args.args.paths as string[];
+        if (slow === "low") { await tell("notice", { message: "Drive C: is almost full (0.9 GB left). MyDJ needs about 2.1 GB there for 19 new songs. Free at least 1.2 GB, or prep may slow down or stop." }); }
+        for (let i = 0; i < paths.length; i++) {
+          await tell("progress", { task: "analyze", i, n: paths.length, path: paths[i] });
+          for (const [kind, n] of [["beats", 4], ["stems", 30]] as const) for (let k = 0; k < n; k++) {
+            await tell("song_work", { path: paths[i], kind, stage: "run", i: k, n, device: slow === "low" ? "cpu" : "gpu" });
+            await rest(150);
+          }
+          if (slow === "low" && i === 1) throw "This PC is low on memory (about 0.8 GB left, MyDJ needs about 4.0 GB). Close other programs and free at least 4.1 GB on drive C:, which Windows uses as extra memory, then prep again.";
+        }
+      }
+      if (c === "deck.import") {
+        const total = 9.1 * 2 ** 30, n = 97;
+        for (let k = 0; k <= 60; k++) {
+          const part = k < 40 ? "learned" : "songs", i = k < 40 ? 0 : Math.floor(((k - 40) / 20) * n);
+          await tell("progress", { task: "deck", stage: "import", i, n, title: part === "songs" ? `Demo artist - Demo song ${i + 1}` : null, done: (total * k) / 60, total, part });
+          await rest(150);
+          if (slow === "low" && k === 30) throw "The disk filled up. Free some space on C: and import the deck again: it goes on where it stopped";
+        }
+        return { name: "New Year", folder: "C:/Music/New Year", mood: "normal", focus: "off", relearn: 0, songs: demo.files.slice(0, 5).map((p: string) => ({ path: p, title: p, genre: "" })) };
+      }
       if (c === "set.plan" || c === "set.request") return tl;
       // The phone layout opens with the set already on the PC's decks.
       if (c === "set.state" && phoneDemo) return { timeline: tl, streaming: false, mood: "normal", ready: tl.decks.map((_: unknown, i: number) => i) };
@@ -75,7 +116,11 @@ export function installDemo() {
       if (c === "sfx.list") return { folder: "C:/Users/demo/AppData/Local/MyDJ/sounds", sounds: [
         ["Air horn", "horn"], ["Dub siren", "siren"], ["Sub drop boom", "boom"], ["Reverse cymbal", "sweep"],
         ["Crowd cheer", "crowd"], ["Laser", "laser"], ["Record scratch", "scratch"], ["Hey shout", "crowd"],
-        ["Tape rewind", "rewind"], ["Noise riser", "sweep"]].map(([name, kind]) => ({ id: `${name}.mp3`, name, kind })) };
+        ["Tape rewind", "rewind"], ["Noise riser", "sweep"], ["Air horn long", "horn"], ["Conga slap", "percussion"], ["Crowd yay", "crowd"],
+        ["Explosion boom", "boom"], ["Finger snap", "percussion"], ["Group hey", "shout"], ["Hand clap", "percussion"], ["Live kick", "percussion"],
+        ["Live snare", "percussion"], ["Rising siren", "siren"], ["Room applause", "crowd"], ["Stick swoosh", "sweep"], ["Vinyl stop", "scratch"],
+        ["Whistle", "whistle"], ["Woo yeah shout", "shout"], ["Wood tambourine", "percussion"],
+        ["MyDJ boom", "boom"], ["MyDJ horn", "horn"], ["MyDJ siren", "siren"]].map(([name, kind]) => ({ id: `${name}.mp3`, name, kind })) };
       // Saved decks: the demo plan with a silent sound file of the same length.
       if (c === "offline.make" || c === "offline.read") {
         const secs = Math.ceil(tl.duration), rate = 3000, wav = new Uint8Array(44 + secs * rate).fill(128);
@@ -103,6 +148,7 @@ export function installDemo() {
       }
     }
     // Voices are never spoken in the demo: it has no audio.
+    if (cmd === "plugin:dialog|open") return "D:/New Year.mydjdeck";
     if (cmd === "voice_say") return { seconds: 2.4, voice: "demo", note: null };
     if (cmd === "voice_play") return 2.4;
     // The soundboard is silent in the demo, like the voices.

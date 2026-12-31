@@ -1,8 +1,9 @@
 """The soundboard: short one-shot sounds (horns, sirens, booms) fired over the music.
 
 Sounds live in %LOCALAPPDATA%/MyDJ/sounds: any audio file put there shows up as a pad. MyDJ makes
-three of its own the first time (a horn, a siren and a sub boom), so the board is never empty and
-the app never ships someone else's recordings.
+three of its own the first time (a horn, a siren and a sub boom) and puts the recordings it ships
+beside them (sounds/ in this package: public domain only, see the credits file there). Each comes
+once: a sound the user deletes stays deleted, and a file of theirs is never written over.
 
 Each sound is decoded to interleaved stereo float32 at RATE, its leading silence trimmed, cut to
 MAX_S and levelled so every pad hits about as hard, then handed to the audio core as a file.
@@ -11,8 +12,11 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
 import subprocess
+import sys
 import tempfile
+import threading
 from pathlib import Path
 
 import numpy as np
@@ -24,7 +28,9 @@ MAX_RMS = 0.22          # ceiling for a sustained 100 ms hit, about -13 dBFS
 EXTS = {".mp3", ".wav", ".ogg", ".flac", ".m4a", ".aac", ".opus", ".aiff", ".aif"}
 # What a pad is, from its file name: the deck uses this to pick a colour and an icon, and MyDJ
 # (later) to pick a sound that suits the genre.
-KINDS = (("horn", "horn"), ("siren", "siren"), ("boom", "boom"), ("impact", "boom"), ("explo", "boom"),
+KINDS = (*((word, "meme") for word in ("fahh", "bruh", "oh no", "deep boom", "vine boom", "trombone", "cricket", "rimshot",
+                                       "buzzer", "right ding", "boing", "dun dun", "slide whistle")),
+         ("horn", "horn"), ("siren", "siren"), ("boom", "boom"), ("impact", "boom"), ("explo", "boom"),
          ("cymbal", "sweep"), ("riser", "sweep"), ("sweep", "sweep"), ("crowd", "crowd"), ("cheer", "crowd"),
          ("laser", "laser"), ("zap", "laser"), ("whistle", "whistle"), ("scratch", "scratch"),
          ("rewind", "rewind"), ("applause", "crowd"), ("shout", "shout"), ("hey", "shout"),
@@ -35,6 +41,9 @@ KINDS = (("horn", "horn"), ("siren", "siren"), ("boom", "boom"), ("impact", "boo
 HOT = ("Air horn", "Group hey", "Woo yeah shout", "Crowd cheer",
        "Hand clap", "Finger snap", "Live kick", "Live snare",
        "Record scratch", "Vinyl stop", "Dub siren", "Sub drop boom")
+
+
+_setup = threading.Lock()
 
 
 def sounds_dir() -> Path:
@@ -113,11 +122,47 @@ def _ensure_own(d: Path) -> None:
     mark.write_text("MyDJ made its own sounds here once. Delete one and it stays deleted.\n", encoding="utf-8")
 
 
+PACK = Path(__file__).parent / "sounds"
+
+
+def _ensure_pack(d: Path) -> None:
+    """Copy the shipped sounds that this PC has not had yet. ".pack" lists the ones it had."""
+    if not PACK.is_dir():
+        return
+    mark = d / ".pack"
+    try:
+        had = set(mark.read_text(encoding="utf-8").splitlines())
+    except (OSError, ValueError):
+        had = set()
+    new = [f for f in sorted(PACK.iterdir()) if f.is_file() and f.name not in had]
+    if not new:
+        return
+    have = {p.name.casefold() for p in d.iterdir()}
+    for f in new:
+        if f.name.casefold() not in have:
+            tmp = d / (f.name + ".part")
+            try:
+                shutil.copyfile(f, tmp)
+                tmp.replace(d / f.name)
+            except OSError as e:             # a full disk: the rest comes next time
+                tmp.unlink(missing_ok=True)
+                print(f"soundboard: could not add {f.name}: {e}", file=sys.stderr, flush=True)
+                continue
+        had.add(f.name)
+    mark.write_text("\n".join(sorted(had)) + "\n", encoding="utf-8")
+
+
 # ---- the board ---------------------------------------------------------------------------------
 
 def board() -> dict:
     d = sounds_dir()
-    _ensure_own(d)
+    with _setup:                     # the soundboard and the automatic sounds ask at the same time
+        try:
+            _ensure_own(d)
+            _ensure_pack(d)
+        except OSError as e:
+            print(f"soundboard: could not add MyDJ's sounds: {e}", file=sys.stderr, flush=True)
+            d.mkdir(parents=True, exist_ok=True)
     items = []
     ranks = {name.casefold(): i for i, name in enumerate(HOT)}
     for f in sorted(d.iterdir(), key=lambda p: (p.name in OWN, ranks.get(p.stem.casefold(), len(HOT)), p.name.lower())):

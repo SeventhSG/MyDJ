@@ -21,6 +21,7 @@
   import AiSetup from "$lib/views/AiSetup.svelte";
   import EngineSetup from "$lib/views/EngineSetup.svelte";
   import DownloadBar from "$lib/ui/DownloadBar.svelte";
+  import DeckJobBar from "$lib/ui/DeckJobBar.svelte";
   import Logo from "$lib/ui/Logo.svelte";
   import { openUrl } from "@tauri-apps/plugin-opener";
   import VinylRecordIcon from "phosphor-svelte/lib/VinylRecordIcon";
@@ -172,11 +173,24 @@
   </header>
 
   <main class="body">
-    {#if app.view === "deck"}<Deck />
-    {:else if app.view === "library"}<Library />
-    {:else if app.view === "visuals"}<Visualizer source={appSource} />
-    {:else if app.view === "announce"}<Announce />
-    {:else if app.view === "settings"}<Settings />{/if}
+    <!-- An error on one page stays on that page: the tabs and the music go on. -->
+    {#key app.view}
+      <svelte:boundary onerror={(e) => console.error(`${app.view}:`, e)}>
+        {#if app.view === "deck"}<Deck />
+        {:else if app.view === "library"}<Library />
+        {:else if app.view === "visuals"}<Visualizer source={appSource} />
+        {:else if app.view === "announce"}<Announce />
+        {:else if app.view === "settings"}<Settings />{/if}
+        {#snippet failed(error, reset)}
+          <div class="broken" role="alert">
+            <h1>This page could not be shown</h1>
+            <p>The music is not affected, and the other tabs still work.</p>
+            <p class="mono small">{(error instanceof Error ? error.message : String(error)).split("\n")[0].slice(0, 200)}</p>
+            <button class="btn primary" onclick={reset}>Try again</button>
+          </div>
+        {/snippet}
+      </svelte:boundary>
+    {/key}
     {#if addonsSeen}<div class="keep" hidden={app.view !== "addons"}><Addons /></div>{/if}
   </main>
 </div>
@@ -190,6 +204,7 @@
 {#if app.clip}{#key app.clip}<ClipMaker want={app.clip} />{/key}{/if}
 {#if app.engineSetup}<EngineSetup />{/if}
 {#if app.bgDownload && !onPhone}<DownloadBar />{/if}
+{#if (app.deckJob || app.deckResult) && !onPhone}<DeckJobBar />{/if}
 
 <div class="toasts" class:phone={onPhone} aria-live="polite">
   {#each app.toasts as t (t.id)}
@@ -288,4 +303,7 @@
   }
   @keyframes fall { to { transform: translate3d(var(--dx), var(--fall), 0); } }
   @media (prefers-reduced-motion: reduce) { .snow { display: none; } }
+  .broken { place-self: center; margin: auto; max-width: 440px; padding: 24px; display: grid; gap: 10px; justify-items: start; }
+  .broken h1 { font-size: 18px; margin: 0; }
+  .broken p { margin: 0; color: var(--text-2); overflow-wrap: anywhere; }
 </style>

@@ -392,8 +392,8 @@ def analyze_file(path: str | Path, use_cache: bool = True) -> TrackAnalysis:
 
     # Beat tracking runs in the AI helper, on the graphics card if there is one (see gpu.py).
     from . import gpu, onnxrt
-    got = gpu.beats(mono) if sr == audio.SR else None
-    raw_beats, raw_downbeats = got if got is not None else onnxrt.beats(mono, sr)
+    got = gpu.beats(mono, str(path)) if sr == audio.SR else None
+    raw_beats, raw_downbeats = got if got is not None else gpu.here(onnxrt.beats, mono, sr)
     beats, downbeats, bpm, stability, _ = _refine_grid(
         np.asarray(raw_beats), np.asarray(raw_downbeats), mono, sr, x.shape[1] / sr
     )

@@ -70,10 +70,7 @@ impl Sidecar {
             if let Ok(joined) = std::env::join_paths(paths) {
                 cmd.env("PATH", joined);
             }
-            let plain = |p: &std::path::Path| p.display().to_string().trim_start_matches(r"\\?\").to_string();
-            // Off Windows the command is split like a shell does, and "Application Support" has a space.
-            let q = if cfg!(windows) { "" } else { "'" };
-            cmd.env("YT7TH_ENGINE_CMD", format!("{q}{}{q} {q}{}{q} --serve", plain(&python), plain(&yt.join("main.py"))));
+            let yt = PathBuf::from(yt.display().to_string().trim_start_matches(r"\\?\"));
             cmd.env("MYDJ_YT7TH_DIR", yt);
         }
         #[cfg(windows)]

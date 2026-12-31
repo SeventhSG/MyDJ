@@ -49,7 +49,9 @@ NEAR = {("rap", "pop"), ("pop", "club"), ("pop", "folk"), ("folk", "club"), ("po
 _CYR = re.compile(r"[Ѐ-ӿ]")
 _GRK = re.compile(r"[Ͱ-Ͽ]")
 _TUR = re.compile(r"[ğĞışŞİçÇöÖüÜ]")
+_LANGS = {"mk": "bg", "ru": "bg", "sr": "bg", "uk": "bg"}      # sung in a language the network files under Bulgarian
 _memo: dict[str, dict] = {}
+_heard: dict[str, str] = {}      # guesses() by fingerprint
 
 
 def genre_gap(a: str, b: str) -> int:
@@ -185,8 +187,7 @@ def language(ta, measure: bool = True) -> str:
     d = features(ta, measure=measure)
     lang = d.get("lang") or ""
     if lang:
-        return {"bg": "bg", "mk": "bg", "ru": "bg", "sr": "bg", "uk": "bg", "tr": "tr", "el": "el"}.get(lang, "en"
-                                                                                                 if lang == "en" else lang)
+        return _LANGS.get(lang, lang)
     return _lang_from_title(ta.title) or ""
 
 
@@ -230,6 +231,36 @@ def auto_genre(ta, vm, measure: bool = True) -> str:
     if lang == "el":
         return "Greek"
     return {"rap": "Hip hop", "dance": "Dance", "rock": "Rock", "chill": "Chill"}.get(st, "Pop")
+
+
+def guesses(paths) -> dict[str, str]:
+    """The genre MyDJ hears in each song, from the network's cached numbers only: nothing is
+    decoded or measured here. Songs that are not learned yet are left out."""
+    from pathlib import Path
+
+    from .analysis import fingerprint
+    from .genrenet import label
+
+    out = {}
+    for p in paths:
+        try:
+            path = Path(p).resolve()
+            fp = fingerprint(path)
+            if fp in _heard:
+                out[p] = _heard[fp]
+                continue
+            d = _memo.get(fp) or {}
+            if not d.get("emb"):
+                d = json.loads(_cache_path(fp).read_text(encoding="utf-8"))
+            if d.get("v") != GENRE_VERSION:
+                continue
+            lang = _LANGS.get(d.get("lang") or "", d.get("lang") or "") or _lang_from_title(path.stem)
+            g = label(d, lang)
+        except (OSError, ValueError, TypeError, AttributeError):
+            continue
+        if g:
+            out[p] = _heard[fp] = g
+    return out
 
 
 def vibe(ta, vm, energy: float = 0.0) -> str:

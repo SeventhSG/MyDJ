@@ -26,6 +26,9 @@ const AI_COMMANDS: &[&str] = &[
     "ping",
     "library.scan",
     "library.analyze",
+    "library.genres",
+    "cache.size", "cache.clear",
+    "set.prepare",
     "set.plan", "set.state", "set.fine",
     "set.request",
     "set.append",
@@ -195,7 +198,7 @@ async fn ai_call(state: State<'_, AppState>, cmd: String, args: Value) -> Result
     }
     // These listen to songs, which takes the AI models: without them each song would fail.
     if setup::models_missing()
-        && matches!(cmd.as_str(), "library.analyze" | "set.plan" | "set.request" | "set.append" | "deck.import")
+        && matches!(cmd.as_str(), "library.analyze" | "set.plan" | "set.request" | "set.append")
     {
         return Err("MyDJ is still downloading its AI models. Mixing works as soon as that is done.".into());
     }
@@ -507,7 +510,7 @@ async fn sound_ready(state: &AppState, id: &str) -> Result<(Arc<Vec<f32>>, u32),
 #[tauri::command]
 async fn sfx_load(state: State<'_, AppState>, ids: Vec<String>) -> Result<usize, String> {
     let mut n = 0;
-    for id in ids.iter().take(32) {
+    for id in ids.iter().take(64) {
         if sound_ready(&state, id).await.is_ok() {
             n += 1;
         }

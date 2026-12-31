@@ -3,7 +3,7 @@
   import SetJourney from "../ui/SetJourney.svelte";
   import type { EnergyPoint } from "../engine";
   // The questions MyDJ asks before it takes over: the room, the order, the songs. Then it preps.
-  import { app, type Mood } from "../state.svelte";
+  import { app, titleFromPath, type Mood } from "../state.svelte";
   import XIcon from "phosphor-svelte/lib/XIcon";
   import Logo from "../ui/Logo.svelte";
 
@@ -15,6 +15,7 @@
   ];
 
   let step = $state(0);
+  app.prepNote = "";      // what was wrong the last time may not be any more
   const songs = $derived(app.selected.length >= 2 ? app.selected : app.tracks.map((t) => t.path));
   const key = "mydj.setJourney";
   function loadJourney(): { enabled: boolean; points: EnergyPoint[] } {
@@ -35,6 +36,25 @@
     try { localStorage.setItem(key, JSON.stringify(journey)); } catch { /* Still usable for this set. */ }
     step = 1;
   }
+
+  // How far prep is, with the song being worked on counted in parts: beats are about a tenth of it.
+  const prep = $derived.by(() => {
+    const p = app.progress;
+    if (p?.task !== "analyze" || !p.n) return null;
+    const i = p.i ?? 0, w = app.songWork;
+    const file = (x?: string) => (x ?? "").split(/[\\/]/).pop() ?? "";
+    const same = !!w && file(w.path) === file(p.path);
+    const done = w?.stage === "run" && w.n ? w.i / w.n : 0;
+    return {
+      i, n: p.n, title: titleFromPath(p.path ?? ""),
+      share: (i + (same ? (w!.kind === "stems" ? 0.1 + 0.85 * done : 0.1 * done) : 0)) / p.n,
+      line: !w ? "" : w.stage === "download" ? "Getting an AI model"
+        : w.stage === "load" ? "Loading an AI model"
+        : w.stage === "check" ? "Checking that the graphics card gets it right (once)"
+        : `${w.kind === "stems" ? "Separating voice and drums" : "Finding the beat"}, part ${w.i + 1} of ${w.n}${same ? "" : `, ${titleFromPath(w.path)}`}`,
+      cpu: w?.stage === "run" && w.device === "cpu",
+    };
+  });
 
   async function go() {
     app.selected = songs;
@@ -99,6 +119,7 @@
       <footer><button class="btn ghost" onclick={() => (step = 0)}>Back</button><button class="btn primary" onclick={() => (step = 2)}>Next</button></footer>
     {:else if step === 2}
       <h2 class="q">Ready to prep {songs.length} songs?</h2>
+      {#if app.prepNote}<p class="note" role="alert">{app.prepNote}</p>{/if}
       {#if songs.length < 2}
         <p class="muted">There are not enough songs yet. Add a music folder in the library first.</p>
         <footer><button class="btn ghost" onclick={() => (step = 1)}>Back</button><button class="btn primary" onclick={() => { app.setupOpen = false; app.view = "library"; }}>Open library</button></footer>
@@ -112,9 +133,14 @@
       {/if}
     {:else}
       <h2 class="q">Listening to the songs</h2>
-      {#if app.progress?.task === "analyze" && app.progress.n}
-        <div class="pbar"><div style:transform={`scaleX(${(app.progress.i ?? 0) / app.progress.n})`}></div></div>
-        <p class="muted mono small">{app.progress.i} of {app.progress.n}</p>
+      {#if app.prepNote}<p class="note" role="alert">{app.prepNote}</p>{/if}
+      {#if prep}
+        <div class="pbar"><div style:transform={`scaleX(${prep.share})`}></div></div>
+        <div class="work">
+          <p class="small"><span class="mono">Song {Math.min(prep.i + 1, prep.n)} of {prep.n}</span> {prep.title}</p>
+          <p class="muted small">{prep.line || "Reading the song"}</p>
+          {#if prep.cpu}<p class="muted small">Running on the processor, not the graphics card. This is slower: a few minutes a song on some PCs.</p>{/if}
+        </div>
       {:else}
         <div class="pbar busy"><div></div></div>
         <p class="muted small">Planning the order and every transition</p>
@@ -152,6 +178,10 @@
   .opt.check { margin-top: 8px; width: 100%; }
   .opt.check::before { border-radius: 4px; }
   .small { font-size: 12px; }
+  .work { display: grid; gap: 4px; font-variant-numeric: tabular-nums; }
+  .work p { margin: 0; overflow-wrap: anywhere; }
+  .work .mono { margin-right: 8px; color: var(--muted); }
+  .note { margin: 0; padding: 10px 12px; border: 1px solid color-mix(in oklab, var(--danger) 60%, var(--line)); border-radius: var(--radius-sm); font-size: 13px; line-height: 1.45; }
   p { margin: 0; line-height: 1.55; }
   footer { display: flex; justify-content: space-between; padding-top: 16px; margin: 0 -24px; padding-left: 24px; padding-right: 24px; border-top: 1px solid var(--line); }
   .pbar { height: 4px; border-radius: 2px; background: var(--well); overflow: hidden; }

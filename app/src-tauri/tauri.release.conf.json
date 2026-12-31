@@ -3,6 +3,7 @@
     "resources": {
       "../../src/mydj/*.py": "engine/src/mydj/",
       "../../src/mydj/data/*": "engine/src/mydj/data/",
+      "../../src/mydj/sounds/*": "engine/src/mydj/sounds/",
       "../../pyproject.toml": "engine/pyproject.toml",
       "../../uv.lock": "engine/uv.lock",
       "../../.python-version": "engine/.python-version",

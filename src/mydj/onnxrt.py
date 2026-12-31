@@ -227,6 +227,17 @@ def build(name: str, progress=None) -> Path:
 # --------------------------------------------------------------------------- sessions
 
 _sessions: dict[str, tuple[int, object]] = {}
+TIGHT_GB = 6.0     # with less memory left than this, the models take turns
+step = None        # the helper sets this: step(stage, done, total, device), called as the work moves on
+
+
+def _step(stage: str, done: int = 0, total: int = 0, device: str = "") -> None:
+    if step is not None:
+        step(stage, done, total, device)
+
+
+def _device(model) -> str:
+    return "cpu" if model.get_providers()[0] == "CPUExecutionProvider" else "gpu"
 
 
 def _gpu_provider() -> tuple[str, dict] | None:
@@ -235,8 +246,13 @@ def _gpu_provider() -> tuple[str, dict] | None:
         return None
     import onnxruntime as ort
 
+    from . import hardware
+
     have = ort.get_available_providers()
     if "DmlExecutionProvider" in have:
+        cards = hardware.adapters()
+        if cards:            # named outright: Windows' own preference can point at the integrated chip
+            return "DmlExecutionProvider", {"device_id": str(cards[0].index)}
         # The fastest card, not the first one: on a laptop the first is usually the integrated one.
         return "DmlExecutionProvider", {"performance_preference": "high_performance", "device_filter": "gpu"}
     if "CoreMLExecutionProvider" in have:
@@ -249,6 +265,9 @@ def _open(path: Path, threads: int, provider: tuple[str, dict] | None):
 
     so = ort.SessionOptions()
     so.log_severity_level = 3
+    # The arena keeps every buffer it ever took: htdemucs held 8.2 GB with it and 3.1 GB without,
+    # at the same speed and with the same output (measured 2026-12-31, 6 threads).
+    so.enable_cpu_mem_arena = False
     so.intra_op_num_threads = max(1, threads)
     # Waiting threads sleep instead of spinning: as fast, and the music keeps those cycles.
     so.add_session_config_entry("session.intra_op.allow_spinning", "0")
@@ -258,7 +277,8 @@ def _open(path: Path, threads: int, provider: tuple[str, dict] | None):
         # With graph fusion on, DirectML returns garbage for htdemucs.
         so.add_session_config_entry("ep.dml.disable_graph_fusion", "1")
     providers = ([provider] if provider else []) + ["CPUExecutionProvider"]
-    return ort.InferenceSession(str(path), so, providers=providers)
+    # Without its own fallback, which would quietly run on the CPU and print into the protocol.
+    return ort.InferenceSession(str(path), so, providers=providers, enable_fallback=0)
 
 
 def _probe(name: str) -> dict[str, np.ndarray]:
@@ -268,28 +288,74 @@ def _probe(name: str) -> dict[str, np.ndarray]:
     return {k: (rng.standard_normal(s) * 0.3).astype(np.float32) for k, s in shapes.items()}
 
 
-def _agrees(name: str, gpu_session, path: Path, threads: int) -> bool:
-    """Whether the graphics card computes what the CPU computes. A driver or card that gets it
-    wrong returns plausible noise, not an error. Asked once per card and runtime, then remembered."""
-    import onnxruntime as ort
-
-    from . import hardware
-
+def _checked() -> tuple[Path, dict]:
     note = models_dir() / "gpu-check.json"
-    key = "|".join([name, ort.__version__, *hardware.gpu_names(), str((DATA / f"{name}.onnx").stat().st_size)])
     try:
         seen = json.loads(note.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         seen = {}
+    return note, seen if isinstance(seen, dict) else {}
+
+
+def _check_key(name: str) -> str:
+    import onnxruntime as ort
+
+    from . import hardware
+
+    cards = hardware.adapters()
+    # The card that is used and its driver: another card or a new driver is checked again.
+    card = [cards[0].name, cards[0].driver] if cards else [*hardware.gpu_names()]
+    return "|".join([name, ort.__version__, *card, str((DATA / f"{name}.onnx").stat().st_size)])
+
+
+def _open_checked(name: str, path: Path, threads: int, provider: tuple[str, dict]):
+    """The model on the graphics card, or None if the card does not compute what the CPU computes.
+    A driver or card that gets it wrong returns plausible noise, not an error. Asked once per card,
+    driver and runtime, then remembered. The CPU goes first and is let go again before the card
+    loads the model: side by side the two took 7.9 GB."""
+    key, want = _check_key(name), None
+    seen = _checked()[1]
     if key not in seen:
-        feed = _probe(name)
-        got = gpu_session.run(None, feed)
-        want = _open(path, threads, None).run(None, feed)
-        seen[key] = all(np.isfinite(a).all() and
-                        float(np.sum((a - b) ** 2)) <= 1e-3 * float(np.sum(b ** 2)) + 1e-9
-                        for a, b in zip(got, want))
-        note.write_text(json.dumps(seen, indent=1), encoding="utf-8")
-    return bool(seen[key])
+        _step("check", 0, 2, "cpu")
+        want = _open(path, threads, None).run(None, _probe(name))
+    if seen.get(key) is False:
+        s = None
+    else:
+        _step("load", 0, 0, "gpu")
+        try:
+            s = _open(path, threads, provider)
+        except Exception as e:  # noqa: BLE001 - Windows and DirectML may count the cards differently
+            if "device_id" not in provider[1] or out_of_memory(e):
+                raise
+            print(f"Card {provider[1]['device_id']} did not open, asking Windows for its fastest: {str(e)[:200]}", file=sys.stderr, flush=True)
+            s = _open(path, threads, (provider[0], {"performance_preference": "high_performance", "device_filter": "gpu"}))
+        if want is not None:
+            _step("check", 1, 2, "gpu")
+            got = s.run(None, _probe(name))
+            good = all(np.isfinite(a).all() and
+                       float(np.sum((a - b) ** 2)) <= 1e-3 * float(np.sum(b ** 2)) + 1e-9
+                       for a, b in zip(got, want))
+            note, seen = _checked()
+            seen[key] = good
+            note.write_text(json.dumps(seen, indent=1), encoding="utf-8")
+            s = s if good else None
+    if s is None:
+        print(f"The graphics card computes {name} wrongly; the CPU does it", file=sys.stderr, flush=True)
+    return s
+
+
+_NO_MEMORY = ("8007000e", "not enough memory", "bad allocation", "bad_alloc", "failed to allocate", "unable to allocate",
+              "out of memory", "insufficient memory", "memory allocation", "paging file", "no_memory", "8876017c")
+
+
+def out_of_memory(e) -> bool:
+    """Whether an error (or the text of one) says that memory ran out, not that something is broken."""
+    if isinstance(e, MemoryError):
+        return True
+    if isinstance(e, OSError) and (e.errno == 12 or getattr(e, "winerror", None) in (8, 14, 1455)):
+        return True
+    text = str(e).lower()
+    return any(k in text for k in _NO_MEMORY)
 
 
 def session(name: str, threads: int = 0):
@@ -302,18 +368,21 @@ def session(name: str, threads: int = 0):
         if had == threads or s.get_providers()[0] != "CPUExecutionProvider":
             return s
         del _sessions[name]
-    path = build(name)
+    path = build(name, lambda line: _step("download"))
+    _step("load")
+    left = hardware.commit_free_gb()
+    if name != "genre" and left is not None and left < TIGHT_GB:
+        free()                   # one model at a time when memory is tight: loading again takes seconds
     provider = None if name == "genre" else _gpu_provider()    # tiny: not worth the card
     s = None
     if provider is not None:
         try:
-            s = _open(path, threads, provider)
-            if not _agrees(name, s, path, threads):
-                print(f"The graphics card computes {name} wrongly; the CPU does it", file=sys.stderr)
-                s = None
+            s = _open_checked(name, path, threads, provider)
         except Exception as e:  # noqa: BLE001 - an old driver or card: the CPU always works
-            print(f"The graphics card cannot run {name}: {str(e)[:200]}", file=sys.stderr)
             s = None
+            print(f"The graphics card cannot run {name}: {str(e)[:300]}", file=sys.stderr, flush=True)
+            if out_of_memory(e):
+                raise                # not the card's fault: the caller decides
     if s is None:
         s = _open(path, threads, None)
     _sessions[name] = (threads, s)
@@ -386,7 +455,9 @@ def separate(x: np.ndarray, threads: int = 0) -> np.ndarray:
     out, total = np.zeros((2, 2, n), np.float32), np.zeros(n, np.float32)
     weight = np.concatenate([np.arange(1, SEG // 2 + 1), np.arange(SEG - SEG // 2, 0, -1)]).astype(np.float32)
     weight /= weight.max()
-    for off in range(0, n, int((1 - OVERLAP) * SEG)):
+    offsets, device = range(0, n, int((1 - OVERLAP) * SEG)), _device(model)
+    for k, off in enumerate(offsets):
+        _step("run", k, len(offsets), device)
         length = min(n - off, SEG)
         start = off - (SEG - length) // 2           # a short last piece is centred on real audio
         a, b = max(0, start), min(n, start + SEG)
@@ -442,7 +513,8 @@ def beats(mono: np.ndarray, sr: int = SR, threads: int = 0) -> tuple[np.ndarray,
     if n > size - 2 * border:
         starts[-1] = n - (size - border)
     logits = [np.full(n, -1000, np.float32), np.full(n, -1000, np.float32)]
-    for s in reversed(list(starts)):         # earlier pieces overwrite later ones
+    for k, s in enumerate(reversed(list(starts))):         # earlier pieces overwrite later ones
+        _step("run", k, len(starts), _device(model))
         piece = spect[max(s, 0):min(s + size, n)]
         piece = np.pad(piece, ((max(0, -s), max(0, min(border, s + size - n))), (0, 0)))
         for total, got in zip(logits, model.run(None, {"spect": piece[None]})):

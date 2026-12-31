@@ -4,6 +4,7 @@ import { engine, onAddonCall, addons, type AddonCall, onAi, onPlayerError, onPos
 import { onPhone, phone } from "./phone.svelte";
 import { checkUpdate, type Update } from "./update";
 import { matchSongs, sameSong, songId } from "./match";
+import { outerFolders, within } from "./folders";
 import { BANDS, EQ_MAX, validGains } from "./eq";
 import { boardAt } from "./board";
 import { applyTheme, seasonalTheme } from "./themes";
@@ -103,6 +104,7 @@ function load(): Settings {
     if (typeof s.vibeMix !== "boolean") s.vibeMix = false;
     s.eq = { on: s.eq?.on === true, gains: [...(validGains(s.eq?.gains) ?? BANDS.map(() => 0))] };
     if (!Array.isArray(s.playlists)) s.playlists = [];
+    s.folders = Array.isArray(s.folders) ? outerFolders(s.folders) : [];     // one inside another was saved before 0.10.1
     if (!s.songGenre || typeof s.songGenre !== "object") s.songGenre = {};
     if (!Array.isArray(s.announcements)) s.announcements = [];
     s.intro = { ...DEFAULTS.intro, ...(s.intro ?? {}) };
@@ -154,7 +156,7 @@ export class App {
   tracks = $state<Track[]>([]);
   scanning = $state(false);
   private lastScan = 0;
-  progress = $state<{ task: string; i?: number; n?: number; title?: string; message?: string } | null>(null);
+  progress = $state<{ task: string; path?: string; i?: number; n?: number; title?: string; message?: string } | null>(null);
   aiMode = $state(false);
   setupOpen = $state(false);
   selected = $state<string[]>([]);
@@ -187,7 +189,17 @@ export class App {
   // The judge's verdict on each rendered transition (by index), as the engine hears it.
   judged = $state<Record<number, Verdict>>({});           // decks rendered and ready to play instantly
   rendering = $state<string | null>(null); // song the engine is preparing right now
-  deckJob = $state<{ stage: "export" | "import"; i: number; n: number } | null>(null);   // a deck file being written or opened
+  /** A deck file being written or opened: songs and bytes so far. part "learned" is what MyDJ knows
+   *  about the songs, copied before them on an import. */
+  deckJob = $state<{ stage: "export" | "import"; i: number; n: number; done: number; total: number; title: string | null; part: "learned" | "songs" } | null>(null);
+  /** How the last deck file ended. Stays on screen until it is closed. */
+  deckResult = $state<{ ok: boolean; title: string; text: string } | null>(null);
+  /** The song the AI models are on right now, how far they are, and on what. */
+  songWork = $state<{ path: string; kind: "stems" | "beats" | string; stage: string; i: number; n: number; device: string } | null>(null);
+  /** Something about the PC that slows or stops a prep (a full drive, no memory left). */
+  prepNote = $state("");
+  /** Genres MyDJ hears by itself, by path: shown where a song has no tag of its own. */
+  heard = $state<Record<string, string>>({});
   autoStart = $state(false);              // AI mode: start playing as soon as the first song is ready
   toasts = $state<Toast[]>([]);
   private toastId = 0;
@@ -392,6 +404,21 @@ export class App {
     return "";
   }
 
+  private heardTimer: ReturnType<typeof setTimeout> | null = null;
+  /** Ask for the genres MyDJ hears, a moment from now: many songs learned in a row ask once. */
+  private hearSoon(ms = 15000) {
+    if (this.heardTimer) return;
+    this.heardTimer = setTimeout(async () => {
+      this.heardTimer = null;
+      const paths = this.tracks.map((t) => t.path);
+      if (!paths.length) return;
+      if (this.preparing) return this.hearSoon();      // prep comes first
+      try {
+        this.heard = (await engine.genres(paths)).genres ?? {};
+      } catch { /* A guess is only a nicety: the column stays empty. */ }
+    }, ms);
+  }
+
   genresFor(paths: string[]): Record<string, string> {
     const out: Record<string, string> = {};
     for (const p of paths) {
@@ -520,7 +547,8 @@ export class App {
       filters: [{ name: "MyDJ deck", extensions: ["mydjdeck"] }],
     });
     if (!file) return;
-    this.deckJob = { stage: "export", i: 0, n: paths.length };
+    this.deckResult = null;
+    this.deckJob = { stage: "export", i: 0, n: paths.length, done: 0, total: 0, title: null, part: "songs" };
     try {
       const songs = paths.map((p) => ({ path: p, title: this.tracks.find((t) => t.path === p)?.title ?? titleFromPath(p), genre: this.genreOf(p) }));
       const r = await engine.deckExport(file, name, songs, this.settings.mood, this.focus);
@@ -529,9 +557,9 @@ export class App {
       const gone = r.missing.length ? ` ${r.missing.length} missing song${r.missing.length === 1 ? " was" : "s were"} left out.` : "";
       const fresh = r.songs - r.learned;
       const unlearned = fresh > 0 ? ` ${fresh} song${fresh === 1 ? " is" : "s are"} not learned yet and will be learned on the other PC.` : "";
-      this.toast(`Exported ${r.songs} songs (${size}).${gone}${unlearned}`);
+      this.deckResult = { ok: true, title: "Deck exported", text: `${r.songs} songs, ${size}.${gone}${unlearned}` };
     } catch (e) {
-      this.toast(`Could not export the deck: ${e instanceof Error ? e.message : String(e)}`, "error");
+      this.deckResult = { ok: false, title: "The export failed", text: e instanceof Error ? e.message : String(e) };
     } finally {
       this.deckJob = null;
     }
@@ -544,10 +572,13 @@ export class App {
     const { open } = await import("@tauri-apps/plugin-dialog");
     const file = await open({ title: "Import deck", multiple: false, directory: false, filters: [{ name: "MyDJ deck", extensions: ["mydjdeck"] }] });
     if (!file || Array.isArray(file)) return null;
-    this.deckJob = { stage: "import", i: 0, n: 0 };
+    this.deckResult = null;
+    this.deckJob = { stage: "import", i: 0, n: 0, done: 0, total: 0, title: null, part: "learned" };
     try {
       const r = await engine.deckImport(file);
-      await this.downloaded(r.folder, r.songs.map((s) => s.path));
+      // The songs are in the list at once. The rescan behind it can wait for a prep that is
+      // running, so the import does not wait for it.
+      void this.downloaded(r.folder, r.songs.map((s) => s.path));
       const p = this.createPlaylist(r.name, null);
       const paths = r.songs.map((s) => s.path);
       this.addToPlaylist(p.id, paths);
@@ -557,10 +588,10 @@ export class App {
       if (r.mood === "chill" || r.mood === "normal" || r.mood === "hype") this.settings.mood = r.mood;
       this.save();
       const again = r.relearn ? ` ${r.relearn} song${r.relearn === 1 ? "" : "s"} will be learned again.` : "";
-      this.toast(`Imported "${p.name}": ${paths.length} songs, ready to prep.${again}`);
+      this.deckResult = { ok: true, title: "Deck imported", text: `"${p.name}" has ${paths.length} songs and is ready to prep.${again}` };
       return { ...p, songs: paths };
     } catch (e) {
-      this.toast(`Could not import the deck: ${e instanceof Error ? e.message : String(e)}`, "error");
+      this.deckResult = { ok: false, title: "The import failed", text: e instanceof Error ? e.message : String(e) };
       return null;
     } finally {
       this.deckJob = null;
@@ -801,7 +832,13 @@ export class App {
     } else if (name === "progress" && data?.task === "append_failed") {
       this.toast(`Could not add ${titleFromPath(data.path)}: ${data.error}`, "error");
     } else if (name === "progress" && data?.task === "deck") {
-      this.deckJob = { stage: data.stage, i: data.i ?? 0, n: data.n ?? 0 };
+      // Only on the screen that started it, and never after its answer has come.
+      if (this.deckJob) this.deckJob = { stage: data.stage, i: data.i ?? 0, n: data.n ?? 0, done: data.done ?? 0, total: data.total ?? 0, title: data.title ?? null, part: data.part ?? "songs" };
+    } else if (name === "song_work" && data) {
+      this.songWork = data;
+    } else if (name === "notice" && data?.message) {
+      this.prepNote = data.message;
+      if (!this.preparing) this.toast(data.message, "error");
     } else if (name === "progress" && data?.task === "render") {
       this.rendering = data.title ?? "the next song";
     } else if (name === "progress" && data?.task === "rendered") {
@@ -812,9 +849,12 @@ export class App {
         this.play(0);
       }
     } else if (name === "progress") {
+      if (data?.task === "learn" || data?.task === "analyze") this.hearSoon();
       this.progress = data.i !== undefined && data.n !== undefined && data.i >= data.n ? null : data;
     } else if (name === "stream_end") {
       this.playing = false;
+    } else if (name === "error" && /^(deck\.|set\.plan$|library\.genres$|cache\.|set\.prepare$)/.test(data?.where ?? "")) {
+      // The call itself failed too, and what made it shows the reason.
     } else if (name === "error") {
       this.toast(data?.message ?? "The AI engine hit an error", "error");
     } else if (name === "engine_exit" || name === "engine_error") {
@@ -828,8 +868,9 @@ export class App {
   }
 
   async addFolder(path: string) {
-    if (!this.settings.folders.includes(path)) {
-      this.settings.folders = [...this.settings.folders, path];
+    const now = outerFolders([...this.settings.folders, path]);
+    if (now.join("|") !== this.settings.folders.join("|")) {
+      this.settings.folders = now;
       this.save();
     }
     await this.rescan();
@@ -853,9 +894,7 @@ export class App {
     this.myBatches.set(batch, { request: !!opts.request, playlist: opts.playlist ?? null, n });
     try {
       const { files, folder } = await engine.fetch(queries, opts.songs ?? [], opts.folder, opts.sub, batch, opts.strict);
-      const norm = (p: string) => p.replace(/[\/]+$/, "").replace(/\//g, "\\").toLowerCase();
-      const f = norm(folder);
-      const inside = this.settings.folders.some((d) => f === norm(d) || f.startsWith(norm(d) + "\\"));
+      const inside = this.settings.folders.some((d) => within(folder, d));
       if (!inside && files.length) await this.addFolder(folder);
       else if (files.length) await this.rescan();   // the library list follows the disk, whatever the item events did
       const failed = this.fetches.filter((x) => x.batch === batch && x.status === "error").length;
@@ -905,7 +944,7 @@ export class App {
     if (it.status !== "done" || was?.status === "done" || !it.files?.length) return;
     // In the library at once, analysed in the background.
     const have = new Set(this.tracks.map((t) => t.path));
-    const fresh = it.files.filter((p) => !have.has(p));
+    const fresh = [...new Set(it.files)].filter((p) => !have.has(p));
     if (fresh.length) {
       this.tracks = [...this.tracks, ...fresh.map((p) => ({ path: p, title: titleFromPath(p), added: Date.now() / 1000 }))];
       void this.analyze(fresh);
@@ -923,11 +962,9 @@ export class App {
   /** Songs fetched from YouTube: their folder joins the library if it is not inside one already,
    *  and the new files show up right away, before the rescan finishes. */
   async downloaded(folder: string, files: string[]) {
-    const norm = (p: string) => p.replace(/[\/]+$/, "").replace(/\//g, "\\").toLowerCase();
-    const f = norm(folder);
-    const inside = this.settings.folders.some((d) => f === norm(d) || f.startsWith(norm(d) + "\\"));
+    const inside = this.settings.folders.some((d) => within(folder, d));
     const have = new Set(this.tracks.map((t) => t.path));
-    this.tracks = [...this.tracks, ...files.filter((p) => !have.has(p)).map((p) => ({ path: p, title: titleFromPath(p) }))];
+    this.tracks = [...this.tracks, ...[...new Set(files)].filter((p) => !have.has(p)).map((p) => ({ path: p, title: titleFromPath(p) }))];
     if (!inside) await this.addFolder(folder);
     else await this.rescan();
   }
@@ -944,12 +981,13 @@ export class App {
     try {
       const { files, added = {} } = await engine.scan(this.settings.folders);
       const known = new Map(this.tracks.map((t) => [t.path, t]));
-      this.tracks = files.map((p) => {
+      this.tracks = [...new Set(files)].map((p) => {
         const t = known.get(p) ?? { path: p, title: titleFromPath(p) };
         const a = added[p];
         return typeof a === "number" && t.added !== a ? { ...t, added: a } : t;
       });
       this.learn();
+      this.hearSoon(500);
     } catch (e) {
       this.toast(`Could not read the library: ${e}`, "error");
     } finally {
@@ -961,7 +999,12 @@ export class App {
     try {
       const { tracks } = await engine.analyze(paths);
       const byPath = new Map(tracks.map((t) => [t.path, t]));
-      this.tracks = this.tracks.map((t) => byPath.get(t.path) ?? t);
+      // A song that could not be analysed comes back without a title: it keeps the one it had. The
+      // Library cannot draw a song without one, and then did not open at all.
+      this.tracks = this.tracks.map((t) => {
+        const n = byPath.get(t.path);
+        return n ? { ...n, title: n.title || t.title, added: n.added ?? t.added } : t;
+      });
       const bad = tracks.filter((t) => t.error);
       if (bad.length) this.toast(`${bad.length} song(s) could not be analysed`, "error");
     } catch (e) {
@@ -976,6 +1019,8 @@ export class App {
       return false;
     }
     this.preparing = true;
+    this.prepNote = "";
+    this.songWork = null;
     this.ready = [];
     this.playing = false;
     try {
@@ -991,7 +1036,8 @@ export class App {
       this.learn();
       return true;
     } catch (e) {
-      this.toast(String(e), "error");
+      this.prepNote = e instanceof Error ? e.message : String(e);   // the setup window shows it and stays
+      if (!this.setupOpen) this.toast(this.prepNote, "error");
       return false;
     } finally {
       this.preparing = false;
@@ -1005,8 +1051,48 @@ export class App {
   private seekTo = 0;
   private seekUntil = 0;
 
+  /** The song a double click in Up next asked for, while its audio is being made. */
+  jumping = $state<string | null>(null);
+
+  /** Go to a song of the set: into the coming mix for the next one, straight to where the song
+   *  plays alone for a later one. The music goes on until the audio there is ready. */
+  async jumpTo(path: string) {
+    const spot = () => {
+      const tl = this.timeline, now = this.nowDeck;
+      const d = tl?.decks.find((d) => d.path === path && d.index > (now?.index ?? -1));
+      if (!tl || !d) return null;
+      const x = tl.transitions[d.index - 1];
+      const t = !x ? d.start : d.index === (now?.index ?? 0) + 1 && x.start > this.t + 1 ? Math.max(0, x.start - 2) : x.end;
+      return { index: d.index, t: Math.max(0, Math.min(t, tl.duration - 1)) };
+    };
+    let to = spot();
+    if (!to || this.jumping === path) return;
+    if (this.playing && !onPhone) {
+      this.jumping = path;
+      try {
+        // The set can be planned anew meanwhile, which moves the song: then the new spot is prepared too.
+        for (let tries = 0; tries < 3; tries++) {
+          const { index, t } = to;
+          await engine.prepareAt(index, t);
+          if (this.jumping !== path) return;       // paused, or somewhere else by now
+          const again = spot();
+          if (!again) { this.jumping = null; return; }
+          to = again;
+          if (again.index === index && Math.abs(again.t - t) < 0.01) break;
+        }
+      } catch (e) {
+        if (this.jumping !== path) return;
+        this.jumping = null;
+        this.toast(`Could not get that song ready: ${e instanceof Error ? e.message : e}`, "error");
+        return;
+      }
+    }
+    this.seek(to.t);
+  }
+
   /** Jump the playhead (and the audio, when playing). */
   seek(t: number) {
+    this.jumping = null;
     this.t = t;
     this.seekTo = t;
     this.seekUntil = performance.now() + 2500;
@@ -1029,6 +1115,7 @@ export class App {
   async togglePause() {
     if (!this.timeline) return;
     this.autoStart = false; // the user has taken over
+    this.jumping = null;
     if (!this.playing) {
       await this.play(this.t);
       return;
@@ -1134,6 +1221,16 @@ export class App {
   // ---- songs that addons asked for. Only a video id comes in; the engine looks it up itself.
   private addonJobs: { id: string; addon: string; video: string; batch: string; status: "getting" | "preparing" | "ready" | "failed" | "stopped"; title: string; error: string; song: string | null }[] = [];
 
+  /** A file as the library lists it, or null. */
+  private inLibrary(file: string): string | null {
+    const norm = (p: string) => p.replace(/\\/g, "/").toLowerCase().normalize("NFC");
+    const name = (p: string) => norm(p).split("/").pop();
+    const same = this.tracks.find((t) => t.path === file) ?? this.tracks.find((t) => norm(t.path) === norm(file));
+    if (same) return same.path;
+    const named = this.tracks.filter((t) => name(t.path) === name(file)).sort((a, b) => (b.added ?? 0) - (a.added ?? 0));
+    return named[0]?.path ?? null;
+  }
+
   private addonDownload(c: AddonCall, video: string) {
     const live = (s: string) => s === "getting" || s === "preparing";
     const same = this.addonJobs.find((j) => j.addon === c.addon && j.video === video && live(j.status));
@@ -1149,11 +1246,15 @@ export class App {
       job.title = it?.title || job.title;
       if (!files.length) throw new Error(it?.error || "The song could not be downloaded");
       job.status = "preparing";
+      // The library can spell the path another way (a moved Music folder, other capitals), and a
+      // request finds a song by the library's spelling: with the downloader's it was never placed.
+      const path = this.inLibrary(files[0]);
+      if (!path) throw new Error("The song was downloaded, but it is not in a library folder. Add the folder under Library");
       // Learned already or in the queue for it: this waits for the answer and costs nothing twice.
-      const { tracks } = await engine.analyze(files.slice(0, 1));
-      if (!tracks.length || tracks[0].error) throw new Error("MyDJ could not analyse this song");
+      const { tracks } = await engine.analyze([path], true).catch((e) => { throw new Error(`The song is in your library, but MyDJ could not learn it: ${plain(e)}`); });
+      if (!tracks.length || tracks[0].error) throw new Error("The song is in your library, but MyDJ could not analyse it");
       if ((job.status as string) === "stopped") return;
-      job.song = songId(files[0]);
+      job.song = songId(path);
       job.status = "ready";
     };
     run().catch((e) => {
