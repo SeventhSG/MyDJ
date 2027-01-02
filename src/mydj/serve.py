@@ -398,6 +398,8 @@ class Session:
         from .ordercache import warm_pairs
 
         if not hasattr(livemix, "order_score"):
+            with self.lock:
+                self._warm_paths = ()     # nothing to warm: left in place, the loop never rests or reads lyrics
             return False     # pair warming belongs to the tuned planner; the 0.5.1 one does not use it
 
         with self.lock:
