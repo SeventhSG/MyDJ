@@ -67,7 +67,7 @@
   type Tab = (typeof NAV)[number]["id"];
   const ENERGY = [["off", "Any energy"], ["vibe:chill", "Chill"], ["vibe:groove", "Groove"], ["vibe:hype", "Hype"], ["vibe:sad", "Sad"]] as const;
 
-  const tab = $derived<Tab>(offline.open ? "saved" : app.view === "visuals" || app.view === "addons" ? "deck" : app.view);
+  const tab = $derived<Tab>(offline.open ? "saved" : app.view === "visuals" || app.view === "addons" || app.view === "remix" ? "deck" : app.view);
   function go(t: Tab) {
     manage = false;
     offline.open = t === "saved";

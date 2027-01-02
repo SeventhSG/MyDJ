@@ -6,6 +6,9 @@
   import Settings from "$lib/views/Settings.svelte";
   import Addons from "$lib/views/Addons.svelte";
   import { badges } from "$lib/addonPages.svelte";
+  import Remix from "$lib/views/Remix.svelte";
+  import { remix } from "$lib/remix.svelte";
+  import IntersectIcon from "phosphor-svelte/lib/IntersectIcon";
   import Announce from "$lib/views/Announce.svelte";
   import MegaphoneIcon from "phosphor-svelte/lib/MegaphoneIcon";
   import Lights from "$lib/ui/Lights.svelte";
@@ -77,6 +80,7 @@
   const NAV = [
     { id: "deck", label: "Decks", icon: VinylRecordIcon },
     { id: "library", label: "Library", icon: BooksIcon },
+    { id: "remix", label: "Remix", icon: IntersectIcon },
     { id: "visuals", label: "Visuals", icon: ApertureIcon },
     { id: "announce", label: "Announce", icon: MegaphoneIcon },
     { id: "addons", label: "Addons", icon: PuzzlePieceIcon },
@@ -101,6 +105,7 @@
     const tag = (e.target as HTMLElement)?.tagName;
     // A focused button already toggles on Space by itself; handling it here too would pause and resume at once.
     if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || tag === "BUTTON") return;
+    if (e.code === "Space" && app.view === "remix" && remix.now && !app.playing) { e.preventDefault(); void remix.toggle_play(); return; }
     if (e.code === "Space" && app.timeline) { e.preventDefault(); app.togglePause(); }
   }
 
@@ -130,6 +135,7 @@
         <button class="tab" class:on={app.view === n.id} onclick={() => (app.view = n.id)} aria-label={n.label} aria-current={app.view === n.id ? "page" : undefined}>
           <n.icon size={15} weight={app.view === n.id ? "fill" : "regular"} />
           <span>{n.label}</span>
+          {#if n.id === "remix"}<span class="beta">Beta</span>{/if}
           {#if n.id === "addons" && badges.total}<b class="badge" aria-label="{badges.total} waiting">{badges.total}</b>{/if}
         </button>
       {/each}
@@ -178,6 +184,7 @@
       <svelte:boundary onerror={(e) => console.error(`${app.view}:`, e)}>
         {#if app.view === "deck"}<Deck />
         {:else if app.view === "library"}<Library />
+        {:else if app.view === "remix"}<Remix />
         {:else if app.view === "visuals"}<Visualizer source={appSource} />
         {:else if app.view === "announce"}<Announce />
         {:else if app.view === "settings"}<Settings />{/if}
@@ -241,6 +248,7 @@
   .tab.on :global(svg) { color: var(--accent); }
 
   .badge { min-width: 18px; padding: 0 5px; border-radius: 9px; background: var(--accent); color: var(--accent-ink); font-size: 11px; font-weight: 700; line-height: 18px; text-align: center; }
+  .beta { padding: 0 5px; border-radius: var(--radius-sm); box-shadow: inset 0 0 0 1px var(--line-hi); color: var(--muted); font-size: 10px; line-height: 16px; }
   .keep { flex: 1; min-height: 0; display: flex; flex-direction: column; }
   .keep[hidden] { display: none; }
 

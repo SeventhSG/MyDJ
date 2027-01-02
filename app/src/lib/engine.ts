@@ -131,6 +131,15 @@ export function onAddonsChanged(cb: () => void): Promise<UnlistenFn> {
 
 export const ai = <T = unknown>(cmd: string, args: Record<string, unknown> = {}) => invoke<T>("ai_call", { cmd, args });
 
+/** Two songs that would make a good remix: whose voice, whose beat, and why. */
+export interface RemixPair { voice: string; beat: string; score: number; why: string[] }
+/** A finished remix waiting in MyDJ's folder. Peaks are 0 to 100. */
+export interface RemixInfo {
+  id: string; title: string; made: number; duration: number; voice: string; beat: string; voice_title: string; beat_title: string;
+  score: number; why: string[]; length: "full" | "short"; variant: number; saved: string; peaks: number[];
+  parts: { name: string; start: number; end: number }[];
+}
+
 /** Files MyDJ can make again: how much, and what could not be deleted. */
 export interface CacheReport { bytes: number; files: number; failed: number; why: string }
 
@@ -181,6 +190,15 @@ export const engine = {
   fetchCancel: (batch: string, i?: number) => ai<unknown>("fetch.cancel", { batch, i }),
   playFrom: (t: number, scratch?: boolean) => invoke<void>("play_from", { t, scratch }),
   fine: (want: { index: number; key: string }[]) => ai<{ fine: Record<string, number[][]> }>("set.fine", { want }),
+  remixPairs: (paths: string[], genres: Record<string, string>) =>
+    ai<{ pairs: RemixPair[]; skipped: { path: string; why: string }[]; cancelled?: boolean }>("remix.pairs", { paths, genres }),
+  remixMake: (a: string, b: string, voice: string, length: string, variant: number) =>
+    ai<RemixInfo | { cancelled: true }>("remix.make", { a, b, voice, length, variant }),
+  remixList: () => ai<{ remixes: RemixInfo[] }>("remix.list"),
+  remixSave: (id: string, name: string, file: string) => ai<{ file: string; folder: string }>("remix.save", { id, name, file }),
+  remixDrop: (id: string) => ai<unknown>("remix.drop", { id }),
+  remixCancel: () => ai<unknown>("remix.cancel"),
+  remixPlay: (id: string, t: number) => invoke<void>("remix_play", { id, t }),
   clipMake: (i: number, a: string, b: string) => ai<ClipData>("clip.make", { i, a, b }),
   clipWrite: (id: string, at: number, data: string) => ai<{ size: number }>("clip.write", { id, at, data }),
   clipFinish: (id: string, name: string, folder?: string) => ai<{ file: string; size: number }>("clip.finish", { id, name, folder }),

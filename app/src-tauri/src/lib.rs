@@ -43,6 +43,7 @@ const AI_COMMANDS: &[&str] = &[
     "fetch", "fetch.cancel",
     "youtube.search", "youtube.find", "youtube.list", "youtube.signin", "soundcloud.search",
     "voice.list",
+    "remix.pairs", "remix.make", "remix.list", "remix.save", "remix.drop", "remix.cancel",
     "clip.make", "clip.write", "clip.finish", "clip.drop",
     "offline.make", "offline.list", "offline.read", "offline.drop", "offline.cancel",
 ];
@@ -214,8 +215,20 @@ async fn play_from(state: State<'_, AppState>, t: f64, scratch: Option<bool>) ->
         .get("gen")
         .and_then(Value::as_u64)
         .ok_or("engine did not start a stream")?;
+    state.player.shared.remix.store(false, Ordering::SeqCst);
     // Jumping into the middle of the set comes in with a scratch unless the UI says otherwise.
     state.player.start(generation, t, scratch.unwrap_or(t > 0.5));
+    Ok(())
+}
+
+/// Listen to a finished remix through the same output as the set. The engine refuses while a set plays.
+#[tauri::command]
+async fn remix_play(state: State<'_, AppState>, id: String, t: f64) -> Result<(), String> {
+    let t = t.max(0.0);
+    let res = state.ai()?.call("remix.play", json!({ "id": id, "from": t })).await?;
+    let generation = res.get("gen").and_then(Value::as_u64).ok_or("the engine did not start the remix")?;
+    state.player.shared.remix.store(true, Ordering::SeqCst);
+    state.player.start(generation, t, false);
     Ok(())
 }
 
@@ -323,7 +336,7 @@ fn eq_set(state: State<'_, AppState>, on: bool, gains: [f32; eq::BANDS]) {
 fn player_state(state: State<'_, AppState>) -> Value {
     let sh = &state.player.shared;
     json!({
-        "playing": !sh.paused.load(Ordering::Relaxed), "t": sh.position(),
+        "playing": !sh.paused.load(Ordering::Relaxed) && !sh.remix.load(Ordering::Relaxed), "t": sh.position(),
         "speed": f32::from_bits(sh.effective_speed.load(Ordering::Relaxed)),
         "targetSpeed": f32::from_bits(sh.fx.speed.load(Ordering::Relaxed)),
     })
@@ -760,6 +773,11 @@ pub fn run() {
                             continue;
                         }
                         let t = sh.position();
+                        if sh.remix.load(Ordering::SeqCst) {
+                            // A remix is not the set: the decks and the engine keep their place.
+                            let _ = clock.emit("remix://position", t);
+                            continue;
+                        }
                         let _ = clock.emit(
                             "player://position",
                             json!({
@@ -801,6 +819,7 @@ pub fn run() {
             engine_setup_retry,
             open_logs,
             play_from,
+            remix_play,
             stop,
             pause,
             set_volume,

@@ -13,7 +13,7 @@ import { AutoSounds } from "./autosound.svelte";
 import { Announcer, type Announcement, type Intro } from "./announce.svelte";
 import type { EnergyPoint, VoiceOpts } from "./engine";
 
-export type View = "deck" | "library" | "visuals" | "announce" | "settings" | "addons";
+export type View = "deck" | "library" | "remix" | "visuals" | "announce" | "settings" | "addons";
 export type Mood = "chill" | "normal" | "hype" | "auto";
 
 type Settings = {
@@ -865,7 +865,9 @@ export class App {
       this.progress = data.i !== undefined && data.n !== undefined && data.i >= data.n ? null : data;
     } else if (name === "stream_end") {
       this.playing = false;
-    } else if (name === "error" && /^(deck\.|set\.plan$|library\.genres$|cache\.|set\.prepare$)/.test(data?.where ?? "")) {
+    } else if (name === "remix") {
+      void import("./remix.svelte").then((m) => m.remix.onEvent(data));
+    } else if (name === "error" && /^(remix\.|deck\.|set\.plan$|library\.genres$|cache\.|set\.prepare$)/.test(data?.where ?? "")) {
       // The call itself failed too, and what made it shows the reason.
     } else if (name === "error") {
       this.toast(data?.message ?? "The AI engine hit an error", "error");
@@ -1132,6 +1134,7 @@ export class App {
     if (!this.timeline) return;
     const mine = ++this.intent;
     this.playing = true;
+    void import("./remix.svelte").then((m) => m.remix.yield());
     try {
       await engine.playFrom(from);
       if (mine !== this.intent) await engine.stop(); // paused while it was starting

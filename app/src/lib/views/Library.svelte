@@ -3,6 +3,7 @@
   // delete. Each playlist can carry a genre; its songs are tagged with it, so MyDJ keeps a genre
   // together in the set and marks a change of genre with a clean move.
   import { open } from "@tauri-apps/plugin-dialog";
+  import { remix } from "$lib/remix.svelte";
   import { app, titleFromPath, type Playlist } from "../state.svelte";
   import { engine, type Track } from "../engine";
   import { clock } from "../board";
@@ -589,6 +590,7 @@
           {#if cur}<button class="btn" onclick={removePickedHere}><MinusCircleIcon size={14} /> Remove from {cur.name}</button>{/if}
           <input class="input gin" list="genres" placeholder="Genre" bind:value={bulkGenre} onkeydown={(e) => e.key === "Enter" && setPickedGenre()} />
           <button class="btn" onclick={setPickedGenre}>Tag</button>
+          {#if pickedList.length >= 2}<button class="btn" onclick={() => remix.open(pickedList)}>{pickedList.length === 2 ? "Remix these two" : "Find remixes"}</button>{/if}
           <button class="btn ghost" onclick={() => (app.selected = [])}>Clear picks</button>
         </div>
       {/if}

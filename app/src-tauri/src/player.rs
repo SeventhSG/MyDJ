@@ -157,6 +157,7 @@ pub struct Shared {
     pub underruns: AtomicU64,
     pub generation: AtomicU64, // stream generation the player accepts chunks from
     pub drain: AtomicBool,
+    pub remix: AtomicBool,     // a remix is being listened to, not the set
     pub scratch: AtomicBool,   // set by start(): open the new position with a short scratch
     pub fx: FxControls,        // live deck effects over the rendered set
     pub eq: EqControls,        // the listener's equalizer, on this computer's speakers only
@@ -188,6 +189,7 @@ impl Shared {
             underruns: AtomicU64::new(0),
             generation: AtomicU64::new(0),
             drain: AtomicBool::new(false),
+            remix: AtomicBool::new(false),
             scratch: AtomicBool::new(false),
             fx: FxControls::new(),
             eq: EqControls::new(),

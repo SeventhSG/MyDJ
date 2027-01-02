@@ -1281,6 +1281,49 @@ class Session:
             self.stream_gen += 1
         hardware.set_playing(False)
 
+    def start_remix(self, ident, from_t: float) -> dict:
+        """Play a finished remix (remixer.py) through the same player. Never over a playing set."""
+        from .remixer import samples
+
+        f, frames = samples(ident)
+        with self.lock:
+            if self.streaming:
+                raise ValueError("The set is playing. Pause it to listen to a remix.")
+            self.stream_gen += 1
+            gen = self.stream_gen
+        threading.Thread(target=self._stream_remix, args=(gen, f, frames, max(0.0, from_t)), daemon=True, name="remix").start()
+        return {"gen": gen}
+
+    def _stream_remix(self, gen: int, f: Path, frames: int, t: float) -> None:
+        import soundfile as sf
+
+        from .render import SR
+
+        try:
+            time.sleep(0.15)                      # the player takes chunks once it knows this stream
+            at, began, first = min(int(t * SR), frames), time.monotonic(), t
+            with sf.SoundFile(str(f)) as src:
+                src.seek(at)
+                while at < frames:
+                    if gen != self.stream_gen:
+                        return
+                    if at / SR - first > time.monotonic() - began + 20.0:
+                        time.sleep(0.2)           # enough in front of the player
+                        continue
+                    y = src.read(int(CHUNK_S * SR), dtype="float32", always_2d=True)
+                    if not len(y):
+                        break
+                    out = cache_root() / f"chunk_{gen}_{int(at / SR * 1000):09d}.f32"
+                    y.tofile(out)
+                    self.out.event("chunk", path=str(out), t=at / SR, frames=len(y), sr=SR, gen=gen)
+                    at += len(y)
+            while gen == self.stream_gen and time.monotonic() - began < at / SR - first + 0.3:
+                time.sleep(0.1)
+            if gen == self.stream_gen:
+                self.out.event("remix", stage="played")
+        except Exception as e:  # noqa: BLE001
+            self.out.event("error", where="stream.remix", message=str(e), trace=traceback.format_exc(limit=4))
+
     def _decks_needed(self, t0: float, t1: float) -> list[int]:
         return [i for i, d in enumerate(self.mix.decks) if _in_window(d, t0, t1)]
 
@@ -1792,6 +1835,25 @@ def handle(s: Session, cmd: str, a: dict):
             return clip.finish(a.get("id"), str(a.get("name") or ""), a.get("folder"))
         if cmd == "clip.drop":
             return clip.drop(a.get("id"))
+    if cmd.startswith("remix."):
+        # Two songs made into one new track (remixer.py).
+        from . import remixer
+
+        if cmd == "remix.pairs":
+            return remixer.pairs(s, list(a.get("paths") or []), a.get("genres"))
+        if cmd == "remix.make":
+            return remixer.make(s, a["a"], a["b"], str(a.get("voice") or ""), str(a.get("length") or "full"),
+                                int(a.get("variant") or 0))
+        if cmd == "remix.list":
+            return {"remixes": remixer.listing()}
+        if cmd == "remix.play":
+            return s.start_remix(a.get("id"), float(a.get("from") or 0.0))
+        if cmd == "remix.save":
+            return remixer.save(a.get("id"), str(a.get("name") or ""), str(a.get("file") or ""))
+        if cmd == "remix.drop":
+            return remixer.drop(a.get("id"))
+        if cmd == "remix.cancel":
+            return remixer.cancel()
     if cmd.startswith("offline."):
         # The set as one finished mix for a phone to keep (offline.py).
         from . import offline
@@ -1810,19 +1872,19 @@ def handle(s: Session, cmd: str, a: dict):
 
 
 # Slow, but must not wait behind song analysis: an announcement is due now.
-OWN_THREAD = {"clip.make", "clip.write", "clip.finish", "clip.drop", "voice.say", "voice.list", "sfx.list", "sfx.decode", "deck.export", "deck.import", "library.genres", "library.scan", "cache.size", "cache.clear", "set.prepare", "update.fetch",
+OWN_THREAD = {"remix.pairs", "remix.make", "remix.list", "remix.save", "remix.drop", "clip.make", "clip.write", "clip.finish", "clip.drop", "voice.say", "voice.list", "sfx.list", "sfx.decode", "deck.export", "deck.import", "library.genres", "library.scan", "cache.size", "cache.clear", "set.prepare", "update.fetch",
               "set.fine", "set.request", "fetch", "fetch.cancel", "youtube.search", "youtube.find", "youtube.list", "youtube.signin", "soundcloud.search", "offline.make", "offline.list", "offline.read", "offline.drop"}   # a download takes minutes: never block the deck behind it   # long file work must not wait behind analysis
 
 # These write files the cache holds: it is not cleared under them, and they do not start while it is.
-CACHE_USERS = {"deck.export", "deck.import", "clip.make", "clip.write", "clip.finish", "offline.make", "fetch"}
+CACHE_USERS = {"remix.pairs", "remix.make", "deck.export", "deck.import", "clip.make", "clip.write", "clip.finish", "offline.make", "fetch"}
 
-QUICK = {"ping", "deck.cancel", "player.position", "stream.stop", "stream.start", "set.state", "set.clear", "move.skip", "move.rate", "move.note", "move.noted", "offline.cancel"}
+QUICK = {"ping", "remix.cancel", "remix.play", "deck.cancel", "player.position", "stream.stop", "stream.start", "set.state", "set.clear", "move.skip", "move.rate", "move.note", "move.noted", "offline.cancel"}
 
 
 # Modules that hold no state worth keeping: reloaded in place when their source changes, so a
 # fix to the mixing engine applies without restarting the app. Order matters (dependencies first).
 RELOADABLE = ("tastemodel", "keys", "planner", "mood", "words", "tricks", "planner_vocal", "smooth", "scratch", "render", "ratings", "judge",
-              "remix", "setprep", "movequality", "vocalreply", "movemodel", "ordercache", "ordermodel", "orderworkers", "livemix", "ytsource", "ytsignin", "ytfind")
+              "remix", "setprep", "movequality", "vocalreply", "movemodel", "ordercache", "ordermodel", "orderworkers", "livemix", "remixer", "ytsource", "ytsignin", "ytfind")
 
 
 def reload_engine(s: "Session", force: bool = False) -> list[str]:

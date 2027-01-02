@@ -36,6 +36,7 @@ export function installDemo() {
         await new Promise((r) => setTimeout(r, 2000));
         return { rendered: [args.args.index] };
       }
+      if (c.startsWith("remix.")) return demoRemix(c, args.args, demo.files, (d) => emit("ai://event", { name: "remix", data: d }));
       if (c === "cache.size") return { bytes: demoCache, files: demoCache ? 6890 : 0, failed: 0, why: "" };
       if (c === "cache.clear") {
         await new Promise((r) => setTimeout(r, 1500));
@@ -168,6 +169,13 @@ export function installDemo() {
         return -66 + 54 * Math.min(1, Math.max(0, playing ? v : 0));
       });
     }
+    if (cmd === "remix_play") {
+      let at = args.t;
+      playing = false;
+      clearInterval(timer);
+      timer = setInterval(() => { at += 0.033; emit("remix://position", at); }, 33);
+      return;
+    }
     if (cmd === "play_from") {
       t = args.t; playing = true;
       clearInterval(timer);
@@ -185,4 +193,38 @@ export function installDemo() {
     return null;
   }, { shouldMockEvents: true });
   void playing;
+}
+
+/** Remix in the demo: made-up pairs and a made-up waveform, with the real engine's steps. ?remix=fail shows an error. */
+let demoRemixes: any[] = [];
+let demoStop = false;
+async function demoRemix(c: string, a: any, files: string[], tell: (d: object) => unknown) {
+  const rest = (ms: number) => new Promise((r) => setTimeout(r, ms));
+  const title = (p: string) => p.split(/[\\/]/).pop()!.replace(/\.[^.]+$/, "");
+  if (c === "remix.list") return { remixes: demoRemixes };
+  if (c === "remix.cancel") { demoStop = true; return {}; }
+  if (c === "remix.drop") { demoRemixes = demoRemixes.filter((r) => r.id !== a.id); return {}; }
+  if (c === "remix.save") { demoRemixes = demoRemixes.map((r) => (r.id === a.id ? { ...r, saved: a.file } : r)); return { file: a.file, folder: "" }; }
+  demoStop = false;
+  if (c === "remix.pairs") {
+    const paths = a.paths as string[];
+    for (let i = 0; i < Math.min(6, paths.length); i++) { if (demoStop) return { cancelled: true, pairs: [], skipped: [] }; await tell({ stage: "learn", i, n: paths.length, path: paths[i] }); await rest(250); }
+    return { skipped: [], pairs: paths.slice(1, 9).map((p, i) => ({ voice: paths[i], beat: p, score: 96 - 5 * i, why: ["the same tempo", i % 2 ? "related keys" : "the same key"] })) };
+  }
+  for (let i = 1; i <= 20; i++) {
+    if (demoStop) return { cancelled: true };
+    await tell({ stage: "mix", done: i / 20 }); await rest(120);
+    if (i === 8 && new URLSearchParams(location.search).get("remix") === "fail") throw "These two are too far apart in tempo (92 and 128 BPM). Try another pair.";
+  }
+  const voice = a.voice || a.a, beat = voice === a.a ? a.b : a.a;
+  const shape: [string, number][] = a.length === "short" ? [["intro", 8], ["verse", 15], ["build", 8], ["hook", 30], ["outro", 8]]
+    : [["intro", 15], ["verse", 30], ["build", 8], ["hook", 30], ["answer", 15], ["break", 15], ["hook", 30], ["outro", 15]];
+  let at = 0;
+  const parts = shape.map(([name, n]) => ({ name, start: at, end: (at += n) }));
+  const LOUD: Record<string, number> = { intro: 45, verse: 62, build: 50, hook: 95, answer: 90, break: 48, outro: 50 };
+  const peaks = Array.from({ length: 600 }, (_, i) => { const t = (i / 600) * at; return LOUD[parts.find((p) => t < p.end)!.name] * (0.72 + 0.28 * Math.abs(Math.sin(i * 1.7) * Math.cos(i * 0.37))); });
+  const r = { id: Math.random().toString(16).slice(2), title: `${title(voice)} x ${title(beat)}`, made: Date.now() / 1000, duration: at + 4, voice, beat, voice_title: title(voice),
+    beat_title: title(beat), score: 90, why: ["the same tempo"], length: a.length, variant: a.variant, saved: "", peaks, parts };
+  demoRemixes = [r, ...demoRemixes].slice(0, 12);
+  return r;
 }
