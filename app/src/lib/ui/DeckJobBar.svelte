@@ -22,6 +22,7 @@
     <strong role="status">{title}</strong>
     {#if job}
       <span class="pct">{Math.floor(share * 100)}%</span>
+      <button class="x" aria-label={`Stop ${title.toLowerCase()}`} title="Stop" onclick={() => app.stopDeckJob()}><XIcon size={14} /></button>
     {:else}
       <button class="x" aria-label="Close" onclick={() => (app.deckResult = null)}><XIcon size={14} /></button>
     {/if}
@@ -39,7 +40,8 @@
   .job { position: fixed; left: 16px; bottom: 16px; z-index: 31; width: min(340px, calc(100vw - 32px)); display: grid; gap: 8px; padding: 12px 14px; border-radius: var(--radius-sm); background: var(--raise); border: 1px solid var(--line-hi); box-shadow: 0 8px 24px #0008; font-size: 13px; }
   .job.raised { bottom: 148px; }
   .job.bad { border-color: color-mix(in oklab, var(--danger) 60%, var(--line)); }
-  .head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .head { display: flex; align-items: center; gap: 8px; }
+  .head strong { margin-right: auto; }
   .pct, .bytes { font-variant-numeric: tabular-nums; color: var(--muted); font-size: 12px; }
   .x { display: grid; place-items: center; border: 0; background: none; color: var(--muted); padding: 2px; }
   .x:hover { color: var(--text); }

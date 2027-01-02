@@ -258,6 +258,50 @@ class Decks(unittest.TestCase):
             deckfile.import_deck(f, self.root / "music")
         self.assertEqual(list(self.root.rglob("*.part")), [])
 
+    def test_a_file_cut_short_or_scrambled_anywhere(self):
+        deckfile.export_deck(self.root / "x", "Party", self.songs)
+        f = self.root / "x.mydjdeck"
+        whole = f.read_bytes()
+        rng = np.random.default_rng(3)
+        for k in range(40):
+            raw = bytearray(whole)
+            if k % 4 == 0:
+                raw = raw[:int(rng.integers(0, len(raw)))]
+            else:            # the entries sit at the end, where a few bytes change what the zip says about itself
+                lo = len(raw) - 3000 if k % 2 else 0
+                for at in rng.integers(lo, len(raw), 12):
+                    raw[at] = int(rng.integers(256))
+            f.write_bytes(raw)
+            os.environ["LOCALAPPDATA"] = str(self.root / f"b{k}")
+            try:
+                deckfile.import_deck(f, self.root / f"music{k}")
+            except ValueError as e:
+                self.assertRegex(str(e), "deck", str(e))
+            self.assertEqual(list(self.root.rglob("*.part")), [])
+
+    def test_a_disk_that_fills_up_or_goes_away(self):
+        before = sorted(self.root.rglob("*"))
+        for e, says in ((OSError(28, "No space left on device"), "filled up.*export the deck again"), (PermissionError(13, "denied", "x.mydjdeck.part"), "does not let"),
+                        (OSError(21, "not ready", "E:/x.mydjdeck"), "still connected")):
+            with mock.patch.object(deckfile.zipfile.ZipFile, "write", side_effect=e), self.assertRaisesRegex(ValueError, says):
+                deckfile.export_deck(self.root / "x", "Party", self.songs)
+            self.assertEqual(sorted(self.root.rglob("*")), before)
+        with mock.patch.object(deckfile.Path, "replace", side_effect=PermissionError(13, "open elsewhere")), self.assertRaisesRegex(ValueError, "does not let"):
+            deckfile.export_deck(self.root / "x", "Party", self.songs)
+        self.assertEqual(sorted(self.root.rglob("*")), before)
+
+    def test_stopped_by_the_user_leaves_no_half_file(self):
+        before = sorted(self.root.rglob("*"))
+        with self.assertRaises(deckfile.Cancelled):
+            deckfile.export_deck(self.root / "x", "Party", self.songs, on_progress=lambda *a: deckfile.cancel())
+        self.assertEqual(sorted(self.root.rglob("*")), before)
+        deckfile.export_deck(self.root / "x", "Party", self.songs)          # the next one is not stopped
+        os.environ["LOCALAPPDATA"] = str(self.root / "b")
+        with self.assertRaises(deckfile.Cancelled):
+            deckfile.import_deck(self.root / "x.mydjdeck", self.root / "music", lambda i, *a: i == 1 and deckfile.cancel())
+        self.assertEqual(list(self.root.rglob("*.part")), [])
+        self.assertEqual(len(deckfile.import_deck(self.root / "x.mydjdeck", self.root / "music")["songs"]), 3)
+
 
 class Guesses(unittest.TestCase):
     def test_from_the_cache_only(self):

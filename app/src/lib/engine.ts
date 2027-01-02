@@ -161,6 +161,7 @@ export const engine = {
     ai<{ file: string; songs: number; learned: number; missing: string[]; bytes: number }>("deck.export", { file, name, songs, mood, focus }),
   deckImport: (file: string) =>
     ai<{ name: string; folder: string; mood: string; focus: string; songs: { path: string; title: string; genre: string }[]; relearn: number }>("deck.import", { file }),
+  deckCancel: () => ai<{ cancelled: boolean }>("deck.cancel"),
   savedSets: () => ai<{ sets: { saved: string; mood: string; songs: { path: string; title: string }[] }[] }>("set.saved"),
   rate: (index: number, vote: 2 | 1 | 0 | -1) =>
     ai<{ move: string; standing: number; votes: { up: number; down: number; super: number } } & Noted>("move.rate", { index, vote }),

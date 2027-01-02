@@ -1024,7 +1024,7 @@ mod tests {
             assert_eq!(phone_ai(&s, cmd, json!({ "signin": true })).unwrap()["signin"], json!(false));
             assert!(phone_ai(&s, cmd, json!([1])).is_err());
         }
-        for cmd in ["clip.finish", "clip.write", "deck.export", "deck.import", "update.fetch", "engine.reload", "made.up"] {
+        for cmd in ["clip.finish", "clip.write", "deck.export", "deck.import", "deck.cancel", "update.fetch", "engine.reload", "made.up"] {
             assert!(phone_ai(&s, cmd, json!({})).is_err(), "{cmd}");
         }
     }

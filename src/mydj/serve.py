@@ -1718,6 +1718,11 @@ def handle(s: Session, cmd: str, a: dict):
         background_priority()                # a playing set comes first
         return export_deck(a["file"], str(a.get("name", "Deck")), list(a.get("songs") or []),
                            str(a.get("mood", "normal")), str(a.get("focus", "off")), prog)
+    if cmd == "deck.cancel":
+        from .deckfile import cancel
+
+        cancel()
+        return {"cancelled": True}
     if cmd == "deck.import":
         from .deckfile import import_deck
         from .ytsource import default_library
@@ -1807,7 +1812,7 @@ OWN_THREAD = {"clip.make", "clip.write", "clip.finish", "clip.drop", "voice.say"
 # These write files the cache holds: it is not cleared under them, and they do not start while it is.
 CACHE_USERS = {"deck.export", "deck.import", "clip.make", "clip.write", "clip.finish", "offline.make", "fetch"}
 
-QUICK = {"ping", "player.position", "stream.stop", "stream.start", "set.state", "set.clear", "move.skip", "move.rate", "move.note", "move.noted", "offline.cancel"}
+QUICK = {"ping", "deck.cancel", "player.position", "stream.stop", "stream.start", "set.state", "set.clear", "move.skip", "move.rate", "move.note", "move.noted", "offline.cancel"}
 
 
 # Modules that hold no state worth keeping: reloaded in place when their source changes, so a

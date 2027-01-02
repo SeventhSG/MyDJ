@@ -16,11 +16,14 @@ the chosen folders, sizes are capped, and files already on this PC are left as t
 
 from __future__ import annotations
 
+import contextlib
 import json
 import re
 import shutil
+import threading
 import time
 import zipfile
+import zlib
 from pathlib import Path
 
 from .analysis import cache_dir, fingerprint
@@ -50,6 +53,40 @@ def safe_name(name: str, fallback: str = "deck") -> str:
     return s
 
 
+DAMAGED = "The deck file is damaged. Copy it to this PC again, or export it again"
+# What reading a broken zip raises: a bad header or checksum, a file cut short, bad compressed data,
+# a password or a packing MyDJ never writes.
+_BROKEN = (zipfile.BadZipFile, zlib.error, EOFError, NotImplementedError, RuntimeError)
+_cancel = threading.Event()
+
+
+class Cancelled(ValueError):
+    pass
+
+
+def cancel() -> None:
+    """Stop the export or import that is running. It leaves no half file."""
+    _cancel.set()
+
+
+@contextlib.contextmanager
+def _in_words(where, again: str, broken=()):
+    """Whatever Windows or a broken file says, in words that help. `again`: what to do next."""
+    _cancel.clear()
+    try:
+        yield
+    except broken:
+        raise ValueError(DAMAGED) from None
+    except OSError as e:
+        if e.errno == 28 or getattr(e, "winerror", None) in (39, 112):
+            raise ValueError(f"The disk filled up. Free some space on {Path(where).drive or 'it'} and {again}") from None
+        if isinstance(e, PermissionError):
+            raise ValueError(f"Windows does not let MyDJ write or read {Path(e.filename2 or e.filename or where).name}. "
+                             "Close the program that has it open, or choose another folder") from None
+        raise ValueError(f"{Path(e.filename or where).name} could not be read or written ({e.strerror or e}). "
+                         "Is the drive still connected?") from None
+
+
 class _Progress:
     """Tells on_progress(i, n, title, done, total, part) how far a deck file is: songs and bytes,
     a few times a second at most. part is "learned" (stems and analysis) or "songs"."""
@@ -68,6 +105,8 @@ class _Progress:
         self.now()
 
     def add(self, size: int) -> None:
+        if _cancel.is_set():
+            raise Cancelled("Stopped. Nothing half done was kept")
         self.done += size
         if time.monotonic() - self.at >= 0.2:
             self.now()
@@ -93,7 +132,11 @@ def export_deck(out: str | Path, name: str, songs: list[dict], mood: str = "norm
                 focus: str = "off", on_progress=None) -> dict:
     """Write the songs (dicts with path, and optional title and genre) to a deck file.
     Songs whose file is missing are left out and listed. Returns a summary."""
-    out = Path(out)
+    with _in_words(out, "export the deck again"):
+        return _export(Path(out), name, songs, mood, focus, on_progress)
+
+
+def _export(out: Path, name: str, songs: list[dict], mood: str, focus: str, on_progress) -> dict:
     if out.suffix.lower() != SUFFIX:
         out = out.with_name(out.name + SUFFIX)
     if not songs:
@@ -134,10 +177,11 @@ def export_deck(out: str | Path, name: str, songs: list[dict], mood: str = "norm
             manifest = {"format": FORMAT, "app": "MyDJ", "name": str(name or "Deck"), "mood": str(mood),
                         "focus": str(focus), "saved": time.strftime("%Y-%m-%d %H:%M"), "songs": entries}
             z.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False, indent=1))
+        tmp.replace(out)
     except BaseException:
-        tmp.unlink(missing_ok=True)
+        with contextlib.suppress(OSError):       # the drive may be gone: say that, not this
+            tmp.unlink(missing_ok=True)
         raise
-    tmp.replace(out)
     tell.finish()
     return {"file": str(out), "songs": len(entries), "learned": learned, "missing": missing,
             "bytes": out.stat().st_size}
@@ -154,11 +198,12 @@ def _manifest(z: zipfile.ZipFile) -> dict:
         raise ValueError("The deck's manifest is too large")
     try:
         m = json.loads(z.read(info).decode("utf-8"))
-    except (ValueError, UnicodeDecodeError):
+        newer = int(m.get("format", 0) or 0) > FORMAT
+    except (ValueError, TypeError, AttributeError):
         raise ValueError("The deck's manifest is damaged") from None
-    if not isinstance(m, dict) or not isinstance(m.get("songs"), list):
+    if not isinstance(m.get("songs"), list):
         raise ValueError("The deck's manifest is damaged")
-    if int(m.get("format", 0) or 0) > FORMAT:
+    if newer:
         raise ValueError("This deck was made by a newer MyDJ: update MyDJ to open it")
     if len(m["songs"]) > MAX_SONGS:
         raise ValueError("The deck holds too many songs")
@@ -177,25 +222,23 @@ def _copy(z: zipfile.ZipFile, info: zipfile.ZipInfo, dst: Path, tell: _Progress)
                     raise ValueError("The deck file is damaged (a file is larger than it says)")
                 w.write(chunk)
                 tell.add(len(chunk))
+        if left:
+            raise ValueError(DAMAGED)
         tmp.replace(dst)
-    except zipfile.BadZipFile:
-        tmp.unlink(missing_ok=True)
-        raise ValueError("The deck file is damaged. Copy it to this PC again, or export it again") from None
-    except OSError as e:
-        tmp.unlink(missing_ok=True)
-        if e.errno == 28 or getattr(e, "winerror", None) == 112:
-            raise ValueError(f"The disk filled up. Free some space on {dst.drive or 'it'} and import the deck again: "
-                             "it goes on where it stopped") from None
-        raise
     except BaseException:
-        tmp.unlink(missing_ok=True)
+        with contextlib.suppress(OSError):
+            tmp.unlink(missing_ok=True)
         raise
 
 
 def import_deck(src: str | Path, music_root: str | Path, on_progress=None) -> dict:
     """Unpack a deck file: songs into <music_root>/Decks/<deck name>, what MyDJ learned into its own
     caches. Returns the deck's name, mood and focus and its songs (new paths) in play order."""
-    src = Path(src)
+    with _in_words(music_root, "import the deck again: it goes on where it stopped", _BROKEN):
+        return _import(Path(src), music_root, on_progress)
+
+
+def _import(src: Path, music_root: str | Path, on_progress) -> dict:
     if not zipfile.is_zipfile(src):
         raise ValueError("This is not a MyDJ deck file")
     with zipfile.ZipFile(src) as z:
@@ -244,8 +287,6 @@ def import_deck(src: str | Path, music_root: str | Path, on_progress=None) -> di
                 except (ValueError, UnicodeDecodeError):
                     tell.add(info.file_size)
                     continue                            # a damaged entry is relearned, not loaded
-                except zipfile.BadZipFile:
-                    raise ValueError("The deck file is damaged. Copy it to this PC again, or export it again") from None
             _copy(z, info, dst, tell)
 
         songs, changed = [], 0

@@ -36,7 +36,7 @@ const AI_COMMANDS: &[&str] = &[
     "move.rate", "move.note", "move.noted",
     "sfx.list",
     "set.saved",
-    "deck.export", "deck.import",
+    "deck.export", "deck.import", "deck.cancel",
     "update.fetch",
     "set.clear",
     "engine.reload",
