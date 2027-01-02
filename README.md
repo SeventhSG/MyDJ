@@ -73,6 +73,18 @@ a singer mid-word.
 - **Learns from you.** Thumbs up or down on any transition, or a note in your own words. Every
   move comes with a plain reason on screen.
 
+## Remix (beta)
+
+Two songs become one new track: the voice of one over the beat of the other.
+
+- **Pick two songs,** or pick many and MyDJ ranks the pairs that fit best, each with the reasons.
+- **Built like a track.** Intro, verse, build, hook, the other song's hook, break and outro. Both songs
+  are laid beat by beat on one steady tempo, and the voice moves up or down by at most three semitones when
+  the keys would clash.
+- **Listen, try another version, swap voice and beat,** then save it as MP3, M4A, FLAC or WAV.
+
+It is a beta: some pairs will not work, and it is on the computer only for now.
+
 ## The booth
 
 <p align="center">
