@@ -197,13 +197,26 @@ def best_fit(cs, i: int, j: int, genres=("", "")) -> Fit | None:
     return max(both, key=lambda f: f.score, default=None)
 
 
+def _words(title: str) -> set[str]:
+    t = re.sub(r"\b(ft|feat|featuring)\b.*", "", _clean(title).split(" - ")[-1], flags=re.I)
+    return set(re.findall(r"\w+", t.casefold()))
+
+
+def same_song(a, b) -> bool:
+    """Two copies of one song (another file, a video's sound): nothing to remix there."""
+    if a.fingerprint == b.fingerprint:
+        return True
+    x, y = sorted((_words(a.title), _words(b.title)), key=len)
+    return bool(x) and (x == y or (len(x) >= 3 and x <= y))
+
+
 def rank(cs, genres=None, n: int = 20, per_song: int = 4) -> list[Fit]:
     """The best pairs among these songs, no song more than `per_song` times."""
     g = list(genres or [""] * len(cs))
     found = []
     for i in range(len(cs)):
         for j in range(i + 1, len(cs)):
-            f = None if cs[i].ta.fingerprint == cs[j].ta.fingerprint else best_fit(cs, i, j, (g[i], g[j]))
+            f = None if same_song(cs[i].ta, cs[j].ta) else best_fit(cs, i, j, (g[i], g[j]))
             if f:
                 found.append(f)
     found.sort(key=lambda f: -f.score)
@@ -622,6 +635,7 @@ def _info(ident) -> dict:
 def _clean(title: str) -> str:
     """A song's title without the tails downloads carry."""
     t = re.sub(r"[\(\[][^)\]]*(official|video|audio|lyric|visuali|remaster|\bhd\b|\b4k\b|explicit)[^)\]]*[\)\]]", "", title, flags=re.I)
+    t = re.sub(r"^\d{1,3}\s*[-.]\s+", "", t)           # a track number
     t = re.sub(r"\s+", " ", t).strip(" -_")
     return t or title.strip() or "Untitled"
 

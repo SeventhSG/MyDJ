@@ -58,6 +58,15 @@ class Ranking(unittest.TestCase):
         one = song(120)
         self.assertEqual(R.rank([one, one]), [])
 
+    def test_two_copies_of_a_song(self):
+        T = lambda t: NS(title=t, fingerprint=t)
+        for a, b in (("69 - Justin Bieber - Beauty And A Beat", "Justin Bieber - Beauty And A Beat (Official Music Video) ft. Nicki Minaj"),
+                     ("Hey Baby (Drop It to the Floor)", "Hey Baby (Drop It to the Floor)_1"), ("INNA - Love (Official Music Video)", "Love")):
+            self.assertTrue(R.same_song(T(a), T(b)), (a, b))
+        for a, b in (("INNA - Love", "Love Story"), ("Rain Over Me", "Rain"), ("911", "99"), ("Artist - A", "Artist - B")):
+            self.assertFalse(R.same_song(T(a), T(b)), (a, b))
+        self.assertEqual(R._clean("69 - Justin Bieber - Beauty (Official Video)"), "Justin Bieber - Beauty")
+
     def test_half_time(self):
         self.assertIsNotNone(R.best_fit([song(75), song(150, name="b")], 0, 1))
 
