@@ -95,6 +95,16 @@ class Helper(unittest.TestCase):
         self.assertEqual(starts, [False, True])
         self.assertIsInstance(got, gpu.LowMemory)         # this fake fails on the CPU too
 
+    def test_the_user_hears_that_the_cpu_took_over(self):
+        for mode, k in (("oom 9.5 bad allocation", {}), ("crash", {})):
+            said = []
+            gpu._cpu_only, gpu._failed_songs = False, 0
+            with mock.patch.object(gpu, "on_cpu", said.append):
+                self.run_mode(mode, headroom=20, **k)
+                self.run_mode(mode, headroom=20, **k)
+            self.assertEqual(len(said), 1, mode)          # once, not for every song
+            self.assertIn("processor does it from now on", said[0])
+
     def test_a_crash_leaves_its_reason_in_the_log(self):
         got, starts = self.run_mode("crash", headroom=20)
         self.assertIsNone(got)

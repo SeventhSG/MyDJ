@@ -55,6 +55,7 @@ _last_job = 0.0
 _reaper: threading.Thread | None = None
 _errors: deque = deque(maxlen=40)     # the last lines of the helper's stderr
 on_step = None          # serve.py listens: on_step(label, kind, stage, done, total, device)
+on_cpu = None           # serve.py listens: on_cpu(message) once the card is given up on
 _words_broken = False   # transcription on the graphics card failed: the CPU does it from now on
 
 
@@ -82,27 +83,44 @@ class Preempted(Exception):
 
 _now: dict = {}                 # the job in the helper: label, device, share done
 _bumped: str | None = None      # the label of a job that was stopped for another
+_way = threading.Lock()         # a job cannot end, nor the next one begin, while it is being stopped
 
 
-def make_way(label: str) -> bool:
-    """Stop a job on the processor that is not for this song: it can take minutes, and a requested
-    song would wait behind it. On the graphics card, or nearly done, it may finish."""
+def make_way(*wanted: str) -> bool:
+    """Stop a job on the processor that is for none of the songs somebody waits for: it can take
+    minutes, and they would wait behind it. On the graphics card, or nearly done, it may finish.
+    All waiting songs are named, or two of them would stop each other for ever."""
     global _bumped
-    job = dict(_now)
+
     def one(p):
         return os.path.normcase(os.path.realpath(p))
 
-    if not job or not job["label"] or one(job["label"]) == one(label) or job["device"] != "cpu" or job["share"] > 0.75 or job["kind"].startswith("words"):
-        return False
-    _bumped = job["label"]
-    _log("a requested song comes first: stopping the song in the works")
-    _stop()
-    return True
+    with _way:
+        job = dict(_now)
+        if (not job or not job["label"] or not wanted or job["device"] != "cpu" or job["share"] > 0.75
+                or job["kind"].startswith("words") or one(job["label"]) in map(one, wanted)):
+            return False
+        _bumped = job["label"]
+        _log("a requested song comes first: stopping the song in the works")
+        _stop()
+        return True
 
 
 def _log(text: str) -> None:
     """One line in engine.log, on disk at once: the engine may be killed right after."""
     print(f"{time.strftime('%H:%M:%S')} AI helper: {text}", file=sys.stderr, flush=True)
+
+
+def _to_cpu(why: str) -> None:
+    """The graphics card is out for the rest of this run. The user hears it: every song takes longer now."""
+    global _cpu_only
+    _cpu_only = True
+    _log(f"{why}; the CPU does it from now on")
+    if on_cpu is not None:
+        try:
+            on_cpu("Your graphics card could not run the AI, so your processor does it from now on. Learning a song takes longer; the rest works the same.")
+        except Exception:  # noqa: BLE001 - only to tell
+            pass
 
 
 def low_memory(why: str = "") -> LowMemory:
@@ -214,7 +232,7 @@ def _exit_code() -> int | None:
 
 def _job(kind: str, x: np.ndarray, tmp: Path, out: str, label: str = "") -> Path | None:
     """One try. None if it failed; LowMemory if there was no memory for it; _Hung if it went silent."""
-    global _cpu_only, _bumped
+    global _bumped
     src, dst = tmp / "in.npy", tmp / out
     dst.unlink(missing_ok=True)
     device, stage, reply, why = "", "", None, ""
@@ -251,8 +269,9 @@ def _job(kind: str, x: np.ndarray, tmp: Path, out: str, label: str = "") -> Path
             raise disk_full(tmp) from e
         why = str(e)
     finally:
-        _now.clear()
-        gone, _bumped = _bumped == label and bool(label), None if _bumped == label else _bumped
+        with _way:
+            _now.clear()
+            gone, _bumped = _bumped == label and bool(label), None if _bumped == label else _bumped
     if reply == "ok" and dst.exists():
         return dst
     if gone:
@@ -269,8 +288,7 @@ def _job(kind: str, x: np.ndarray, tmp: Path, out: str, label: str = "") -> Path
             return None
         if _cpu_only or free < hardware.AI_GB:
             raise low_memory(text)
-        _log(f"the graphics card's own memory is too small ({free:.1f} GB free in Windows); the CPU does it from now on")
-        _cpu_only = True
+        _to_cpu(f"the graphics card's own memory is too small ({free:.1f} GB free in Windows)")
         return None
     if "[Errno 28]" in text:
         raise disk_full(tmp)
@@ -283,7 +301,7 @@ def _job(kind: str, x: np.ndarray, tmp: Path, out: str, label: str = "") -> Path
 def _run(kind: str, x: np.ndarray, out: str, read, label: str = ""):
     """Run one job in the helper with retries; read(path) turns its output into the result, or
     None if the output is not believable. None in the end means: do it in this process."""
-    global _failed_songs, _cpu_only, _reaper, _last_job
+    global _failed_songs, _reaper, _last_job
     if _failed_songs >= GIVE_UP_AFTER:
         return None
     with _lock, tempfile.TemporaryDirectory(prefix="mydj_ai_", ignore_cleanup_errors=True) as d:
@@ -317,9 +335,8 @@ def _run(kind: str, x: np.ndarray, out: str, read, label: str = ""):
             if was_cpu:                  # the CPU gets one try (its own, after the card's)
                 break
             if not _cpu_only and (tries >= MAX_TRIES or hangs >= MAX_HANGS):
-                _cpu_only = True
                 _stop()
-                _log("the graphics card could not run the AI models; the CPU does from now on")
+                _to_cpu("the graphics card could not run the AI models")
         _failed_songs += 1
         _log(f"could not do this song ({kind}); the engine does it")
         return None

@@ -194,6 +194,7 @@ class Session:
             out.event("song_work", path=label, kind=kind, stage=stage, i=done, n=total, device=device)
 
         gpu.on_step = step
+        gpu.on_cpu = self.notice
 
     def notice(self, message: str) -> None:
         """Something is wrong with the PC (no memory, a full disk): tell the user, not on repeat."""
@@ -234,7 +235,9 @@ class Session:
 
         def clear_the_way():                 # a job may only now get to the part that takes minutes
             while True:
-                gpu.make_way(path)
+                with self.lock:
+                    wanted = list(waiting)
+                gpu.make_way(*wanted)
                 if done.wait(1.0):
                     return
 
@@ -438,7 +441,7 @@ class Session:
             if wait:
                 self._learn_wake.wait(60)
                 continue
-            if lyrics and self._idle() and not self._held() and not self.compute.locked():
+            if lyrics and self._idle() and not self._held() and not self.__dict__.get("_waiting") and not self.compute.locked():
                 if next(lyrics, None) is None:
                     with self.lock:
                         if self._lyrics is lyrics:
@@ -620,11 +623,14 @@ class Session:
         missing = [p for p in paths if p not in self.ctx]
         if missing:
             self._check_room(missing)
-            self.analyze(missing)
-        failed = [p for p in paths if p not in self.ctx]
-        if failed:
-            raise ValueError(f"Could not analyze {len(failed)} selected songs, starting with {Path(failed[0]).name}.")
+            why = {r["path"]: r.get("error") for r in self.analyze(missing)}
+        # A damaged or missing file is left out; the set is made from the rest.
+        skipped = [{"path": p, "title": Path(p).stem, "error": why.get(p) or "could not be read"} for p in paths if p not in self.ctx]
+        paths = [p for p in paths if p in self.ctx]
         if len(paths) < 2:
+            if skipped:
+                raise ValueError(f"A set needs two songs that work. MyDJ could not read {skipped[0]['title']}"
+                                 + (f" and {len(skipped) - 1} more" if len(skipped) > 1 else "") + f": {skipped[0]['error']}")
             raise ValueError("A set needs at least two songs.")
         fast = len(paths) > 5
         moves = journey_moods(curve, len(paths))
@@ -663,7 +669,7 @@ class Session:
             pending = len(self._append_q)
             tl = self._tl(mix)
         self.prerender()
-        return {**tl, "pending": pending}
+        return {**tl, "pending": pending, "skipped": skipped}
 
     HORIZON = 6       # songs planned before a set can start; the rest join in the background
     CHUNK = 8         # queued songs planned per background step
@@ -700,7 +706,7 @@ class Session:
             if self.mix is None:
                 raise ValueError("No set is playing.")
             have = set(self.order) | set(self._append_q)
-            self._append_q += [p for p in paths if p not in have]
+            self._append_q += [p for p in dict.fromkeys(paths) if p not in have]
             n = len(self._append_q)
             if self._appender is None or not self._appender.is_alive():
                 self._appender = threading.Thread(target=self._append_loop, daemon=True, name="append")
@@ -828,8 +834,11 @@ class Session:
                     if close and not early:
                         nxt += 1
                     if path in self.order[: nxt + 1]:
+                        after = self.order.index(path) - cur
+                        if after < 0:
+                            raise ValueError("This song has already played in this set.")
                         # Already playing or coming up next: nothing to move.
-                        return {**self._tl(before), "request": {"after": self.order.index(path) - cur}}
+                        return {**self._tl(before), "request": {"after": after}}
                     order = [p for p in self.order if p != path]
                     at = min(nxt + 1, len(order))
                     # Its slot starts when the song now at that slot starts; push it back a song at a
@@ -1516,9 +1525,10 @@ def handle(s: Session, cmd: str, a: dict):
     if cmd == "library.scan":
         from .audio import find_audio_files
 
-        files = []
-        for folder in a.get("folders", []):
-            files += [str(p) for p in find_audio_files(folder)]
+        with s.__dict__.setdefault("_scans", threading.Lock()):   # on its own thread: one at a time
+            files = []
+            for folder in a.get("folders", []):
+                files += [str(p) for p in find_audio_files(folder)]
         # A folder inside another one lists its songs twice, and a list with a song twice broke the Library.
         files = list({os.path.normcase(p): p for p in reversed(files)}.values())[::-1]
         s.learn_later(files)
@@ -1791,7 +1801,7 @@ def handle(s: Session, cmd: str, a: dict):
 
 
 # Slow, but must not wait behind song analysis: an announcement is due now.
-OWN_THREAD = {"clip.make", "clip.write", "clip.finish", "clip.drop", "voice.say", "voice.list", "sfx.list", "sfx.decode", "deck.export", "deck.import", "library.genres", "cache.size", "cache.clear", "set.prepare", "update.fetch",
+OWN_THREAD = {"clip.make", "clip.write", "clip.finish", "clip.drop", "voice.say", "voice.list", "sfx.list", "sfx.decode", "deck.export", "deck.import", "library.genres", "library.scan", "cache.size", "cache.clear", "set.prepare", "update.fetch",
               "set.fine", "set.request", "fetch", "fetch.cancel", "youtube.search", "youtube.find", "youtube.list", "youtube.signin", "soundcloud.search", "offline.make", "offline.list", "offline.read", "offline.drop"}   # a download takes minutes: never block the deck behind it   # long file work must not wait behind analysis
 
 # These write files the cache holds: it is not cleared under them, and they do not start while it is.

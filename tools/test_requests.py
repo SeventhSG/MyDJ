@@ -69,6 +69,53 @@ class Priority(Base):
                 self.assertFalse(gpu.make_way("want"), job)
                 stop.assert_not_called()
 
+    def test_two_waiting_songs_do_not_stop_each_other(self):
+        now = {"kind": "stems", "label": "one", "device": "cpu", "share": 0.1}
+        with mock.patch.object(gpu, "_now", now), mock.patch.object(gpu, "_bumped", None), mock.patch.object(gpu, "_stop") as stop:
+            with self.s._first("one"), self.s._first("two"):
+                time.sleep(1.5)                  # each looks once a second
+            stop.assert_not_called()
+            with self.s._first("two"):
+                time.sleep(0.3)
+            stop.assert_called()
+
+    def test_only_the_job_that_was_looked_at_is_stopped(self):
+        # The old song ends while it is being stopped: the wanted one must not start before that is over.
+        begun, seen = threading.Event(), []
+
+        def stop():
+            begun.set()
+            time.sleep(0.3)
+            seen.append(dict(gpu._now))
+
+        def ends():
+            begun.wait(5)
+            with gpu._way:                       # as at the end of gpu._job
+                gpu._now.clear()
+            gpu._now.update(kind="stems", label="want", device="cpu", share=0.0)
+
+        gpu._now.update(kind="stems", label="old", device="cpu", share=0.1)
+        self.addCleanup(gpu._now.clear)
+        with mock.patch.object(gpu, "_stop", stop), mock.patch.object(gpu, "_bumped", None):
+            t = threading.Thread(target=ends)
+            t.start()
+            self.assertTrue(gpu.make_way("want"))
+            t.join()
+            self.assertEqual(seen[0]["label"], "old")
+            self.assertFalse(gpu.make_way("want"))
+
+    def test_the_library_is_read_while_songs_are_learned(self):
+        # After a download the song is only asked for once the library has been read again.
+        self.assertIn("library.scan", serve.OWN_THREAD)
+
+    def test_a_song_asked_for_twice_waits_once(self):
+        # Two rows with the same path stopped the deck from drawing.
+        self.s.mix, self.s.order = object(), ["a"]
+        self.s._appender = NS(is_alive=lambda: True)
+        self.assertEqual(self.s.append_later(["b", "a", "b"]), 1)
+        self.assertEqual(self.s.append_later(["b", "c"]), 2)
+        self.assertEqual(self.s._append_q, ["b", "c"])
+
     def test_a_failed_song_keeps_a_title(self):
         with mock.patch.object(analysis, "analyze_file", side_effect=ValueError("broken")):
             self.assertEqual(self.s.analyze(["C:/m/A - B.mp3"])[0]["title"], "A - B")
@@ -148,6 +195,47 @@ class Placement(Base):
 
         with mock.patch.object(livemix, "build_live_mix", build):
             self.assertEqual(self.ask(5.0), (2, "abwcde"))
+
+
+    def test_a_song_that_has_played_cannot_come_back(self):
+        # It said "is playing now".
+        self.s.play_t, self.s.next_chunk_t = 200.0, 240.0           # c plays, a is over
+        with self.assertRaisesRegex(ValueError, "already played"):
+            self.s.request("a")
+        self.assertEqual(self.s.request("c")["request"]["after"], 0)
+        self.assertEqual("".join(self.s.order), "abcd")
+
+    def test_a_song_that_waits_for_its_place_gets_this_one(self):
+        self.s._append_q = ["w"]
+        self.assertEqual(self.ask(5.0), (2, "abwcd"))
+        self.assertEqual(self.s._queue_info(), [])
+
+
+class Prep(Base):
+    """A song that cannot be read is left out, and named."""
+
+    def go(self, paths, broken):
+        def analyze_file(p):
+            if p in broken:
+                raise ValueError("no audio in this file")
+            return NS(path=p)
+
+        def build(tracks, ctx, mood, **k):
+            return NS(decks=[deck(t.path, 90.0 * i, 90.0 * i + 100) for i, t in enumerate(tracks)], transitions=[])
+
+        with (mock.patch.object(analysis, "analyze_file", analyze_file), mock.patch.object(planner_vocal, "load_context", lambda ta: ta),
+              mock.patch.object(serve, "track_info", lambda ta: {"path": ta.path}), mock.patch.object(livemix, "build_live_mix", build),
+              mock.patch.object(self.s, "_tl", lambda m: {}), mock.patch.object(self.s, "_adopt"), mock.patch.object(self.s, "prerender"), mock.patch.object(self.s, "_check_room")):
+            return self.s.plan(paths, "normal", True)
+
+    def test_the_rest_still_makes_a_set(self):
+        r = self.go(["a", "x/Bad.mp3", "b"], {"x/Bad.mp3"})
+        self.assertEqual(self.s.order, ["a", "b"])
+        self.assertEqual(r["skipped"], [{"path": "x/Bad.mp3", "title": "Bad", "error": "no audio in this file"}])
+
+    def test_one_song_is_no_set(self):
+        with self.assertRaisesRegex(ValueError, "could not read Bad: no audio in this file"):
+            self.go(["a", "Bad.mp3"], {"Bad.mp3"})
 
 
 class Downloads(Base):
