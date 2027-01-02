@@ -654,6 +654,10 @@ def _learn(s, paths: list[str], stop: threading.Event, say) -> tuple[list, list[
     for i, p in enumerate(paths):
         if stop.is_set():
             raise Cancelled
+        if not Path(p).is_file():
+            bad.append({"path": p, "why": "the file is not there any more"})
+            cs.append(None)
+            continue
         known = p in s.ctx
         if not known:
             say(i, p)

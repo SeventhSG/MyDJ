@@ -148,7 +148,7 @@ class Whole(Folder):
             return np.stack([0.15 * np.sin(2 * np.pi * 330 * t)] * 2).astype(np.float32)
         with patch("mydj.levels.inst_bars", lambda ta: None), patch("mydj.audio.load", lambda p: clicks(s.ctx[p].ta) + voice(p)), \
                 patch("mydj.stems.separate_vocals", voice), patch("mydj.stems.separate_drums", lambda p: clicks(s.ctx[p].ta)), \
-                patch("mydj.serve.background_priority", lambda: None):
+                patch("mydj.serve.background_priority", lambda: None), patch("mydj.remixer.Path.is_file", return_value=True):
             return R.make(s, "a.wav", "b.wav", **kw)
 
     def test_make(self):
@@ -162,6 +162,12 @@ class Whole(Folder):
         done = [d["done"] for n, d in self.events if d["stage"] == "mix"]
         self.assertEqual(done, sorted(done))
         self.assertEqual(R.listing()[0]["id"], r["id"])
+
+    def test_missing_song(self):
+        s = self.session()
+        with patch.object(R.Path, "is_file", lambda p: False), self.assertRaisesRegex(ValueError, "not there any more"):
+            R.make(s, "a.wav", "b.wav")
+        self.assertFalse(list(R.root().iterdir()) if R.root().is_dir() else [])
 
     def test_cancel_leaves_nothing(self):
         s = self.session()

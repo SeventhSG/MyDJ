@@ -11,6 +11,14 @@
 
   onMount(() => { void remix.start(); });
   $effect(() => { if (app.engineUp) void remix.start(); });
+  // A new remix is shown where it landed, below the pairs it came from.
+  let player = $state<HTMLElement>();
+  let seen: string | undefined = remix.now?.id;
+  $effect(() => {
+    const id = remix.now?.id;
+    if (id && player && id !== seen) player.scrollIntoView({ block: "nearest" });
+    seen = id;
+  });
 
   const SHOWN = 200;
   let query = $state("");
@@ -139,7 +147,7 @@
 
     {#if remix.now}
       {@const r = remix.now}
-      <div class="panel player">
+      <div class="panel player" bind:this={player}>
         <div class="top">
           <button class="btn primary play" disabled={app.playing} aria-label={remix.playing ? "Pause" : "Play"} onclick={() => remix.toggle_play()}>
             {#if remix.playing}<PauseIcon size={18} weight="fill" />{:else}<PlayIcon size={18} weight="fill" />{/if}
