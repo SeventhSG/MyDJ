@@ -136,6 +136,7 @@ const DUCK_ATTACK_S: f32 = 0.18;
 const DUCK_RELEASE_S: f32 = 0.7;
 
 const RING_SECONDS: f32 = 4.0;
+const SILENT_RATE: u32 = 48_000; // what MYDJ_NO_AUDIO pretends the device runs at
 const TAP_SECONDS: f32 = 2.0; // the phone streamer empties it every few ms
 
 #[derive(Serialize, Clone)]
@@ -176,6 +177,31 @@ pub struct Shared {
 }
 
 impl Shared {
+    fn new() -> Self {
+        Shared {
+            played: AtomicU64::new(0),
+            start_t: AtomicU64::new(0f64.to_bits()),
+            out_rate: AtomicU32::new(48_000),
+            effective_speed: AtomicU32::new(1f32.to_bits()),
+            volume: AtomicU32::new(0.8f32.to_bits()),
+            paused: AtomicBool::new(true),
+            underruns: AtomicU64::new(0),
+            generation: AtomicU64::new(0),
+            drain: AtomicBool::new(false),
+            scratch: AtomicBool::new(false),
+            fx: FxControls::new(),
+            eq: EqControls::new(),
+            spectrum: crate::spectrum::SpectrumLevels::new(),
+            voice: std::sync::Mutex::new(None),
+            sfx: std::sync::Mutex::new(None),
+            duck: AtomicU32::new(DUCK.to_bits()),
+            tap_on: AtomicBool::new(false),
+            tap: std::sync::Mutex::new(None),
+            tap_gen: AtomicU64::new(0),
+            pc_mute: AtomicBool::new(false),
+        }
+    }
+
     pub fn position(&self) -> f64 {
         let rate = self.out_rate.load(Ordering::Relaxed).max(1) as f64;
         f64::from_bits(self.start_t.load(Ordering::Relaxed))
@@ -228,28 +254,7 @@ pub fn list_devices() -> Vec<OutputDevice> {
 
 impl Player {
     pub fn new(on_error: impl Fn(String) + Send + Sync + 'static) -> Self {
-        let shared = Arc::new(Shared {
-            played: AtomicU64::new(0),
-            start_t: AtomicU64::new(0f64.to_bits()),
-            out_rate: AtomicU32::new(48_000),
-            effective_speed: AtomicU32::new(1f32.to_bits()),
-            volume: AtomicU32::new(0.8f32.to_bits()),
-            paused: AtomicBool::new(true),
-            underruns: AtomicU64::new(0),
-            generation: AtomicU64::new(0),
-            drain: AtomicBool::new(false),
-            scratch: AtomicBool::new(false),
-            fx: FxControls::new(),
-            eq: EqControls::new(),
-            spectrum: crate::spectrum::SpectrumLevels::new(),
-            voice: std::sync::Mutex::new(None),
-            sfx: std::sync::Mutex::new(None),
-            duck: AtomicU32::new(DUCK.to_bits()),
-            tap_on: AtomicBool::new(false),
-            tap: std::sync::Mutex::new(None),
-            tap_gen: AtomicU64::new(0),
-            pc_mute: AtomicBool::new(false),
-        });
+        let shared = Arc::new(Shared::new());
         let (cmd_tx, cmd_rx) = mpsc::channel::<Cmd>();
         let (chunk_tx, chunk_rx) = mpsc::channel::<Chunk>();
         let flush = Arc::new(AtomicBool::new(false));
@@ -410,13 +415,81 @@ fn voice_frames(src: &[f32], rate: u32, out_rate: f64) -> Vec<f32> {
     buf
 }
 
+/// Developer switch for tests: with MYDJ_NO_AUDIO=1 no sound device is ever opened. A timer runs
+/// the same callback instead, so the play position, effects and levels behave as usual.
+pub fn no_audio() -> bool {
+    std::env::var_os("MYDJ_NO_AUDIO").is_some_and(|v| v == "1")
+}
+
+/// Where the mix goes: a sound device, or nowhere at all at the same speed (see `no_audio`).
+enum Output {
+    Device(cpal::Stream),
+    Silent(SilentClock),
+}
+
+impl Output {
+    fn play(&self) -> Result<(), String> {
+        match self {
+            Output::Device(s) => s.play().map_err(|e| e.to_string()),
+            Output::Silent(c) => {
+                c.running.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+    }
+
+    fn pause(&self) {
+        match self {
+            Output::Device(s) => drop(s.pause()),
+            Output::Silent(c) => c.running.store(false, Ordering::SeqCst),
+        }
+    }
+}
+
+struct SilentClock {
+    running: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+}
+
+impl Drop for SilentClock {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+    }
+}
+
+impl SilentClock {
+    fn start(rate: u32, mut callback: impl FnMut(&mut [f32]) + Send + 'static) -> Result<Self, String> {
+        let clock = SilentClock { running: Arc::new(AtomicBool::new(false)), stop: Arc::new(AtomicBool::new(false)) };
+        let (running, stop) = (clock.running.clone(), clock.stop.clone());
+        thread::Builder::new()
+            .name("silent clock".into())
+            .spawn(move || {
+                let mut out = vec![0f32; rate as usize / 100 * 2]; // 10 ms, stereo
+                let mut due = std::time::Instant::now();
+                while !stop.load(Ordering::SeqCst) {
+                    if running.load(Ordering::SeqCst) {
+                        callback(&mut out);
+                    }
+                    due += Duration::from_millis(10);
+                    let now = std::time::Instant::now();
+                    if now > due + Duration::from_secs(1) {
+                        due = now; // the PC slept: do not race to catch up
+                    }
+                    thread::sleep(due.saturating_duration_since(now));
+                }
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(clock)
+    }
+}
+
 fn audio_thread(
     rx: Receiver<Cmd>,
     prod_tx: Sender<rtrb::Producer<f32>>,
     shared: Arc<Shared>,
     on_error: Arc<dyn Fn(String) + Send + Sync>,
 ) {
-    let mut stream: Option<cpal::Stream> = None;
+    let mut stream: Option<Output> = None;
     // With the deck stopped the output is paused, so a voice would wait in its ring unheard.
     // A voice wakes it until this moment; then it is paused again (a running output can keep
     // Windows from sleeping).
@@ -438,7 +511,7 @@ fn audio_thread(
             awake_until = None;
             if shared.paused.load(Ordering::SeqCst) {
                 if let Some(s) = &stream {
-                    let _ = s.pause();
+                    s.pause();
                 }
             }
             continue;
@@ -490,7 +563,11 @@ fn open_stream(
     id: Option<String>,
     shared: &Arc<Shared>,
     on_error: Arc<dyn Fn(String) + Send + Sync>,
-) -> Result<(cpal::Stream, rtrb::Producer<f32>), String> {
+) -> Result<(Output, rtrb::Producer<f32>), String> {
+    if no_audio() {
+        let (mut callback, producer) = mix_callback(shared, SILENT_RATE, 2);
+        return Ok((Output::Silent(SilentClock::start(SILENT_RATE, move |out| callback(out, 0.0))?), producer));
+    }
     let host = cpal::default_host();
     let device = match id {
         Some(id) => {
@@ -511,7 +588,28 @@ fn open_stream(
     }
     let config = supported.config();
     let channels = config.channels as usize;
-    let rate = config.sample_rate;
+    let (mut callback, producer) = mix_callback(shared, config.sample_rate, channels);
+    let stream = device
+        .build_output_stream::<f32, _, _>(
+            config,
+            move |out: &mut [f32], info| {
+                let time = info.timestamp();
+                callback(out, time.playback.duration_since(time.callback).as_secs_f64())
+            },
+            move |e| on_error(format!("Audio output error: {e}")),
+            None,
+        )
+        .map_err(|e| e.to_string())?;
+    Ok((Output::Device(stream), producer))
+}
+
+/// Everything between the feeder's ring and the output: the rings for a new output at `rate`, and
+/// the callback that fills its buffers, told how many seconds later what it writes is heard.
+fn mix_callback(
+    shared: &Arc<Shared>,
+    rate: u32,
+    channels: usize,
+) -> (impl FnMut(&mut [f32], f64) + Send + 'static + use<>, rtrb::Producer<f32>) {
     shared.out_rate.store(rate, Ordering::SeqCst);
     let (producer, mut consumer) =
         rtrb::RingBuffer::<f32>::new((rate as f32 * RING_SECONDS) as usize * 2);
@@ -544,10 +642,8 @@ fn open_stream(
     let mut frac = 0.0f64;
     let mut hist = [[0f32; 2]; 4];
     let glide = GLIDE_PER_S / rate.max(1) as f64;
-    let stream = device
-        .build_output_stream::<f32, _, _>(
-            config,
-            move |out: &mut [f32], info| {
+    let callback =
+            move |out: &mut [f32], late: f64| {
                 if sh.drain.load(Ordering::Acquire) {
                     out.fill(0.0);
                     while consumer.pop().is_ok() {}
@@ -563,8 +659,6 @@ fn open_stream(
                 let duck_to = f32::from_bits(sh.duck.load(Ordering::Relaxed));
                 while let Ok(t) = sfx_in.pop() {
                     if t.rate == rate {
-                        let time = info.timestamp();
-                        let late = time.playback.duration_since(time.callback).as_secs_f64();
                         board.add(t, std::time::Instant::now(), late.min(2.0));
                     }
                 }
@@ -667,12 +761,8 @@ fn open_stream(
                     sh.underruns.fetch_add(1, Ordering::Relaxed);
                 }
                 sh.played.fetch_add(read, Ordering::Relaxed);
-            },
-            move |e| on_error(format!("Audio output error: {e}")),
-            None,
-        )
-        .map_err(|e| e.to_string())?;
-    Ok((stream, producer))
+            };
+    (callback, producer)
 }
 
 #[cfg(windows)]
@@ -936,6 +1026,24 @@ mod voice_tests {
         let left: Vec<f32> = body.iter().step_by(2).copied().collect();
         let crossings = left.windows(2).filter(|w| (w[0] < 0.0) != (w[1] < 0.0)).count();
         assert!((878..=886).contains(&crossings), "{crossings}");
+    }
+
+    #[test]
+    fn silent_clock_plays_in_real_time() {
+        let shared = Arc::new(Shared::new());
+        let (mut callback, mut producer) = mix_callback(&shared, SILENT_RATE, 2);
+        for _ in 0..SILENT_RATE {
+            let _ = producer.push(0.5);
+            let _ = producer.push(-0.5);
+        }
+        shared.paused.store(false, Ordering::SeqCst);
+        let clock = SilentClock::start(SILENT_RATE, move |out| callback(out, 0.0)).unwrap();
+        thread::sleep(Duration::from_millis(100));
+        assert_eq!(shared.played.load(Ordering::SeqCst), 0, "stands still until it is told to play");
+        clock.running.store(true, Ordering::SeqCst);
+        thread::sleep(Duration::from_millis(500));
+        let t = shared.position();
+        assert!((0.3..0.7).contains(&t), "{t}");
     }
 
     #[test]
