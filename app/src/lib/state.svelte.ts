@@ -994,13 +994,18 @@ export class App {
   }
 
   private scans = 0;
-  async rescan() {
+  private scan: Promise<void> = Promise.resolve();
+  /** Read the folders again. Several calls at once all wait for the newest look at the disk. */
+  rescan(): Promise<void> {
+    return (this.scan = this.readFolders());
+  }
+  private async readFolders() {
     const n = ++this.scans;
     this.scanning = true;
     this.lastScan = Date.now();
     try {
       const { files, added = {} } = await engine.scan(this.settings.folders);
-      if (n !== this.scans) return;             // a newer look at the disk is on its way
+      if (n !== this.scans) return this.scan;      // a newer look at the disk is on its way
       const known = new Map(this.tracks.map((t) => [t.path, t]));
       this.tracks = [...new Set(files)].map((p) => {
         const t = known.get(p) ?? { path: p, title: titleFromPath(p) };
