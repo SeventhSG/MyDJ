@@ -128,6 +128,19 @@ class Priority(Base):
             r = serve.handle(self.s, "library.scan", {"folders": [str(self.tmp / "m"), str(self.tmp / "m" / "in")]})
         self.assertEqual(sorted(Path(f).name for f in r["files"]), ["a.mp3", "b.mp3"])
 
+    def test_two_ways_to_one_folder_list_songs_once(self):
+        (self.tmp / "m").mkdir()
+        (self.tmp / "m" / "a.mp3").write_bytes(b"x")
+        other = self.tmp / "other"
+        if os.name == "nt":
+            import _winapi
+            _winapi.CreateJunction(str(self.tmp / "m"), str(other))
+        else:
+            other.symlink_to(self.tmp / "m")
+        with mock.patch.object(self.s, "learn_later"), mock.patch.object(self.s, "prune_cache"):
+            r = serve.handle(self.s, "library.scan", {"folders": [str(self.tmp / "m"), str(other), str(self.tmp / "M"), str(self.tmp / "gone")]})
+        self.assertEqual(r["files"], [str(self.tmp / "m" / "a.mp3")])
+
 
 def deck(name, start, end, out=0):
     return NS(ta=name, name=name, g_start=start, t_last=end, loops=[], platters=[], out=out)

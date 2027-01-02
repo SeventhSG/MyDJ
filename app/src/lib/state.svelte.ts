@@ -5,6 +5,7 @@ import { onPhone, phone } from "./phone.svelte";
 import { checkUpdate, type Update } from "./update";
 import { matchSongs, sameSong, songId } from "./match";
 import { outerFolders, within } from "./folders";
+import { cleanPlaylists, onceBy } from "./lists";
 import { BANDS, EQ_MAX, validGains } from "./eq";
 import { boardAt } from "./board";
 import { applyTheme, seasonalTheme } from "./themes";
@@ -103,10 +104,10 @@ function load(): Settings {
     if (!Number.isInteger(s.creativity) || s.creativity < 0 || s.creativity > 100) s.creativity = 50;
     if (typeof s.vibeMix !== "boolean") s.vibeMix = false;
     s.eq = { on: s.eq?.on === true, gains: [...(validGains(s.eq?.gains) ?? BANDS.map(() => 0))] };
-    if (!Array.isArray(s.playlists)) s.playlists = [];
+    s.playlists = cleanPlaylists(s.playlists);
     s.folders = Array.isArray(s.folders) ? outerFolders(s.folders) : [];     // one inside another was saved before 0.10.1
     if (!s.songGenre || typeof s.songGenre !== "object") s.songGenre = {};
-    if (!Array.isArray(s.announcements)) s.announcements = [];
+    s.announcements = Array.isArray(s.announcements) ? onceBy(s.announcements.filter(Boolean), (a: Announcement) => a.id) : [];
     s.intro = { ...DEFAULTS.intro, ...(s.intro ?? {}) };
     // Before any language: an English and a Bulgarian voice, and a language switch between them.
     if (!raw.ttsVoiceEdge && (raw.ttsVoiceEn || raw.ttsVoiceBg)) {
@@ -736,7 +737,7 @@ export class App {
   async followPc(): Promise<boolean> {
     const pc = await remote.settings().catch(() => null);
     if (!pc || typeof pc !== "object" || !Array.isArray(pc.folders)) return false;
-    const music = { folders: pc.folders as string[], playlists: Array.isArray(pc.playlists) ? pc.playlists as Playlist[] : [],
+    const music = { folders: pc.folders as string[], playlists: cleanPlaylists(pc.playlists),
       songGenre: (pc.songGenre && typeof pc.songGenre === "object" ? pc.songGenre : {}) as Settings["songGenre"] };
     const now = JSON.stringify(music);
     if (now === this.pcMusic) return false;

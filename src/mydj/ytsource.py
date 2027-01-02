@@ -308,10 +308,11 @@ def search(query: str, n: int = 6, signin: bool = True, full: bool = False) -> l
         if _ours(e):
             raise
         raise RuntimeError("YouTube did not answer. Check the connection and try again.") from None
-    out = []
+    out, seen = [], set()
     for e in info.get("entries") or []:
-        if not e or not e.get("id"):
+        if not e or not e.get("id") or e["id"] in seen:      # YouTube can answer with one video twice
             continue
+        seen.add(e["id"])
         thumbs = e.get("thumbnails") or []
         out.append({"id": e["id"], "title": e.get("title") or "", "channel": e.get("channel") or e.get("uploader") or "",
                     "duration": e.get("duration"), "url": e.get("url") or f"https://www.youtube.com/watch?v={e['id']}",
@@ -377,12 +378,13 @@ def soundcloud(query: str, n: int = 4) -> list[dict]:
         info = _extract(opts, f"scsearch10:{q}", False)
     except Exception:  # noqa: BLE001
         raise RuntimeError("SoundCloud did not answer. Check the connection and try again.") from None
-    out = []
+    out, seen = [], set()
     for e in info.get("entries") or []:
         url = str((e or {}).get("webpage_url") or (e or {}).get("url") or "")
         secs = (e or {}).get("duration")
-        if not url.startswith("https://soundcloud.com/") or (secs and secs <= 31):    # 30 second previews
+        if not url.startswith("https://soundcloud.com/") or (secs and secs <= 31) or url in seen:    # 30 second previews
             continue
+        seen.add(url)
         out.append({"url": url, "title": e.get("title") or url.rsplit("/", 1)[-1], "channel": e.get("uploader") or "",
                     "duration": secs})
     return out[:max(1, min(int(n), 8))]

@@ -1529,8 +1529,10 @@ def handle(s: Session, cmd: str, a: dict):
             files = []
             for folder in a.get("folders", []):
                 files += [str(p) for p in find_audio_files(folder)]
+            # Two ways to one folder (a link, a second drive letter) list its songs twice too.
+            real = {d: os.path.realpath(d) for d in {os.path.dirname(f) for f in files}}
         # A folder inside another one lists its songs twice, and a list with a song twice broke the Library.
-        files = list({os.path.normcase(p): p for p in reversed(files)}.values())[::-1]
+        files = list({os.path.normcase(os.path.join(real[os.path.dirname(p)], os.path.basename(p))): p for p in reversed(files)}.values())[::-1]
         s.learn_later(files)
         folders = list(a.get("folders", []))
         threading.Thread(target=s.prune_cache, args=(folders, files), daemon=True, name="prune").start()

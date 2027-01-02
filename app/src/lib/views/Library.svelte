@@ -6,6 +6,7 @@
   import { app, titleFromPath, type Playlist } from "../state.svelte";
   import { engine, type Track } from "../engine";
   import { clock } from "../board";
+  import { byCell, byText } from "../lists";
   import PlaylistMenu from "../ui/PlaylistMenu.svelte";
   import FolderPlusIcon from "phosphor-svelte/lib/FolderPlusIcon";
   import FolderIcon from "phosphor-svelte/lib/FolderIcon";
@@ -137,15 +138,7 @@
         default: return r.duration ?? null; // time
       }
     };
-    const text = (a: string, b: string) => a.localeCompare(b, undefined, { sensitivity: "base", numeric: true });
-    return out.sort((a, b) => {
-      const va = val(a), vb = val(b);
-      // Missing values go last in both directions, so they are settled before the direction applies.
-      if (va === null || vb === null) return va === vb ? 0 : va === null ? 1 : -1;
-      let c = typeof va === "string" && typeof vb === "string" ? text(va, vb) : (va as number) - (vb as number);
-      if (c === 0 && k === "artist") c = text(credit(a.title).title, credit(b.title).title);
-      return c * sortDir;
-    });
+    return out.sort((a, b) => byCell(val(a), val(b), sortDir, k === "artist" ? () => byText(credit(a.title).title, credit(b.title).title) : undefined));
   });
 
   const picked = $derived(new Set(app.selected));
@@ -707,7 +700,6 @@
   .nname { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .count { font-size: 11px; color: var(--muted); }
   .chip { height: 18px; padding: 0 6px; font-size: 10px; max-width: 80px; overflow: hidden; text-overflow: ellipsis; }
-  .newin { height: 28px; width: 100%; font-size: 13px; }
   .pad { padding: 4px 8px; margin: 0; }
   .yt { margin: 10px 12px; justify-content: center; }
 
