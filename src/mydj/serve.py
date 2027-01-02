@@ -1307,8 +1307,8 @@ class Session:
                 while at < frames:
                     if gen != self.stream_gen:
                         return
-                    if at / SR - first > time.monotonic() - began + 20.0:
-                        time.sleep(0.2)           # enough in front of the player
+                    if at / SR - first > 2.0 * (time.monotonic() - began) + 20.0:
+                        time.sleep(0.2)           # enough in front of the player, sped up too
                         continue
                     y = src.read(int(CHUNK_S * SR), dtype="float32", always_2d=True)
                     if not len(y):
@@ -1317,10 +1317,6 @@ class Session:
                     y.tofile(out)
                     self.out.event("chunk", path=str(out), t=at / SR, frames=len(y), sr=SR, gen=gen)
                     at += len(y)
-            while gen == self.stream_gen and time.monotonic() - began < at / SR - first + 0.3:
-                time.sleep(0.1)
-            if gen == self.stream_gen:
-                self.out.event("remix", stage="played")
         except Exception as e:  # noqa: BLE001
             self.out.event("error", where="stream.remix", message=str(e), trace=traceback.format_exc(limit=4))
 
@@ -1884,7 +1880,7 @@ QUICK = {"ping", "remix.cancel", "remix.play", "deck.cancel", "player.position",
 # Modules that hold no state worth keeping: reloaded in place when their source changes, so a
 # fix to the mixing engine applies without restarting the app. Order matters (dependencies first).
 RELOADABLE = ("tastemodel", "keys", "planner", "mood", "words", "tricks", "planner_vocal", "smooth", "scratch", "render", "ratings", "judge",
-              "remix", "setprep", "movequality", "vocalreply", "movemodel", "ordercache", "ordermodel", "orderworkers", "livemix", "remixer", "ytsource", "ytsignin", "ytfind")
+              "remix", "setprep", "movequality", "vocalreply", "movemodel", "ordercache", "ordermodel", "orderworkers", "livemix", "ytsource", "ytsignin", "ytfind")
 
 
 def reload_engine(s: "Session", force: bool = False) -> list[str]:

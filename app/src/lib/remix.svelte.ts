@@ -28,7 +28,12 @@ class Remix {
   async start() {
     if (this.loaded) return;
     this.loaded = true;
-    await listen<number>("remix://position", (e) => { if (this.playing) this.t = Math.min(e.payload, this.now?.duration ?? e.payload); });
+    await listen<number>("remix://position", (e) => {
+      if (!this.playing || !this.now) return;
+      this.t = e.payload;
+      // The player goes on in silence after the last sample: this is where a remix ends, at any speed.
+      if (this.t >= this.now.duration - 0.25) void this.pause().then(() => (this.t = 0));
+    });
     await this.refresh();
   }
 
@@ -40,7 +45,6 @@ class Remix {
   }
 
   onEvent(d: { stage?: string; i?: number; n?: number; done?: number; path?: string }) {
-    if (d?.stage === "played") { this.playing = false; this.t = 0; void engine.stop().catch(() => {}); return; }
     if (this.job && (d?.stage === "learn" || d?.stage === "mix"))
       this.job = { ...this.job, stage: d.stage, i: d.i ?? 0, n: d.n ?? this.job.n, done: d.done ?? 0, path: d.path ?? "" };
   }
