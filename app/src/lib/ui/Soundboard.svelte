@@ -8,7 +8,8 @@
   import { app } from "../state.svelte";
   import { timeToGrid } from "../board";
 
-  let { beat, deck }: { beat: number; deck: DeckPlan | null } = $props();
+  /** touch: on a phone, every sound as a pad the size of a finger. */
+  let { beat, deck, touch = false }: { beat: number; deck: DeckPlan | null; touch?: boolean } = $props();
 
   type Snap = "now" | "beat" | "bar";
   const SNAPS: { id: Snap; label: string }[] = [{ id: "now", label: "NOW" }, { id: "beat", label: "BEAT" }, { id: "bar", label: "BAR" }];
@@ -119,16 +120,16 @@
       title={`${s.name}${KEYS[i] ? ` (${KEYS[i].toUpperCase()})` : ""}`}
       onpointerdown={(e) => { if (e.button === 0 && e.pointerType !== "touch") fire(s); }}
       onclick={(e) => { if (e.detail === 0 || (e instanceof PointerEvent && e.pointerType === "touch")) fire(s); }}>
-      <span>{shortNames.get(s.name) ?? s.name}</span>{#if KEYS[i]}<i>{KEYS[i].toUpperCase()}</i>{/if}
+      <span>{shortNames.get(s.name) ?? s.name}</span>{#if KEYS[i] && !touch}<i>{KEYS[i].toUpperCase()}</i>{/if}
     </button>
   {/each}
 {/snippet}
 
-<div class="sb">
+<div class="sb" class:touch>
   <div class="head">
-    <button class="label open" onclick={() => engine.soundsFolder().catch((e) => app.toast(`Sounds: ${e}`, "error"))}
-      title={folder ? `Open the sounds folder: put audio files in ${folder}, then they show up here` : "Open the sounds folder"}>Sounds +</button>
-    {#if sounds.length > 12}
+    {#if touch}<span class="label">{sounds.length} sounds</span>{:else}<button class="label open" onclick={() => engine.soundsFolder().catch((e) => app.toast(`Sounds: ${e}`, "error"))}
+      title={folder ? `Open the sounds folder: put audio files in ${folder}, then they show up here` : "Open the sounds folder"}>Sounds +</button>{/if}
+    {#if sounds.length > 12 && !touch}
       <button class="label open more" aria-expanded={all} onclick={() => (all = !all)} title="Show every sound at once">All {sounds.length}</button>
     {/if}
     <span class="snaps" role="radiogroup" aria-label="When a sound fires">
@@ -142,7 +143,7 @@
     <button class="label open" onclick={refresh}>Could not load sounds. Retry</button>
   {/if}
   {#if sounds.length}
-    <div class="grid">{@render pads()}</div>
+    <div class={touch ? "wide" : "grid"}>{@render pads()}</div>
   {:else if !loadFailed}
     <p class="muted small">No sounds yet.</p>
   {/if}
@@ -183,4 +184,11 @@
   .wide { display: grid; grid-template-columns: repeat(auto-fill, minmax(96px, 1fr)); gap: 6px; }
   .wide .pad { height: 34px; font-size: 11px; background: var(--panel); }
   .wide .pad.on { background: var(--accent); }
+  .touch { gap: 16px; }
+  .touch .label { font-size: 14px; }
+  .touch .snap { min-width: 64px; height: 44px; font-size: 13px; letter-spacing: 0; border-radius: 22px; }
+  .touch .wide { grid-template-columns: repeat(auto-fill, minmax(104px, 1fr)); gap: 8px; }
+  .touch .pad { height: 60px; padding: 0 8px; border-radius: 16px; font-size: 13px; letter-spacing: 0; background: var(--raise); }
+  .touch .pad span { white-space: normal; line-height: 1.25; }
+  .touch .pad.on { background: var(--accent); }
 </style>

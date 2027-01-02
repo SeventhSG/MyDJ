@@ -25,6 +25,10 @@
   import PhoneSound from "./PhoneSound.svelte";
   import PhonePair from "./PhonePair.svelte";
   import PhoneSleep from "./PhoneSleep.svelte";
+  import PhoneSheet from "./PhoneSheet.svelte";
+  import Soundboard from "./Soundboard.svelte";
+  import { boardAt, tempoAt } from "../board";
+  import SpeakerHighIcon from "phosphor-svelte/lib/SpeakerHighIcon";
   import { sleep } from "../phoneSleep.svelte";
   import { tour } from "../phoneTour.svelte";
   import MoonIcon from "phosphor-svelte/lib/MoonIcon";
@@ -84,6 +88,7 @@
   let output = $state(false);
   let manage = $state(false);
   let napping = $state(false);
+  let pads = $state(false);
   let intro = $state(true);
   let lineEl = $state<HTMLElement>();
 
@@ -99,6 +104,12 @@
 
   const player = $derived(offline.current ? offline : livePlayer);
   const song = $derived(deckAt(player.timeline, player.t));
+  // The song that leads, which the sound pads keep time with, as on the PC's deck.
+  const lead = $derived.by(() => {
+    if (!pads) return null;
+    const { left: l, right: r } = boardAt(app.timeline, app.t);
+    return (l.playing && (!r.playing || l.values.gain >= r.values.gain) ? l : r.playing ? r : l).deck;
+  });
   const title = $derived(tab === "deck" ? (offline.current?.name ?? "MyDJ") : manage ? "Playlists" : NAV.find((n) => n.id === tab)!.label);
   const where = $derived(phone.status !== "live" ? "No PC" : phone.switching ? "Moving" : phone.mode === "remote" ? "PC" : phone.listening ? "This phone" : "Sound off");
 
@@ -175,6 +186,7 @@
           {#snippet chips()}
             <div class="chips" role="group" aria-label="What MyDJ plays next">
               <button class="mchip" aria-pressed={app.aiMode} onclick={() => (app.aiMode = !app.aiMode)}>{#if app.aiMode}<CheckIcon size={18} weight="bold" />{/if}AI DJ</button>
+              <button class="mchip" onclick={() => (pads = true)}><SpeakerHighIcon size={18} />Sounds</button>
               <i></i>
               {#each ENERGY as [v, name] (v)}<button class="mchip" aria-pressed={app.focus === v} onclick={() => void app.setFocus(v)}>{#if app.focus === v}<CheckIcon size={18} weight="bold" />{/if}{name}</button>{/each}
               <i></i>
@@ -215,6 +227,7 @@
 </div>
 {#if winter && !vizUi.immersive}{#key still}<PhoneSnow {still} />{/key}{/if}
 {#if output}<PhoneOutput onclose={() => (output = false)} />{/if}
+{#if pads}<PhoneSheet title="Sounds" onclose={() => (pads = false)}><Soundboard touch deck={lead} beat={lead ? 60 / (tempoAt(lead, app.t) * app.outputSpeed) : 0.5} /></PhoneSheet>{/if}
 {#if napping}<PhoneSleep onclose={() => (napping = false)} />{/if}
 {#if tour.open}<PhoneTour />{/if}
 {#if intro}<PhoneIntro onpaint={() => { painted = true; strips(); }} ondone={() => (intro = false)} />{/if}
