@@ -213,6 +213,9 @@ export const engine = {
   soundsLoad: (ids: string[]) => invoke<number>("sfx_load", { ids }),
   /** Fire a sound `delay` seconds from now; returns how long it plays. */
   soundPlay: (id: string, delay = 0, gain = 1) => invoke<number>("sfx_play", { id, delay, gain }),
+  /** Have a sound heard at a moment of this PC's clock (Date.now() milliseconds), however late the
+   *  output is: its start, or with toEnd the point where it is over. */
+  soundAt: (id: string, at: number, gain = 1, toEnd = false) => invoke<number>("sfx_play", { id, delay: 0, gain, at, toEnd }),
   voices: (refresh = false) => ai<{ voices: EdgeVoice[]; source: "online" | "saved" | "builtin" }>("voice.list", { refresh }),
 };
 

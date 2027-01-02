@@ -42,6 +42,26 @@ class PadTests(unittest.TestCase):
         self.assertEqual([p["name"] for p in pads], ["Air horn", "Hand clap", "Extra", "MyDJ boom"])
         self.assertEqual(pads[1]["kind"], "percussion")
 
+    def test_where_a_sound_is_over(self):
+        # A riser that climbs for 3 s and rings out for 1: it belongs on the beat where the climb ends.
+        n = 3 * sfx.RATE
+        climb = np.random.default_rng(1).uniform(-1, 1, n) * np.linspace(0, 1, n)
+        sf.write(self.folder / "Riser.wav", np.concatenate([climb, climb[-1] * np.exp(-np.arange(sfx.RATE) / 2000)]), sfx.RATE)
+        self.assertAlmostEqual(sfx.decode("Riser.wav", self.root)["end"], 3.0, delta=0.05 + 0.03)   # 1 percent of silence in front goes
+        # The ones the midnight show may pick, against their own sound: loud up to there, quieter after.
+        with patch.object(sfx, "PACK", self.pack):
+            (self.folder / ".made").unlink()
+            sfx.board()
+            for name in ("Noise riser.mp3", "Rising siren.mp3", "Reverse cymbal.mp3"):
+                r = sfx.decode(name, self.root)
+                y = np.fromfile(r["path"], dtype=np.float32).reshape(-1, 2)
+                k, w = int(r["end"] * sfx.RATE), sfx.RATE // 20
+                rms = lambda z: float(np.sqrt(np.mean(z ** 2))) if len(z) else 0.0
+                top = max(rms(y[i:i + w]) for i in range(0, len(y) - w, w // 4))
+                self.assertGreater(rms(y[k - w:k]), 0.45 * top, name)
+                self.assertLess(rms(y[k:k + w]), 0.5 * top, name)
+                print(f"{name}: {len(y) / sfx.RATE:.2f} s long, over at {r['end']:.2f} s")
+
     def test_silence_and_outside_files(self):
         with self.assertRaisesRegex(RuntimeError, "silent"):
             self.decode("empty.wav", np.zeros(sfx.RATE))

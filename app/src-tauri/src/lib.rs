@@ -55,8 +55,8 @@ struct AppState {
     /// SOURCE_RATE). A few at most: the oldest goes when a new one would pass the cap.
     clips: Mutex<Vec<(u64, Vec<f32>)>>,
     clip_id: std::sync::atomic::AtomicU64,
-    /// Soundboard sounds ready to fire, by file name: samples at the device rate, and that rate.
-    sounds: Mutex<std::collections::HashMap<String, (Arc<Vec<f32>>, u32)>>,
+    /// Soundboard sounds ready to fire, by file name, at the device rate.
+    sounds: Mutex<std::collections::HashMap<String, player::Sound>>,
 }
 
 const MAX_CLIPS: usize = 6;
@@ -170,7 +170,7 @@ async fn phone_call(h: tauri::AppHandle, cmd: String, a: Value) -> Result<Value,
             Ok(none)
         }
         "sfx_load" => sfx_load(st, de(g("ids"))?).await.map(|n| json!(n)),
-        "sfx_play" => sfx_play(st, de(g("id"))?, de(g("delay"))?, de(g("gain"))?).await.map(|v| json!(v)),
+        "sfx_play" => sfx_play(st, de(g("id"))?, de(g("delay"))?, de(g("gain"))?, de(g("at"))?, de(g("toEnd"))?).await.map(|v| json!(v)),
         "remote_settings" => Ok(h.state::<RemoteState>().settings()),
         "remote_pc_speakers" => {
             h.state::<RemoteState>().set_pc_speakers(de(g("on"))?);
@@ -485,11 +485,11 @@ fn voice_play(state: State<'_, AppState>, id: u64) -> Result<f64, String> {
 }
 
 /// Decode a soundboard sound (engine) and keep it at the device rate, ready to fire at once.
-async fn sound_ready(state: &AppState, id: &str) -> Result<(Arc<Vec<f32>>, u32), String> {
+async fn sound_ready(state: &AppState, id: &str) -> Result<player::Sound, String> {
     let rate = state.player.out_rate();
-    if let Some((b, r)) = state.sounds.lock().unwrap().get(id) {
-        if *r == rate {
-            return Ok((b.clone(), *r));
+    if let Some(s) = state.sounds.lock().unwrap().get(id) {
+        if s.rate == rate {
+            return Ok(s.clone());
         }
     }
     let res = state.ai()?.call("sfx.decode", json!({ "id": id })).await?;
@@ -502,8 +502,11 @@ async fn sound_ready(state: &AppState, id: &str) -> Result<(Arc<Vec<f32>>, u32),
         .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
         .collect();
     let buf = Arc::new(player::resample(&samples, src_rate, rate));
-    state.sounds.lock().unwrap().insert(id.to_string(), (buf.clone(), rate));
-    Ok((buf, rate))
+    let whole = (buf.len() / 2) as f64 / rate as f64;
+    let end = res.get("end").and_then(Value::as_f64).unwrap_or(whole).clamp(0.0, whole);
+    let sound = player::Sound { buf, rate, end };
+    state.sounds.lock().unwrap().insert(id.to_string(), sound.clone());
+    Ok(sound)
 }
 
 /// Load soundboard sounds ahead of time, so the first press of each pad is instant.
@@ -518,15 +521,21 @@ async fn sfx_load(state: State<'_, AppState>, ids: Vec<String>) -> Result<usize,
     Ok(n)
 }
 
-/// Fire a soundboard sound `delay` seconds from now (the UI snaps it to the beat) at `gain`.
+/// Fire a soundboard sound `delay` seconds from now (the UI snaps it to the beat) at `gain`. With
+/// `at` (Unix milliseconds) it is heard at that moment of the clock instead: its first sample, or
+/// with `to_end` the point where it is over.
 #[tauri::command]
-async fn sfx_play(state: State<'_, AppState>, id: String, delay: f64, gain: f32) -> Result<f64, String> {
-    let (buf, rate) = sound_ready(&state, &id).await?;
-    match state.player.sfx(buf, rate, delay, gain) {
+async fn sfx_play(state: State<'_, AppState>, id: String, delay: f64, gain: f32, at: Option<f64>, to_end: Option<bool>) -> Result<f64, String> {
+    let when = match at {
+        Some(ms) => player::When::clock(ms, to_end == Some(true))?,
+        None => player::When::In(delay),
+    };
+    let sound = sound_ready(&state, &id).await?;
+    match state.player.sfx(&sound, when, gain) {
         Err(e) if e == "rate" => {
             state.sounds.lock().unwrap().remove(&id); // the device changed: decode again
-            let (buf, rate) = sound_ready(&state, &id).await?;
-            state.player.sfx(buf, rate, delay, gain)
+            let sound = sound_ready(&state, &id).await?;
+            state.player.sfx(&sound, when, gain)
         }
         r => r,
     }

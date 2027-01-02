@@ -33,10 +33,104 @@ const SFX_MAX_S: f64 = 12.0;      // longest soundboard sound played
 /// lands on the beat), at `gain`. The buffer is shared with the sound bank, so the audio thread
 /// never frees it.
 pub struct Sfx {
+    buf: Arc<Vec<f32>>,
+    rate: u32,
+    when: When,
+    /// Frames into the sound that belong on a moment of the clock.
+    mark: usize,
+    gain: f32,
+}
+
+/// A decoded soundboard sound at the device rate. `end`: seconds into it where it is over for the ear.
+#[derive(Clone)]
+pub struct Sound {
     pub buf: Arc<Vec<f32>>,
     pub rate: u32,
-    pub delay: usize,
-    pub gain: f32,
+    pub end: f64,
+}
+
+/// When a sound is heard.
+#[derive(Clone, Copy, Debug)]
+pub enum When {
+    /// This many seconds from now, counted with the music: both go through the same output, so a
+    /// sound on a beat needs no thought about how late that output is.
+    In(f64),
+    /// At a moment of the clock, whatever the output's delay is. `to_end`: the sound ends there.
+    At { at: std::time::Instant, to_end: bool },
+}
+
+impl When {
+    /// From Unix milliseconds, at most half a minute ahead.
+    pub fn clock(ms: f64, to_end: bool) -> Result<Self, String> {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(|e| e.to_string())?;
+        let ahead = ms / 1000.0 - now.as_secs_f64();
+        if !(0.0..=30.0).contains(&ahead) {
+            return Err("That moment is gone or too far ahead".into());
+        }
+        Ok(Self::At { at: std::time::Instant::now() + Duration::from_secs_f64(ahead), to_end })
+    }
+}
+
+struct Playing {
+    buf: Arc<Vec<f32>>,
+    pos: usize,  // in samples
+    wait: usize, // frames until it starts
+    gain: f32,
+}
+
+/// The soundboard in the audio callback. One sound plays at a time, and a new one replaces it at
+/// the moment it starts, not while it still waits.
+#[derive(Default)]
+struct Board {
+    now: Option<Playing>,
+    next: Option<Playing>,   // a pad that waits for its beat
+    stroke: Option<Playing>, // a sound that waits for a moment of the clock: no pad takes its place
+}
+
+impl Board {
+    /// `now`: the time of this callback, `late`: seconds until what it writes is heard.
+    fn add(&mut self, s: Sfx, now: std::time::Instant, late: f64) {
+        if s.gain == 0.0 {
+            *self = Self::default(); // how the UI says stop
+            return;
+        }
+        let clock = matches!(s.when, When::At { .. });
+        let (mut wait, mut skip) = (0, 0);
+        match s.when {
+            When::In(secs) => wait = (secs.clamp(0.0, 8.0) * s.rate as f64) as usize,
+            When::At { at, .. } => {
+                let left = at.checked_duration_since(now).map_or_else(|| -now.duration_since(at).as_secs_f64(), |d| d.as_secs_f64());
+                // Frames from the first one of this callback to the start. Too late: join in the middle.
+                let start = ((left - late) * s.rate as f64).round() as i64 - s.mark as i64;
+                (wait, skip) = (start.max(0) as usize, (-start).max(0) as usize);
+            }
+        }
+        let new = Playing { pos: (skip * 2).min(s.buf.len()), buf: s.buf, wait, gain: s.gain };
+        match (wait, clock) {
+            (0, _) => (self.now, self.next) = (Some(new), None),
+            (_, false) => self.next = Some(new),
+            (_, true) => self.stroke = Some(new),
+        }
+    }
+
+    /// One frame: left, right, and whether a sound is on.
+    fn frame(&mut self) -> (f32, f32, bool) {
+        for waiting in [&mut self.next, &mut self.stroke] {
+            match waiting {
+                Some(w) if w.wait > 0 => w.wait -= 1,
+                Some(_) => self.now = waiting.take(),
+                None => {}
+            }
+        }
+        let Some(p) = self.now.as_mut() else { return (0.0, 0.0, false) };
+        if p.pos + 1 >= p.buf.len() {
+            self.now = None;
+            return (0.0, 0.0, false);
+        }
+        let (l, r) = (p.buf[p.pos] * p.gain, p.buf[p.pos + 1] * p.gain);
+        p.pos += 2;
+        (l, r, true)
+    }
 }
 const DUCK_ATTACK_S: f32 = 0.18;
 const DUCK_RELEASE_S: f32 = 0.7;
@@ -253,18 +347,22 @@ impl Player {
         self.shared.out_rate.load(Ordering::SeqCst).max(1)
     }
 
-    /// Fire a soundboard sound `delay_s` from now. `buf` must already be at `out_rate()`; a sound
-    /// made for another rate (the device changed since) is refused, so the caller resamples again.
-    pub fn sfx(&self, buf: Arc<Vec<f32>>, rate: u32, delay_s: f64, gain: f32) -> Result<f64, String> {
+    /// Fire a soundboard sound. It must already be at `out_rate()`; a sound made for another rate
+    /// (the device changed since) is refused, so the caller resamples again.
+    pub fn sfx(&self, sound: &Sound, when: When, gain: f32) -> Result<f64, String> {
+        let (buf, rate) = (sound.buf.clone(), sound.rate);
         let out_rate = self.out_rate();
         if rate != out_rate {
             return Err("rate".into());
         }
-        let delay = (delay_s.clamp(0.0, 8.0) * out_rate as f64) as usize;
+        let (delay_s, mark) = match when {
+            When::In(s) => (s, 0),
+            When::At { at, to_end } => (at.saturating_duration_since(std::time::Instant::now()).as_secs_f64(), if to_end { (sound.end * out_rate as f64) as usize } else { 0 }),
+        };
         let secs = (buf.len() / 2) as f64 / out_rate as f64;
         let mut slot = self.shared.sfx.lock().unwrap();
         let prod = slot.as_mut().ok_or("no audio output is open")?;
-        prod.push(Sfx { buf, rate, delay, gain: gain.clamp(0.0, 1.5) })
+        prod.push(Sfx { buf, rate, when, mark, gain: gain.clamp(0.0, 1.5) })
             .map_err(|_| "too many sounds at once".to_string())?;
         drop(slot);
         let _ = self.cmd.send(Cmd::Wake(delay_s + secs));
@@ -424,8 +522,7 @@ fn open_stream(
     let (mut tap, tap_out) = rtrb::RingBuffer::<f32>::new((rate as f32 * TAP_SECONDS) as usize * 2);
     *shared.tap.lock().unwrap() = Some(tap_out);
     shared.tap_gen.fetch_add(1, Ordering::SeqCst);
-    // The sound playing: buffer, read position (in samples), frames still to wait, gain.
-    let mut sfx_now: Option<(Arc<Vec<f32>>, usize, usize, f32)> = None;
+    let mut board = Board::default();
     let mut sfx_duck = 1.0f32;
     let mut duck = 1.0f32;
     let attack = 1.0 - (-1.0 / (DUCK_ATTACK_S * rate as f32)).exp();
@@ -450,7 +547,7 @@ fn open_stream(
     let stream = device
         .build_output_stream::<f32, _, _>(
             config,
-            move |out: &mut [f32], _info| {
+            move |out: &mut [f32], info| {
                 if sh.drain.load(Ordering::Acquire) {
                     out.fill(0.0);
                     while consumer.pop().is_ok() {}
@@ -466,24 +563,12 @@ fn open_stream(
                 let duck_to = f32::from_bits(sh.duck.load(Ordering::Relaxed));
                 while let Ok(t) = sfx_in.pop() {
                     if t.rate == rate {
-                        sfx_now = Some((t.buf, 0, t.delay, t.gain)); // the newest sound wins
+                        let time = info.timestamp();
+                        let late = time.playback.duration_since(time.callback).as_secs_f64();
+                        board.add(t, std::time::Instant::now(), late.min(2.0));
                     }
                 }
-                // One soundboard frame (left, right, whether it is sounding).
-                let mut sfx_frame = || -> (f32, f32, bool) {
-                    let Some((buf, pos, wait, g)) = sfx_now.as_mut() else { return (0.0, 0.0, false) };
-                    if *wait > 0 {
-                        *wait -= 1;
-                        return (0.0, 0.0, false);
-                    }
-                    if *pos + 1 >= buf.len() {
-                        sfx_now = None;
-                        return (0.0, 0.0, false);
-                    }
-                    let (l, r) = (buf[*pos] * *g, buf[*pos + 1] * *g);
-                    *pos += 2;
-                    (l, r, true)
-                };
+                let mut sfx_frame = || board.frame();
                 if sh.paused.load(Ordering::Relaxed) {
                     analyzer.decay(&sh.spectrum);
                     out.fill(0.0); // the driver's buffer is not guaranteed to be silent
@@ -736,6 +821,96 @@ fn feeder_thread(
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => return,
         }
+    }
+}
+
+#[cfg(test)]
+mod board_tests {
+    use super::*;
+    use std::time::Instant;
+
+    const RATE: u32 = 48_000;
+
+    fn sound(value: f32, secs: f64) -> Arc<Vec<f32>> {
+        Arc::new(vec![value; (secs * RATE as f64) as usize * 2])
+    }
+
+    fn sfx(buf: Arc<Vec<f32>>, when: When, mark_s: f64) -> Sfx {
+        Sfx { buf, rate: RATE, when, mark: (mark_s * RATE as f64) as usize, gain: 1.0 }
+    }
+
+    /// Plays callbacks of 10 ms and gives every frame with the time it is heard, in seconds from `t0`.
+    fn run(board: &mut Board, t0: Instant, from: f64, late: f64, secs: f64, mut queue: Vec<(f64, Sfx)>) -> Vec<(f64, f32)> {
+        let mut out = Vec::new();
+        for k in 0..(secs / 0.01) as usize {
+            let now = from + k as f64 * 0.01;
+            while queue.first().is_some_and(|q| q.0 <= now) {
+                board.add(queue.remove(0).1, t0 + Duration::from_secs_f64(now), late);
+            }
+            out.extend((0..480).map(|i| (now + late + i as f64 / RATE as f64, board.frame().0)));
+        }
+        out
+    }
+
+    #[test]
+    fn a_riser_ends_and_the_boom_lands_on_the_stroke() {
+        // Midnight is 12 s after t0. The riser is 4.09 s long and over after 3.15 (measured on the
+        // one MyDJ brings); the outputs are a fast one, a usual one and a slow wireless one.
+        for late in [0.003, 0.022, 0.25] {
+            let t0 = Instant::now();
+            let midnight = t0 + Duration::from_secs(12);
+            let mut riser = vec![0.5f32; (3.15 * RATE as f64) as usize * 2];
+            riser.resize((4.09 * RATE as f64) as usize * 2, 0.1);
+            let out = run(&mut Board::default(), t0, 0.0, late, 14.0, vec![
+                (0.5, sfx(Arc::new(riser), When::At { at: midnight, to_end: true }, 3.15)),
+                (10.9, sfx(sound(0.9, 1.0), When::At { at: midnight, to_end: false }, 0.0)),
+            ]);
+            let heard = |v: f32| (out.iter().find(|x| x.1 == v).unwrap().0, out.iter().rev().find(|x| x.1 == v).unwrap().0);
+            let (start, end) = heard(0.5);
+            assert!((start - 8.85).abs() < 1e-3, "starts at {start}");
+            assert!((end - 12.0).abs() < 1e-3, "the riser is over at {end} with an output {late} s late");
+            assert!((heard(0.9).0 - 12.0).abs() < 1e-3, "the boom lands at {}", heard(0.9).0);
+            assert!(!out.iter().any(|x| x.1 == 0.1), "nothing of its tail is left under the boom");
+            let gap = out.iter().filter(|x| x.0 > start && x.0 < 12.5 && x.1 == 0.0).count();
+            assert!(gap <= 1, "{gap} silent frames between the two");
+        }
+    }
+
+    #[test]
+    fn a_late_riser_joins_in_the_middle_and_still_ends_in_time() {
+        let t0 = Instant::now();
+        let out = run(&mut Board::default(), t0, 0.0, 0.02, 4.0,
+            vec![(0.0, sfx(sound(0.5, 3.0), When::At { at: t0 + Duration::from_secs(2), to_end: true }, 3.0))]);
+        let end = out.iter().rev().find(|x| x.1 == 0.5).unwrap().0;
+        assert!((end - 2.0).abs() < 1e-3, "{end}");
+    }
+
+    #[test]
+    fn a_pad_on_the_next_beat_lets_the_last_one_play_until_then() {
+        let t0 = Instant::now();
+        let out = run(&mut Board::default(), t0, 0.0, 0.0, 2.0,
+            vec![(0.0, sfx(sound(0.5, 1.5), When::In(0.0), 0.0)), (0.2, sfx(sound(0.9, 0.5), When::In(0.3), 0.0))]);
+        assert!((out.iter().find(|x| x.1 == 0.9).unwrap().0 - 0.5).abs() < 1e-3);
+        assert!((out.iter().rev().find(|x| x.1 == 0.5).unwrap().0 - 0.5).abs() < 1e-3);
+        // A pad pressed meanwhile does not cost the boom at midnight, and Stop (gain 0) ends everything.
+        let stroke = || sfx(sound(0.7, 0.5), When::At { at: t0 + Duration::from_secs(1), to_end: false }, 0.0);
+        let mut b = Board::default();
+        b.add(stroke(), t0, 0.0);
+        let out = run(&mut b, t0, 0.0, 0.0, 2.0, vec![(0.5, sfx(sound(0.5, 2.0), When::In(0.0), 0.0))]);
+        assert!((out.iter().find(|x| x.1 == 0.7).unwrap().0 - 1.0).abs() < 1e-3);
+        let mut b = Board::default();
+        for s in [sfx(sound(0.5, 1.0), When::In(0.0), 0.0), sfx(sound(0.9, 1.0), When::In(0.5), 0.0), stroke()] {
+            b.add(s, t0, 0.0);
+        }
+        b.add(Sfx { gain: 0.0, ..sfx(sound(0.5, 0.1), When::In(0.0), 0.0) }, t0, 0.0);
+        assert!((0..2 * RATE).all(|_| b.frame().0 == 0.0));
+    }
+
+    #[test]
+    fn a_moment_that_is_gone_is_refused() {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64() * 1000.0;
+        assert!(When::clock(now - 500.0, false).is_err() && When::clock(now + 60_000.0, false).is_err() && When::clock(f64::NAN, false).is_err());
+        assert!(matches!(When::clock(now + 5000.0, true), Ok(When::At { to_end: true, .. })));
     }
 }
 

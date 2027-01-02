@@ -23,8 +23,10 @@ export const midnight = $state<{ phase: Phase; at: number; year: number; armed: 
 
 const COUNT_MS = 60_000, LATE_MS = 2_000, BUILD_S = 8;
 const DONE = "mydj.midnight.done", HELD = "mydj.midnight.fx";
-// Lengths of MyDJ's own sounds, so the riser ends on the stroke. Another riser starts 5 s before.
-const RISERS: Record<string, number> = { "Noise riser.mp3": 5.8, "Rising siren.mp3": 4.06, "Reverse cymbal.mp3": 8.9 };
+// The riser and the boom are handed to the audio core ahead of time with the moment they belong to.
+// It knows where each sound is over and how late the output is, so the riser ends on the stroke and
+// the boom starts on it. Nothing here needs to know how long a sound is.
+const RISER_AHEAD_S = 13, BOOM_AHEAD_S = 1;
 
 const read = (k: string) => { try { return localStorage.getItem(k); } catch { return null; } };
 const write = (k: string, v: string | null) => { try { if (v === null) localStorage.removeItem(k); else localStorage.setItem(k, v); } catch { /* storage may be off */ } };
@@ -109,6 +111,7 @@ class Midnight {
     if (midnight.phase === "count" && left <= 0) {
       if (live && left > -LATE_MS) { this.fire(year, at); return 15; }
       this.release(); this.to("off");
+      if (this.did.has("riser") || this.did.has("boom")) void this.hush();
       return 1000;
     }
     if (live && left > 0 && left <= COUNT_MS) {
@@ -118,7 +121,7 @@ class Midnight {
     }
     if (midnight.phase !== "off") {                         // paused, or switched off, in the middle of the count
       this.release(); this.to("off");
-      if (this.did.has("riser")) void this.hush();
+      if (this.did.has("riser") || this.did.has("boom")) void this.hush();
     }
     return left <= COUNT_MS + 6000 ? 150 : Math.min(5000, left - COUNT_MS - 4000);
   }
@@ -143,6 +146,13 @@ class Midnight {
   private play(s: Sound | undefined, delay = 0, gain = 1) {
     if (s && this.app.ownsSound) engine.soundPlay(s.id, delay, gain).catch(() => {});
   }
+  /** A sound for the stroke of midnight: it starts there, or with toEnd is over there. */
+  private onStroke(s: Sound | undefined, left: number, gain: number, toEnd: boolean) {
+    if (!s || !this.app.ownsSound) return;
+    const at = Date.now() + left * 1000;
+    // Too late to hand over (a busy PC): the boom then comes as soon as it can.
+    engine.soundAt(s.id, at, gain, toEnd).catch(() => { if (!toEnd) setTimeout(() => this.play(s, 0, gain), Math.max(0, at - Date.now())); });
+  }
   /** One sound plays at a time and the newest wins, so a silent one ends whatever is sounding. */
   private async hush() {
     const quiet = this.pick(["Finger snap.wav", "Hand clap.wav"], "") ?? this.sounds[0];
@@ -162,7 +172,7 @@ class Midnight {
     if (!a.ownsSound) return;                               // a phone has the music: the picture only
     if (left < 12 && this.once("quiet")) a.autoSounds.manual(12 + 20);      // MyDJ's own pads keep out of it
     const riser = this.riser();
-    if (riser && left <= (RISERS[riser.id] ?? 5) && left > 1 && this.once("riser")) this.play(riser, 0, 0.9);
+    if (riser && left <= RISER_AHEAD_S && left > BOOM_AHEAD_S + 0.5 && this.once("riser")) this.onStroke(riser, left, 0.9, true);
     if (left < BUILD_S) {
       this.holding = true;
       if (this.once("held")) write(HELD, "1");
@@ -172,7 +182,7 @@ class Midnight {
       if (roll !== this.roll) { this.roll = roll; fx.rollS = roll; }
       engine.fx(fx).catch(() => {});
     }
-    if (left <= 0.09 && this.once("boom")) this.play(this.boom(), left, 1.15);
+    if (left <= BOOM_AHEAD_S && this.once("boom")) this.onStroke(this.boom(), left, 1.15, false);
   }
 
   private fire(year: number, at: number) {

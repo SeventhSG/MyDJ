@@ -181,8 +181,18 @@ def _path(sound_id: str) -> Path:
     return f
 
 
+def loud_end(y: np.ndarray) -> float:
+    """Seconds into a decoded sound where it is over for the ear: the end of the last 50 ms that
+    still have half the strength of its loudest ones. A riser climbs to that point and only rings
+    out after it, so that point, not the end of the file, belongs on the beat it leads to."""
+    n = min(len(y), RATE // 20)
+    power = np.concatenate(([0.0], np.cumsum(np.mean(y * y, axis=1), dtype=np.float64)))
+    rms = np.sqrt(np.maximum(0.0, power[n:] - power[:-n]) / n)
+    return float(np.flatnonzero(rms >= 0.5 * rms.max())[-1] + n) / RATE
+
+
 def decode(sound_id: str, out_dir: Path) -> dict:
-    """Decode a sound for the audio core. Returns {path, seconds} of a raw stereo f32 file."""
+    """Decode a sound for the audio core. Returns {path, seconds, rate, end} of a raw stereo f32 file."""
     from .audio import _ffmpeg
 
     f = _path(sound_id)
@@ -216,4 +226,4 @@ def decode(sound_id: str, out_dir: Path) -> dict:
     out_dir.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(dir=out_dir, prefix="sfx_", suffix=".f32", delete=False) as out:
         np.ascontiguousarray(y, dtype=np.float32).tofile(out)
-    return {"path": out.name, "seconds": round(len(y) / RATE, 2), "rate": RATE}
+    return {"path": out.name, "seconds": round(len(y) / RATE, 2), "rate": RATE, "end": round(loud_end(y), 3)}
