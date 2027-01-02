@@ -540,16 +540,17 @@ export class App {
    *  Asks where to save it. */
   async exportDeck(name: string, paths: string[]) {
     if (this.deckJob || !paths.length) return;
-    const { save } = await import("@tauri-apps/plugin-dialog");
-    const file = await save({
-      title: "Export deck",
-      defaultPath: `${name.replace(/[<>:"/\\|?*]+/g, " ").trim() || "Deck"}.mydjdeck`,
-      filters: [{ name: "MyDJ deck", extensions: ["mydjdeck"] }],
-    });
-    if (!file) return;
-    this.deckResult = null;
-    this.deckJob = { stage: "export", i: 0, n: paths.length, done: 0, total: 0, title: null, part: "songs" };
     try {
+      const { save } = await import("@tauri-apps/plugin-dialog");
+      const file = await save({
+        title: "Export deck",
+        defaultPath: `${name.replace(/[<>:"/\\|?*]+/g, " ").trim() || "Deck"}.mydjdeck`,
+        filters: [{ name: "MyDJ deck", extensions: ["mydjdeck"] }],
+      });
+      if (!file || this.deckJob) return;
+      this.deckStopped = false;
+      this.deckResult = null;
+      this.deckJob = { stage: "export", i: 0, n: paths.length, done: 0, total: 0, title: null, part: "songs" };
       const songs = paths.map((p) => ({ path: p, title: this.tracks.find((t) => t.path === p)?.title ?? titleFromPath(p), genre: this.genreOf(p) }));
       const r = await engine.deckExport(file, name, songs, this.settings.mood, this.focus);
       const mb = r.bytes / (1 << 20);
@@ -559,7 +560,8 @@ export class App {
       const unlearned = fresh > 0 ? ` ${fresh} song${fresh === 1 ? " is" : "s are"} not learned yet and will be learned on the other PC.` : "";
       this.deckResult = { ok: true, title: "Deck exported", text: `${r.songs} songs, ${size}.${gone}${unlearned}` };
     } catch (e) {
-      this.deckResult = { ok: false, title: "The export failed", text: e instanceof Error ? e.message : String(e) };
+      this.deckResult = this.deckStopped ? { ok: true, title: "Export stopped", text: "No file was written." }
+        : { ok: false, title: "The export failed", text: e instanceof Error ? e.message : String(e) };
     } finally {
       this.deckJob = null;
     }
@@ -569,15 +571,15 @@ export class App {
    *  play order with its genres, and its mood is picked. Returns the playlist. */
   async importDeck(): Promise<Playlist | null> {
     if (this.deckJob) return null;
-    const { open } = await import("@tauri-apps/plugin-dialog");
-    const file = await open({ title: "Import deck", multiple: false, directory: false, filters: [{ name: "MyDJ deck", extensions: ["mydjdeck"] }] });
-    if (!file || Array.isArray(file)) return null;
-    this.deckResult = null;
-    this.deckJob = { stage: "import", i: 0, n: 0, done: 0, total: 0, title: null, part: "learned" };
     try {
+      const { open } = await import("@tauri-apps/plugin-dialog");
+      const file = await open({ title: "Import deck", multiple: false, directory: false, filters: [{ name: "MyDJ deck", extensions: ["mydjdeck"] }] });
+      if (!file || Array.isArray(file) || this.deckJob) return null;
+      this.deckStopped = false;
+      this.deckResult = null;
+      this.deckJob = { stage: "import", i: 0, n: 0, done: 0, total: 0, title: null, part: "learned" };
       const r = await engine.deckImport(file);
-      // The songs are in the list at once. The rescan behind it can wait for a prep that is
-      // running, so the import does not wait for it.
+      // The songs are in the list at once; the import does not wait for the rescan behind it.
       void this.downloaded(r.folder, r.songs.map((s) => s.path));
       const p = this.createPlaylist(r.name, null);
       const paths = r.songs.map((s) => s.path);
@@ -591,11 +593,20 @@ export class App {
       this.deckResult = { ok: true, title: "Deck imported", text: `"${p.name}" has ${paths.length} songs and is ready to prep.${again}` };
       return { ...p, songs: paths };
     } catch (e) {
-      this.deckResult = { ok: false, title: "The import failed", text: e instanceof Error ? e.message : String(e) };
+      this.deckResult = this.deckStopped ? { ok: true, title: "Import stopped", text: "Import the deck again to go on where it stopped." }
+        : { ok: false, title: "The import failed", text: e instanceof Error ? e.message : String(e) };
       return null;
     } finally {
       this.deckJob = null;
     }
+  }
+
+  private deckStopped = false;
+  /** Stop the deck file that is being written or opened. */
+  stopDeckJob() {
+    if (!this.deckJob) return;
+    this.deckStopped = true;
+    engine.deckCancel().catch((e) => { this.deckStopped = false; this.toast(String(e), "error"); });
   }
 
   addToPlaylist(id: string, paths: string[]) {
@@ -919,10 +930,16 @@ export class App {
   retryFetches() {
     const bad = this.fetches.filter((x) => x.status === "error");
     this.fetches = this.fetches.filter((x) => x.status !== "error");
-    for (const folder of new Set(bad.map((x) => x.folder))) {
-      const f = bad.filter((x) => x.folder === folder);
+    // Songs that were meant for the same place go together: folder, playlist, and whether to play them next.
+    const groups = new Map<string, FetchItem[]>();
+    for (const x of bad) {
+      const m = this.myBatches.get(x.batch), k = JSON.stringify([x.folder, m?.playlist ?? null, !!m?.request]);
+      groups.set(k, [...(groups.get(k) ?? []), x]);
+    }
+    for (const f of groups.values()) {
+      const m = this.myBatches.get(f[0].batch);
       void this.download(f.filter((x) => !x.song).map((x) => x.query).join("\n"),
-        { songs: f.flatMap((x) => (x.song ? [x.song] : [])), folder, playlist: this.myBatches.get(f[0].batch)?.playlist });
+        { songs: f.flatMap((x) => (x.song ? [x.song] : [])), folder: f[0].folder, playlist: m?.playlist, request: m?.request });
     }
   }
 
@@ -975,11 +992,14 @@ export class App {
     this.rescan();
   }
 
+  private scans = 0;
   async rescan() {
+    const n = ++this.scans;
     this.scanning = true;
     this.lastScan = Date.now();
     try {
       const { files, added = {} } = await engine.scan(this.settings.folders);
+      if (n !== this.scans) return;             // a newer look at the disk is on its way
       const known = new Map(this.tracks.map((t) => [t.path, t]));
       this.tracks = [...new Set(files)].map((p) => {
         const t = known.get(p) ?? { path: p, title: titleFromPath(p) };
@@ -991,7 +1011,7 @@ export class App {
     } catch (e) {
       this.toast(`Could not read the library: ${e}`, "error");
     } finally {
-      this.scanning = false;
+      if (n === this.scans) this.scanning = false;
     }
   }
 
@@ -1028,7 +1048,10 @@ export class App {
       const tl = await engine.plan(this.selected, journey ? "auto" : this.settings.mood, !this.settings.letAiOrder,
         this.genresFor(this.selected), this.settings.creativity, this.settings.vibeMix, journey);
       this.timeline = tl;
-      const pending = (tl as { pending?: number }).pending ?? 0;
+      const { pending = 0, skipped = [] } = tl as { pending?: number; skipped?: { title: string; error: string }[] };
+      if (skipped.length) {
+        this.toast(`Left out of the set: ${skipped.slice(0, 3).map((x) => x.title).join(", ")}${skipped.length > 3 ? ` and ${skipped.length - 3} more` : ""}. MyDJ could not read ${skipped.length === 1 ? "it" : "them"} (${skipped[0].error}).`, "error");
+      }
       if (pending) {
         this.adding = pending;
         this.toast(`All ${tl.decks.length + pending} songs are queued. Transitions for the last ${pending} are planned while the first ones play.`);

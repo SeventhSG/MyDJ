@@ -101,8 +101,12 @@ def _launch_command(ec) -> list[str]:
     return [str(own) if own.is_file() else sys.executable, str(root / "main.py"), "--serve"]
 
 
-def _need_room(library: Path) -> None:
-    """Say so when a drive is full: the engine cannot even start then, and only seemed slow."""
+STOP_GB = 0.15          # a drive this full ends the downloads that are left: the PC needs the rest
+
+
+def _need_room(library: Path, least: float = 0.0) -> None:
+    """Say so when a drive is full: the engine cannot even start then, and only seemed slow.
+    With least, a running batch only stops below that many GB."""
     seen = set()
     for folder in (library, settings_path().parent, Path(tempfile.gettempdir())):
         there = next((d for d in (folder, *folder.parents) if d.exists()), None)
@@ -113,7 +117,7 @@ def _need_room(library: Path) -> None:
             continue
         seen.add(there.anchor)
         free = shutil.disk_usage(there).free / 2 ** 30
-        if free < DISK_GB:
+        if free < (least or DISK_GB):
             where = f"drive {there.drive}" if there.drive else "the disk"
             more = max(1, math.ceil((DISK_GB - free) * 1024))
             raise RuntimeError(f"Not enough space on {where} to download songs ({free * 1024:.0f} MB left). Free at least {more} MB, then try again.")
@@ -548,7 +552,7 @@ def fetch(queries, library: Path | None = None, on_status=print, on_item=None, t
         report(dict(it))
     if not items:
         return []
-    _need_room(library)              # after the songs are listed, so each one shows the reason
+    _sweep(library)
     batch = batch or f"b{time.time_ns()}"
     _stop[batch] = set()
     # Each song lands in a folder of its own first: YouTube titles repeat ("Intro"), and the
@@ -556,9 +560,13 @@ def fetch(queries, library: Path | None = None, on_status=print, on_item=None, t
     work = settings_path().parent / "downloads" / f"{os.getpid()}-{time.time_ns()}"
     files: list[Path] = []
     try:
+        _need_room(library)          # after the songs are listed, so each one shows the reason
         on_status(NOTICE)
         _, client = _connect()
         _run_batch(items, client, library, work, batch, report, timeout, files, signin, strict)
+    except Exception as e:
+        _fail(items, str(e), report)
+        raise
     finally:
         _stop.pop(batch, None)
         shutil.rmtree(work, ignore_errors=True)
@@ -568,6 +576,35 @@ def fetch(queries, library: Path | None = None, on_status=print, on_item=None, t
 
 
 OVER = ("done", "error", "cancelled")
+
+
+def _fail(items, why: str, report) -> None:
+    """Every song that is not over ends here, with the reason on its line: none is left "starting"."""
+    for it in items:
+        if it["status"] not in OVER:
+            it["status"], it["error"] = "error", why
+            report(dict(it))
+
+
+def _disk_full(e) -> bool:
+    """A full disk, as an error of ours or in the words of yt-dlp or ffmpeg."""
+    if isinstance(e, OSError) and (e.errno == 28 or getattr(e, "winerror", None) in (39, 112)):
+        return True
+    return any(w in str(e).lower() for w in ("no space left", "errno 28", "not enough space on the disk", "winerror 112"))
+
+
+def _sweep(library: Path) -> None:
+    """Remove what a MyDJ that was closed or crashed in the middle of a download left behind. Only its own
+    names, and only after a day: another window may still be at work."""
+    old = time.time() - 24 * 3600
+    try:
+        left = [d for d in (settings_path().parent / "downloads").glob("*-*") if re.fullmatch(r"\d+-\d+", d.name)]
+        left += [f for f in library.glob(".*.part") if re.fullmatch(r"\.\d+-\d+\.part", f.name)]
+        for p in left:
+            if p.stat().st_mtime < old:
+                shutil.rmtree(p, ignore_errors=True) if p.is_dir() else p.unlink(missing_ok=True)
+    except OSError:
+        pass
 
 
 def _run_batch(items, client, library: Path, work: Path, batch: str, report, timeout: float, files: list[Path],
@@ -620,7 +657,19 @@ def _run_batch(items, client, library: Path, work: Path, batch: str, report, tim
             except Exception as e:  # noqa: BLE001 - one bad line must not stop the rest
                 it["status"], it["error"] = "error", str(e)
         report(dict(it))
-    lost = 0
+    def no_room() -> None:
+        """The disk is full: the songs that are left would all fail the same way, so they end now."""
+        try:
+            _need_room(library, STOP_GB)
+            full = f"The disk filled up. Free some space on {library.drive or 'it'}, then try again."
+        except RuntimeError as e:
+            full = str(e)
+        for it in items:
+            if it["status"] not in OVER:
+                drop(it)
+        _fail(items, full, report)
+
+    lost, looked = 0, time.monotonic()
     while any(it["status"] not in OVER for it in items):
         time.sleep(0.7)
         try:
@@ -635,6 +684,13 @@ def _run_batch(items, client, library: Path, work: Path, batch: str, report, tim
                     it["status"], it["error"] = "error", f"lost the download engine ({e})"
                     report(dict(it))
             return
+        if time.monotonic() - looked > 4:
+            looked = time.monotonic()
+            try:
+                _need_room(library, STOP_GB)
+            except RuntimeError:
+                no_room()
+                return
         for it in items:
             if it["status"] in OVER:
                 continue
@@ -665,6 +721,9 @@ def _run_batch(items, client, library: Path, work: Path, batch: str, report, tim
                     kept = [_shelve(f, library, it["title"] if song else f.stem,
                                     {"title": song["title"], "artist": song["channel"]} if song else None) for f in got]
                 except (OSError, RuntimeError) as e:
+                    if _disk_full(e):
+                        no_room()
+                        return
                     it["status"], it["error"] = "error", f"could not save it in the folder ({e})"
                 else:
                     if kept:
@@ -676,6 +735,9 @@ def _run_batch(items, client, library: Path, work: Path, batch: str, report, tim
                 shutil.rmtree(work / str(it["i"]), ignore_errors=True)
             elif st in ("error", "cancelled") or time.time() - begun.get(it["i"], time.time()) > timeout:
                 err = job.get("error") or ("timed out" if st not in ("error", "cancelled") else st)
+                if st == "error" and _disk_full(err):
+                    no_room()
+                    return
                 drop(it)
                 what = ytsignin.trouble(err) if st == "error" and _youtube(it["url"]) else None
                 if what:

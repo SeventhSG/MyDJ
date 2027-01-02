@@ -244,7 +244,8 @@ class Downloads(Base):
             seen = []
             with self.assertRaisesRegex(RuntimeError, r"Not enough space on .*100 MB left.*Free at least 412 MB"):
                 ytsource.fetch(["a song"], self.tmp / "music", on_item=seen.append, on_status=lambda m: None)
-            self.assertEqual(len(seen), 1)            # listed first, so its line shows why
+            self.assertEqual([x["status"] for x in seen], ["starting", "error"])   # listed first, then its line shows why
+            self.assertIn("Not enough space", seen[-1]["error"])
 
     def engine(self, main: str):
         root = self.tmp / "My Apps" / "YT7th"
