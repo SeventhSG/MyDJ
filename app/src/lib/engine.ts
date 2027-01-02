@@ -131,13 +131,28 @@ export function onAddonsChanged(cb: () => void): Promise<UnlistenFn> {
 
 export const ai = <T = unknown>(cmd: string, args: Record<string, unknown> = {}) => invoke<T>("ai_call", { cmd, args });
 
+/** Two songs that would make a good remix: whose voice, whose beat, and why. */
+export interface RemixPair { voice: string; beat: string; score: number; why: string[] }
+/** A finished remix waiting in MyDJ's folder. Peaks are 0 to 100. */
+export interface RemixInfo {
+  id: string; title: string; made: number; duration: number; voice: string; beat: string; voice_title: string; beat_title: string;
+  score: number; why: string[]; length: "full" | "short"; variant: number; saved: string; peaks: number[];
+  parts: { name: string; start: number; end: number }[];
+}
+
+/** Files MyDJ can make again: how much, and what could not be deleted. */
+export interface CacheReport { bytes: number; files: number; failed: number; why: string }
+
 export const engine = {
   ping: () => ai<{ pong: boolean }>("ping"),
   openLogs: () => invoke<void>("open_logs"),
   setupStatus: () => invoke<EngineSetup | null>("engine_setup"),
   setupRetry: () => invoke<boolean>("engine_setup_retry"),
   scan: (folders: string[]) => ai<{ files: string[]; added?: Record<string, number | null> }>("library.scan", { folders }),
-  analyze: (paths: string[]) => ai<{ tracks: Track[] }>("library.analyze", { paths }),
+  /** The genre MyDJ hears in songs it has learned, by path. Reads its cache only. */
+  genres: (paths: string[]) => ai<{ genres: Record<string, string> }>("library.genres", { paths }),
+  /** first: somebody waits for this one song, so it goes in front of background learning. */
+  analyze: (paths: string[], first = false) => ai<{ tracks: Track[] }>("library.analyze", first ? { paths, first } : { paths }),
   plan: (paths: string[], mood: string, keepOrder: boolean, genres: Record<string, string> = {}, creativity = 50,
          vibeMix = false, journey?: EnergyPoint[]) =>
     ai<Timeline>("set.plan", { paths, mood, keep_order: keepOrder, genres, creativity, vibe_mix: vibeMix, journey }),
@@ -155,6 +170,7 @@ export const engine = {
     ai<{ file: string; songs: number; learned: number; missing: string[]; bytes: number }>("deck.export", { file, name, songs, mood, focus }),
   deckImport: (file: string) =>
     ai<{ name: string; folder: string; mood: string; focus: string; songs: { path: string; title: string; genre: string }[]; relearn: number }>("deck.import", { file }),
+  deckCancel: () => ai<{ cancelled: boolean }>("deck.cancel"),
   savedSets: () => ai<{ sets: { saved: string; mood: string; songs: { path: string; title: string }[] }[] }>("set.saved"),
   rate: (index: number, vote: 2 | 1 | 0 | -1) =>
     ai<{ move: string; standing: number; votes: { up: number; down: number; super: number } } & Noted>("move.rate", { index, vote }),
@@ -174,6 +190,15 @@ export const engine = {
   fetchCancel: (batch: string, i?: number) => ai<unknown>("fetch.cancel", { batch, i }),
   playFrom: (t: number, scratch?: boolean) => invoke<void>("play_from", { t, scratch }),
   fine: (want: { index: number; key: string }[]) => ai<{ fine: Record<string, number[][]> }>("set.fine", { want }),
+  remixPairs: (paths: string[], genres: Record<string, string>) =>
+    ai<{ pairs: RemixPair[]; skipped: { path: string; why: string }[]; cancelled?: boolean }>("remix.pairs", { paths, genres }),
+  remixMake: (a: string, b: string, voice: string, length: string, variant: number) =>
+    ai<RemixInfo | { cancelled: true }>("remix.make", { a, b, voice, length, variant }),
+  remixList: () => ai<{ remixes: RemixInfo[] }>("remix.list"),
+  remixSave: (id: string, name: string, file: string) => ai<{ file: string; folder: string }>("remix.save", { id, name, file }),
+  remixDrop: (id: string) => ai<unknown>("remix.drop", { id }),
+  remixCancel: () => ai<unknown>("remix.cancel"),
+  remixPlay: (id: string, t: number) => invoke<void>("remix_play", { id, t }),
   clipMake: (i: number, a: string, b: string) => ai<ClipData>("clip.make", { i, a, b }),
   clipWrite: (id: string, at: number, data: string) => ai<{ size: number }>("clip.write", { id, at, data }),
   clipFinish: (id: string, name: string, folder?: string) => ai<{ file: string; size: number }>("clip.finish", { id, name, folder }),
@@ -199,11 +224,17 @@ export const engine = {
   voiceDrop: (id: number) => invoke<void>("voice_drop", { id }),
   voiceDuck: (level: number) => invoke<void>("voice_duck", { level }),
   /** The soundboard: every sound file in the sounds folder. */
+  prepareAt: (index: number, t: number) => ai<{ rendered: number[] }>("set.prepare", { index, t }),
+  cacheSize: () => ai<CacheReport>("cache.size"),
+  cacheClear: () => ai<CacheReport>("cache.clear"),
   sounds: () => ai<{ sounds: Sound[]; folder: string }>("sfx.list"),
   soundsFolder: () => invoke<void>("sfx_folder"),
   soundsLoad: (ids: string[]) => invoke<number>("sfx_load", { ids }),
   /** Fire a sound `delay` seconds from now; returns how long it plays. */
   soundPlay: (id: string, delay = 0, gain = 1) => invoke<number>("sfx_play", { id, delay, gain }),
+  /** Have a sound heard at a moment of this PC's clock (Date.now() milliseconds), however late the
+   *  output is: its start, or with toEnd the point where it is over. */
+  soundAt: (id: string, at: number, gain = 1, toEnd = false) => invoke<number>("sfx_play", { id, delay: 0, gain, at, toEnd }),
   voices: (refresh = false) => ai<{ voices: EdgeVoice[]; source: "online" | "saved" | "builtin" }>("voice.list", { refresh }),
 };
 

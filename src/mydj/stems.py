@@ -8,6 +8,7 @@ roughly 50 MB per track instead of 100+ MB for four stems.
 from __future__ import annotations
 
 import os
+import shutil
 import threading
 import time
 from pathlib import Path
@@ -47,8 +48,15 @@ def _read(path: Path, n: int) -> np.ndarray | None:
 
 def _write(path: Path, v: np.ndarray) -> None:
     tmp = path.with_name(path.stem + ".tmp.flac")
-    sf.write(str(tmp), np.clip(v.T, -1, 1), audio.SR, subtype="PCM_16", format="FLAC")
-    tmp.replace(path)  # never leave a half-written stem behind if the disk fills up
+    try:
+        sf.write(str(tmp), np.clip(v.T, -1, 1), audio.SR, subtype="PCM_16", format="FLAC")
+        tmp.replace(path)  # never leave a half-written stem behind if the disk fills up
+    except Exception as e:
+        tmp.unlink(missing_ok=True)
+        if shutil.disk_usage(path.parent).free < v.nbytes:      # libsndfile only says "System error"
+            from . import gpu
+            raise gpu.disk_full(path.parent.resolve()) from e
+        raise
 
 
 _path_locks: dict[str, threading.Lock] = {}
@@ -94,9 +102,9 @@ def _stems(track_path, x, use_cache: bool, need_drums: bool):
     # The AI helper splits the song (on the graphics card if there is one), so this process never
     # holds the model; only if the helper keeps failing does the split happen here, on the CPU.
     from . import gpu
-    y = gpu.separate(x)
+    y = gpu.separate(x, str(track_path))
     if y is None:
-        y = onnxrt.separate(x)
+        y = gpu.here(onnxrt.separate, x)
     v, dr = y[:2], y[2:4]
     _write(vp, v)
     _write(dp, dr)

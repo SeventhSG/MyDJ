@@ -7,6 +7,7 @@
   import { engine, type ScResult, type YtList, type YtResult } from "../engine";
   import YtSignIn from "./YtSignIn.svelte";
   import { words } from "../match";
+  import { onceBy } from "../lists";
   import { CheckIcon, DownloadSimpleIcon, FolderOpenIcon, MagnifyingGlassIcon, MusicNotesPlusIcon, WarningIcon, XIcon } from "phosphor-svelte";
 
   type Row = YtResult & { name: string };
@@ -59,7 +60,7 @@
       } else {
         const { results } = await engine.searchYouTube(q, 10);
         if (n !== ask) return;
-        list = { title: q, by: "", hidden: 0, more: false, search: true, songs: results.map((x) => ({ ...x, name: x.title })) };
+        list = { title: q, by: "", hidden: 0, more: false, search: true, songs: onceBy(results, (x) => x.id).map((x) => ({ ...x, name: x.title })) };
         picked = new Set();
         sub = false;
         if (!results.length) problem = "Nothing found. Try the artist and the song name.";
@@ -131,7 +132,7 @@
     sc[k] = { busy: true, found: [], note: "" };
     try {
       const { results } = await engine.searchSoundCloud(x.title);
-      sc[k] = { busy: false, found: results, note: results.length ? "" : "Nothing on SoundCloud matches that name." };
+      sc[k] = { busy: false, found: onceBy(results, (r) => r.url), note: results.length ? "" : "Nothing on SoundCloud matches that name." };
     } catch (e) {
       sc[k] = { busy: false, found: [], note: e instanceof Error ? e.message : String(e) };
     }
@@ -248,7 +249,7 @@
       {#if blocked}{@render help()}{:else if !onPhone}<YtSignIn />{/if}
       {#if jobs.length}
         <ul class="rows jobs">
-          {#each jobs as x (x.batch + x.i)}
+          {#each jobs as x (key(x))}
             <li class={x.status}>
               <span class="ic">
                 {#if x.status === "done"}<CheckIcon size={14} weight="bold" />

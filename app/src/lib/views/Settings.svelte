@@ -14,6 +14,7 @@
   import { open as pickFolder } from "@tauri-apps/plugin-dialog";
   import { openUrl } from "@tauri-apps/plugin-opener";
   import PhoneSettings from "../ui/PhoneSettings.svelte";
+  import CacheSettings from "../ui/CacheSettings.svelte";
   import YtSignIn from "../ui/YtSignIn.svelte";
   import { onPhone, phone } from "../phone.svelte";
 
@@ -166,6 +167,7 @@
       <button class="pn" class:on={here === "set-non-commercial-use"} onclick={() => jump("set-non-commercial-use")}>Non-commercial use</button>
       {#if !onPhone}<button class="pn" class:on={here === "set-youtube"} onclick={() => jump("set-youtube")}>YouTube sign-in</button>{/if}
       <button class="pn" class:on={here === "set-ai-engine"} onclick={() => jump("set-ai-engine")}>AI engine</button>
+      {#if !onPhone}<button class="pn" class:on={here === "set-cache"} onclick={() => jump("set-cache")}>Cache</button>{/if}
       <button class="pn" class:on={here === "set-about-and-help"} onclick={() => jump("set-about-and-help")}>About and help</button>
   </aside>
   <div class="prefs-in">
@@ -449,6 +451,8 @@
       {#if app.underruns > 0}<p class="small muted mono">{app.underruns} audio dropouts this session</p>{/if}
     </div>
   </div>
+
+  {#if !onPhone}<CacheSettings />{/if}
 
   <div class="group" id="set-about-and-help">
     <div class="gh"><h2 class="h2">About and help</h2><p class="muted">MyDJ {version}. Something went wrong? Report it with the log files attached.</p></div>

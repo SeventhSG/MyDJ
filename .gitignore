@@ -17,6 +17,8 @@ _eval/
 *.flac
 *.m4a
 *.ogg
+# The soundboard's own recordings: public domain, see the credits file beside them
+!src/mydj/sounds/*
 
 # Local backups, logs and scratch
 _backup/

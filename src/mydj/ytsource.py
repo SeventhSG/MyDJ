@@ -4,8 +4,7 @@ MyDJ is one more host of YT7th (like its DaVinci Resolve and Premiere plugins): 
 YT7th engine daemon with YT7th's own stdlib-only client and never downloads anything itself.
 
   - YT7th is found at MYDJ_YT7TH_DIR, or next to this project (Documents/Projects/YT7th).
-  - The engine is started with YT7th's own launcher; in a source checkout MyDJ points it at
-    YT7th's venv and main.py --serve.
+  - The engine is YT7th's main.py --serve, on MyDJ's own Python (or YT7th's, in a source checkout).
   - Downloads are only for personal, non-commercial use, and they need the non-commercial
     setting on (it is on by default). YouTube's terms and the songs' rights still apply:
     the user is responsible for what they download.
@@ -16,10 +15,14 @@ from __future__ import annotations
 import html
 import importlib.util
 import json
+import math
 import os
 import re
 import shutil
 import subprocess
+import sys
+import tempfile
+import threading
 import time
 import urllib.parse
 import urllib.request
@@ -84,18 +87,93 @@ def _ffmpeg_on_path() -> None:
     os.environ["PATH"] = f"{link.parent}{os.pathsep}{os.environ.get('PATH', '')}"
 
 
-def _ensure_launcher() -> None:
-    """In a source checkout there is no bundled engine binary: run YT7th's main.py --serve."""
-    if os.name != "nt":
-        _ffmpeg_on_path()
+START_S = 90.0          # a first start on a slow disk, with a virus scanner reading every file
+DISK_GB = 0.5           # room a download needs: the song in two formats, the engine's files and Windows
+
+
+def _launch_command(ec) -> list[str]:
+    """How to start YT7th's engine, as a list: a command in one string broke at the first space in a
+    path, and the engine then never came. YT7TH_ENGINE_CMD still overrides it."""
     if os.getenv("YT7TH_ENGINE_CMD"):
-        return
+        return ec._launch_command()
     root = yt7th_dir()
-    py, main = root / ".venv" / "Scripts" / "python.exe", root / "main.py"
-    if py.is_file() and main.is_file():
-        if " " in str(py) or " " in str(main):
-            raise RuntimeError("The YT7th path has a space in it; set YT7TH_ENGINE_CMD to start its engine.")
-        os.environ["YT7TH_ENGINE_CMD"] = f"{py} {main} --serve"
+    own = root / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")      # a source checkout
+    return [str(own) if own.is_file() else sys.executable, str(root / "main.py"), "--serve"]
+
+
+STOP_GB = 0.15          # a drive this full ends the downloads that are left: the PC needs the rest
+
+
+def _need_room(library: Path, least: float = 0.0) -> None:
+    """Say so when a drive is full: the engine cannot even start then, and only seemed slow.
+    With least, a running batch only stops below that many GB."""
+    seen = set()
+    for folder in (library, settings_path().parent, Path(tempfile.gettempdir())):
+        there = next((d for d in (folder, *folder.parents) if d.exists()), None)
+        if there is None:
+            continue
+        there = there.resolve()
+        if there.anchor in seen:
+            continue
+        seen.add(there.anchor)
+        free = shutil.disk_usage(there).free / 2 ** 30
+        if free < (least or DISK_GB):
+            where = f"drive {there.drive}" if there.drive else "the disk"
+            more = max(1, math.ceil((DISK_GB - free) * 1024))
+            raise RuntimeError(f"Not enough space on {where} to download songs ({free * 1024:.0f} MB left). Free at least {more} MB, then try again.")
+
+
+def _start_engine(ec):
+    """A client for YT7th's engine: the one that runs, or a new one. It is started twice at most, and
+    what it said goes to the engine log when it does not come up."""
+    def running():
+        state = ec._read_state()
+        ok = state and ec._health(ec._base_url(state), timeout=3.0)
+        return ec.EngineClient(ec._base_url(state), state["token"]) if ok else None
+
+    client = running()
+    if client is not None:
+        return client
+    argv = _launch_command(ec)
+    if not argv:
+        raise RuntimeError("The YouTube downloader is missing from this MyDJ. Install MyDJ again.")
+    log = settings_path().parent / "logs" / "yt7th.log"
+    log.parent.mkdir(parents=True, exist_ok=True)
+    flags = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {"start_new_session": True}
+    begun = time.time()
+    for turn in (1, 2):
+        try:
+            with log.open("wb") as out:
+                p = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=out, stderr=out, cwd=str(yt7th_dir()), **flags)
+        except OSError as e:
+            why = str(e)
+        else:
+            until = time.time() + START_S
+            while time.time() < until and p.poll() is None:
+                client = running()
+                if client is not None:
+                    print(f"YT7th engine: up in {time.time() - begun:.1f} s", file=sys.stderr, flush=True)
+                    return client
+                time.sleep(0.15)
+            code = p.poll()
+            why = f"it ended with code {code}" if code is not None else f"no answer in {START_S:.0f} s"
+            if code is None:
+                p.kill()
+                p.wait()
+            why += ": " + log.read_text(encoding="utf-8", errors="replace")[-1500:].strip()
+        print(f"YT7th engine: start {turn} failed, {why}\n  command: {argv}", file=sys.stderr, flush=True)
+    raise RuntimeError("The YouTube downloader did not start. Try again; if it keeps failing, use Report a problem in Settings.")
+
+
+def warm() -> None:
+    """Start the download engine before the first song needs it. Quiet: a fetch reports the trouble."""
+    if not noncommercial():
+        return
+    try:
+        _need_room(default_library())
+        _connect()
+    except Exception as e:  # noqa: BLE001
+        print(f"YT7th engine: not started ahead of time, {e}", file=sys.stderr, flush=True)
 
 
 def default_library() -> Path:
@@ -230,10 +308,11 @@ def search(query: str, n: int = 6, signin: bool = True, full: bool = False) -> l
         if _ours(e):
             raise
         raise RuntimeError("YouTube did not answer. Check the connection and try again.") from None
-    out = []
+    out, seen = [], set()
     for e in info.get("entries") or []:
-        if not e or not e.get("id"):
+        if not e or not e.get("id") or e["id"] in seen:      # YouTube can answer with one video twice
             continue
+        seen.add(e["id"])
         thumbs = e.get("thumbnails") or []
         out.append({"id": e["id"], "title": e.get("title") or "", "channel": e.get("channel") or e.get("uploader") or "",
                     "duration": e.get("duration"), "url": e.get("url") or f"https://www.youtube.com/watch?v={e['id']}",
@@ -299,12 +378,13 @@ def soundcloud(query: str, n: int = 4) -> list[dict]:
         info = _extract(opts, f"scsearch10:{q}", False)
     except Exception:  # noqa: BLE001
         raise RuntimeError("SoundCloud did not answer. Check the connection and try again.") from None
-    out = []
+    out, seen = [], set()
     for e in info.get("entries") or []:
         url = str((e or {}).get("webpage_url") or (e or {}).get("url") or "")
         secs = (e or {}).get("duration")
-        if not url.startswith("https://soundcloud.com/") or (secs and secs <= 31):    # 30 second previews
+        if not url.startswith("https://soundcloud.com/") or (secs and secs <= 31) or url in seen:    # 30 second previews
             continue
+        seen.add(url)
         out.append({"url": url, "title": e.get("title") or url.rsplit("/", 1)[-1], "channel": e.get("uploader") or "",
                     "duration": secs})
     return out[:max(1, min(int(n), 8))]
@@ -424,19 +504,24 @@ def cancel(batch: str, i: int | None = None) -> None:
         _stop[batch].add(int(i))
 
 
+_starting = threading.Lock()
+
+
 def _connect():
     """One YT7th client for the whole session: starting the engine is the slow part."""
     global _client
-    ec = _client_module()
-    if _client is not None:
-        try:
-            _client.list_jobs()
-            return ec, _client
-        except Exception:  # noqa: BLE001 - the engine went away: start it again
-            _client = None
-    _ensure_launcher()
-    _client = ec.connect(timeout=45.0)
-    return ec, _client
+    with _starting:                  # the warm start and a download may come at once
+        ec = _client_module()
+        if _client is not None:
+            try:
+                _client.list_jobs()
+                return ec, _client
+            except Exception:  # noqa: BLE001 - the engine went away: start it again
+                _client = None
+        if os.name != "nt":
+            _ffmpeg_on_path()
+        _client = _start_engine(ec)
+        return ec, _client
 
 
 def fetch(queries, library: Path | None = None, on_status=print, on_item=None, timeout: float = 900.0,
@@ -469,6 +554,7 @@ def fetch(queries, library: Path | None = None, on_status=print, on_item=None, t
         report(dict(it))
     if not items:
         return []
+    _sweep(library)
     batch = batch or f"b{time.time_ns()}"
     _stop[batch] = set()
     # Each song lands in a folder of its own first: YouTube titles repeat ("Intro"), and the
@@ -476,9 +562,13 @@ def fetch(queries, library: Path | None = None, on_status=print, on_item=None, t
     work = settings_path().parent / "downloads" / f"{os.getpid()}-{time.time_ns()}"
     files: list[Path] = []
     try:
+        _need_room(library)          # after the songs are listed, so each one shows the reason
         on_status(NOTICE)
         _, client = _connect()
         _run_batch(items, client, library, work, batch, report, timeout, files, signin, strict)
+    except Exception as e:
+        _fail(items, str(e), report)
+        raise
     finally:
         _stop.pop(batch, None)
         shutil.rmtree(work, ignore_errors=True)
@@ -488,6 +578,35 @@ def fetch(queries, library: Path | None = None, on_status=print, on_item=None, t
 
 
 OVER = ("done", "error", "cancelled")
+
+
+def _fail(items, why: str, report) -> None:
+    """Every song that is not over ends here, with the reason on its line: none is left "starting"."""
+    for it in items:
+        if it["status"] not in OVER:
+            it["status"], it["error"] = "error", why
+            report(dict(it))
+
+
+def _disk_full(e) -> bool:
+    """A full disk, as an error of ours or in the words of yt-dlp or ffmpeg."""
+    if isinstance(e, OSError) and (e.errno == 28 or getattr(e, "winerror", None) in (39, 112)):
+        return True
+    return any(w in str(e).lower() for w in ("no space left", "errno 28", "not enough space on the disk", "winerror 112"))
+
+
+def _sweep(library: Path) -> None:
+    """Remove what a MyDJ that was closed or crashed in the middle of a download left behind. Only its own
+    names, and only after a day: another window may still be at work."""
+    old = time.time() - 24 * 3600
+    try:
+        left = [d for d in (settings_path().parent / "downloads").glob("*-*") if re.fullmatch(r"\d+-\d+", d.name)]
+        left += [f for f in library.glob(".*.part") if re.fullmatch(r"\.\d+-\d+\.part", f.name)]
+        for p in left:
+            if p.stat().st_mtime < old:
+                shutil.rmtree(p, ignore_errors=True) if p.is_dir() else p.unlink(missing_ok=True)
+    except OSError:
+        pass
 
 
 def _run_batch(items, client, library: Path, work: Path, batch: str, report, timeout: float, files: list[Path],
@@ -505,7 +624,7 @@ def _run_batch(items, client, library: Path, work: Path, batch: str, report, tim
         auth = ytsignin.engine_settings() if signin and _youtube(it["url"]) else {"cookies_browser": "none", "cookies_file": ""}
         signed[it["i"]] = auth["cookies_browser"] != "none" or bool(auth["cookies_file"])
         jobs[it["i"]] = client.submit(it["url"], {"audio_only": True, "format": "MP3", "download_dir": str(client_dir),
-                                                  "subtitles": False, **auth})["id"]
+                                                  "subtitles": False, "known": bool(it.get("song") and it["title"]), **auth})["id"]
         begun.pop(it["i"], None)
 
     def stopped(it) -> bool:
@@ -540,7 +659,19 @@ def _run_batch(items, client, library: Path, work: Path, batch: str, report, tim
             except Exception as e:  # noqa: BLE001 - one bad line must not stop the rest
                 it["status"], it["error"] = "error", str(e)
         report(dict(it))
-    lost = 0
+    def no_room() -> None:
+        """The disk is full: the songs that are left would all fail the same way, so they end now."""
+        try:
+            _need_room(library, STOP_GB)
+            full = f"The disk filled up. Free some space on {library.drive or 'it'}, then try again."
+        except RuntimeError as e:
+            full = str(e)
+        for it in items:
+            if it["status"] not in OVER:
+                drop(it)
+        _fail(items, full, report)
+
+    lost, looked = 0, time.monotonic()
     while any(it["status"] not in OVER for it in items):
         time.sleep(0.7)
         try:
@@ -555,6 +686,13 @@ def _run_batch(items, client, library: Path, work: Path, batch: str, report, tim
                     it["status"], it["error"] = "error", f"lost the download engine ({e})"
                     report(dict(it))
             return
+        if time.monotonic() - looked > 4:
+            looked = time.monotonic()
+            try:
+                _need_room(library, STOP_GB)
+            except RuntimeError:
+                no_room()
+                return
         for it in items:
             if it["status"] in OVER:
                 continue
@@ -585,6 +723,9 @@ def _run_batch(items, client, library: Path, work: Path, batch: str, report, tim
                     kept = [_shelve(f, library, it["title"] if song else f.stem,
                                     {"title": song["title"], "artist": song["channel"]} if song else None) for f in got]
                 except (OSError, RuntimeError) as e:
+                    if _disk_full(e):
+                        no_room()
+                        return
                     it["status"], it["error"] = "error", f"could not save it in the folder ({e})"
                 else:
                     if kept:
@@ -596,6 +737,9 @@ def _run_batch(items, client, library: Path, work: Path, batch: str, report, tim
                 shutil.rmtree(work / str(it["i"]), ignore_errors=True)
             elif st in ("error", "cancelled") or time.time() - begun.get(it["i"], time.time()) > timeout:
                 err = job.get("error") or ("timed out" if st not in ("error", "cancelled") else st)
+                if st == "error" and _disk_full(err):
+                    no_room()
+                    return
                 drop(it)
                 what = ytsignin.trouble(err) if st == "error" and _youtube(it["url"]) else None
                 if what:

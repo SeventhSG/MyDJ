@@ -6,6 +6,9 @@
   import Settings from "$lib/views/Settings.svelte";
   import Addons from "$lib/views/Addons.svelte";
   import { badges } from "$lib/addonPages.svelte";
+  import Remix from "$lib/views/Remix.svelte";
+  import { remix } from "$lib/remix.svelte";
+  import IntersectIcon from "phosphor-svelte/lib/IntersectIcon";
   import Announce from "$lib/views/Announce.svelte";
   import MegaphoneIcon from "phosphor-svelte/lib/MegaphoneIcon";
   import Lights from "$lib/ui/Lights.svelte";
@@ -21,6 +24,7 @@
   import AiSetup from "$lib/views/AiSetup.svelte";
   import EngineSetup from "$lib/views/EngineSetup.svelte";
   import DownloadBar from "$lib/ui/DownloadBar.svelte";
+  import DeckJobBar from "$lib/ui/DeckJobBar.svelte";
   import Logo from "$lib/ui/Logo.svelte";
   import { openUrl } from "@tauri-apps/plugin-opener";
   import VinylRecordIcon from "phosphor-svelte/lib/VinylRecordIcon";
@@ -76,6 +80,7 @@
   const NAV = [
     { id: "deck", label: "Decks", icon: VinylRecordIcon },
     { id: "library", label: "Library", icon: BooksIcon },
+    { id: "remix", label: "Remix", icon: IntersectIcon },
     { id: "visuals", label: "Visuals", icon: ApertureIcon },
     { id: "announce", label: "Announce", icon: MegaphoneIcon },
     { id: "addons", label: "Addons", icon: PuzzlePieceIcon },
@@ -100,6 +105,7 @@
     const tag = (e.target as HTMLElement)?.tagName;
     // A focused button already toggles on Space by itself; handling it here too would pause and resume at once.
     if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || tag === "BUTTON") return;
+    if (e.code === "Space" && app.view === "remix" && remix.now && !app.playing) { e.preventDefault(); void remix.toggle_play(); return; }
     if (e.code === "Space" && app.timeline) { e.preventDefault(); app.togglePause(); }
   }
 
@@ -129,6 +135,7 @@
         <button class="tab" class:on={app.view === n.id} onclick={() => (app.view = n.id)} aria-label={n.label} aria-current={app.view === n.id ? "page" : undefined}>
           <n.icon size={15} weight={app.view === n.id ? "fill" : "regular"} />
           <span>{n.label}</span>
+          {#if n.id === "remix"}<span class="beta">Beta</span>{/if}
           {#if n.id === "addons" && badges.total}<b class="badge" aria-label="{badges.total} waiting">{badges.total}</b>{/if}
         </button>
       {/each}
@@ -172,11 +179,25 @@
   </header>
 
   <main class="body">
-    {#if app.view === "deck"}<Deck />
-    {:else if app.view === "library"}<Library />
-    {:else if app.view === "visuals"}<Visualizer source={appSource} />
-    {:else if app.view === "announce"}<Announce />
-    {:else if app.view === "settings"}<Settings />{/if}
+    <!-- An error on one page stays on that page: the tabs and the music go on. -->
+    {#key app.view}
+      <svelte:boundary onerror={(e) => console.error(`${app.view}:`, e)}>
+        {#if app.view === "deck"}<Deck />
+        {:else if app.view === "library"}<Library />
+        {:else if app.view === "remix"}<Remix />
+        {:else if app.view === "visuals"}<Visualizer source={appSource} />
+        {:else if app.view === "announce"}<Announce />
+        {:else if app.view === "settings"}<Settings />{/if}
+        {#snippet failed(error, reset)}
+          <div class="broken" role="alert">
+            <h1>This page could not be shown</h1>
+            <p>The music is not affected, and the other tabs still work.</p>
+            <p class="mono small">{(error instanceof Error ? error.message : String(error)).split("\n")[0].slice(0, 200)}</p>
+            <button class="btn primary" onclick={reset}>Try again</button>
+          </div>
+        {/snippet}
+      </svelte:boundary>
+    {/key}
     {#if addonsSeen}<div class="keep" hidden={app.view !== "addons"}><Addons /></div>{/if}
   </main>
 </div>
@@ -190,6 +211,7 @@
 {#if app.clip}{#key app.clip}<ClipMaker want={app.clip} />{/key}{/if}
 {#if app.engineSetup}<EngineSetup />{/if}
 {#if app.bgDownload && !onPhone}<DownloadBar />{/if}
+{#if (app.deckJob || app.deckResult) && !onPhone}<DeckJobBar />{/if}
 
 <div class="toasts" class:phone={onPhone} aria-live="polite">
   {#each app.toasts as t (t.id)}
@@ -226,6 +248,7 @@
   .tab.on :global(svg) { color: var(--accent); }
 
   .badge { min-width: 18px; padding: 0 5px; border-radius: 9px; background: var(--accent); color: var(--accent-ink); font-size: 11px; font-weight: 700; line-height: 18px; text-align: center; }
+  .beta { padding: 0 5px; border-radius: var(--radius-sm); box-shadow: inset 0 0 0 1px var(--line-hi); color: var(--muted); font-size: 10px; line-height: 16px; }
   .keep { flex: 1; min-height: 0; display: flex; flex-direction: column; }
   .keep[hidden] { display: none; }
 
@@ -288,4 +311,7 @@
   }
   @keyframes fall { to { transform: translate3d(var(--dx), var(--fall), 0); } }
   @media (prefers-reduced-motion: reduce) { .snow { display: none; } }
+  .broken { place-self: center; margin: auto; max-width: 440px; padding: 24px; display: grid; gap: 10px; justify-items: start; }
+  .broken h1 { font-size: 18px; margin: 0; }
+  .broken p { margin: 0; color: var(--text-2); overflow-wrap: anywhere; }
 </style>

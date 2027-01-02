@@ -12,6 +12,7 @@ import difflib
 import functools
 import math
 import re
+import time
 import unicodedata
 import urllib.parse
 
@@ -238,7 +239,18 @@ def find(query: str, n: int = 4) -> list[dict]:
     near = [r for _, c, r in rows if c >= min(GOOD, had) * 0.9]
     rest = [r for _, _, r in rows if r not in near]
     n = max(1, min(int(n), 8))
-    return [_plain(r) for r in (_varied(near, n) + rest)[:n]]
+    return [_remember(r) for r in (_varied(near, n) + rest)[:n]]
+
+
+_seen: dict[str, tuple[float, dict]] = {}      # what YouTube itself said about a video that fits, and when
+
+
+def _remember(r: dict) -> dict:
+    p = _plain(r)
+    if len(_seen) > 500:
+        _seen.clear()
+    _seen[p["id"]] = (time.time(), p)
+    return dict(p)
 
 
 def video(vid: str) -> dict:
@@ -248,6 +260,9 @@ def video(vid: str) -> dict:
         raise RuntimeError("That is not a YouTube video.")
     opts = {"quiet": True, "no_warnings": True, "skip_download": True, "socket_timeout": 15, "noplaylist": True}
     target = f"https://www.youtube.com/watch?v={vid}"
+    at, known = _seen.get(vid, (0.0, None))
+    if known and time.time() - at < 3600:      # looked up a moment ago: YouTube takes seconds to say it again
+        return dict(known)
     try:
         if hasattr(ytsource, "_extract"):      # uses the YouTube sign-in, if the user has set one
             info = ytsource._extract(opts, target, True)
@@ -266,7 +281,7 @@ def video(vid: str) -> dict:
         raise RuntimeError("YouTube does not say how long that video is, so it was left alone.")
     if r["duration"] > MOST_SECONDS:
         raise RuntimeError(f"That video is longer than {MOST_SECONDS // 60} minutes.")
-    return _plain(r)
+    return _remember(r)
 
 
 def why(e) -> str:

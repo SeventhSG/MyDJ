@@ -26,20 +26,24 @@ const AI_COMMANDS: &[&str] = &[
     "ping",
     "library.scan",
     "library.analyze",
+    "library.genres",
+    "cache.size", "cache.clear",
+    "set.prepare",
     "set.plan", "set.state", "set.fine",
     "set.request",
     "set.append",
-    "set.focus",
-    "move.rate", "move.note", "move.noted",
+    "set.focus", "set.move",
+    "move.rate", "move.note", "move.noted", "move.skip",
     "sfx.list",
     "set.saved",
-    "deck.export", "deck.import",
+    "deck.export", "deck.import", "deck.cancel",
     "update.fetch",
     "set.clear",
     "engine.reload",
     "fetch", "fetch.cancel",
     "youtube.search", "youtube.find", "youtube.list", "youtube.signin", "soundcloud.search",
     "voice.list",
+    "remix.pairs", "remix.make", "remix.list", "remix.save", "remix.drop", "remix.cancel",
     "clip.make", "clip.write", "clip.finish", "clip.drop",
     "offline.make", "offline.list", "offline.read", "offline.drop", "offline.cancel",
 ];
@@ -52,8 +56,8 @@ struct AppState {
     /// SOURCE_RATE). A few at most: the oldest goes when a new one would pass the cap.
     clips: Mutex<Vec<(u64, Vec<f32>)>>,
     clip_id: std::sync::atomic::AtomicU64,
-    /// Soundboard sounds ready to fire, by file name: samples at the device rate, and that rate.
-    sounds: Mutex<std::collections::HashMap<String, (Arc<Vec<f32>>, u32)>>,
+    /// Soundboard sounds ready to fire, by file name, at the device rate.
+    sounds: Mutex<std::collections::HashMap<String, player::Sound>>,
 }
 
 const MAX_CLIPS: usize = 6;
@@ -167,7 +171,7 @@ async fn phone_call(h: tauri::AppHandle, cmd: String, a: Value) -> Result<Value,
             Ok(none)
         }
         "sfx_load" => sfx_load(st, de(g("ids"))?).await.map(|n| json!(n)),
-        "sfx_play" => sfx_play(st, de(g("id"))?, de(g("delay"))?, de(g("gain"))?).await.map(|v| json!(v)),
+        "sfx_play" => sfx_play(st, de(g("id"))?, de(g("delay"))?, de(g("gain"))?, de(g("at"))?, de(g("toEnd"))?).await.map(|v| json!(v)),
         "remote_settings" => Ok(h.state::<RemoteState>().settings()),
         "remote_pc_speakers" => {
             h.state::<RemoteState>().set_pc_speakers(de(g("on"))?);
@@ -195,7 +199,7 @@ async fn ai_call(state: State<'_, AppState>, cmd: String, args: Value) -> Result
     }
     // These listen to songs, which takes the AI models: without them each song would fail.
     if setup::models_missing()
-        && matches!(cmd.as_str(), "library.analyze" | "set.plan" | "set.request" | "set.append" | "deck.import")
+        && matches!(cmd.as_str(), "library.analyze" | "set.plan" | "set.request" | "set.append")
     {
         return Err("MyDJ is still downloading its AI models. Mixing works as soon as that is done.".into());
     }
@@ -211,8 +215,20 @@ async fn play_from(state: State<'_, AppState>, t: f64, scratch: Option<bool>) ->
         .get("gen")
         .and_then(Value::as_u64)
         .ok_or("engine did not start a stream")?;
+    state.player.shared.remix.store(false, Ordering::SeqCst);
     // Jumping into the middle of the set comes in with a scratch unless the UI says otherwise.
     state.player.start(generation, t, scratch.unwrap_or(t > 0.5));
+    Ok(())
+}
+
+/// Listen to a finished remix through the same output as the set. The engine refuses while a set plays.
+#[tauri::command]
+async fn remix_play(state: State<'_, AppState>, id: String, t: f64) -> Result<(), String> {
+    let t = t.max(0.0);
+    let res = state.ai()?.call("remix.play", json!({ "id": id, "from": t })).await?;
+    let generation = res.get("gen").and_then(Value::as_u64).ok_or("the engine did not start the remix")?;
+    state.player.shared.remix.store(true, Ordering::SeqCst);
+    state.player.start(generation, t, false);
     Ok(())
 }
 
@@ -320,7 +336,7 @@ fn eq_set(state: State<'_, AppState>, on: bool, gains: [f32; eq::BANDS]) {
 fn player_state(state: State<'_, AppState>) -> Value {
     let sh = &state.player.shared;
     json!({
-        "playing": !sh.paused.load(Ordering::Relaxed), "t": sh.position(),
+        "playing": !sh.paused.load(Ordering::Relaxed) && !sh.remix.load(Ordering::Relaxed), "t": sh.position(),
         "speed": f32::from_bits(sh.effective_speed.load(Ordering::Relaxed)),
         "targetSpeed": f32::from_bits(sh.fx.speed.load(Ordering::Relaxed)),
     })
@@ -482,11 +498,11 @@ fn voice_play(state: State<'_, AppState>, id: u64) -> Result<f64, String> {
 }
 
 /// Decode a soundboard sound (engine) and keep it at the device rate, ready to fire at once.
-async fn sound_ready(state: &AppState, id: &str) -> Result<(Arc<Vec<f32>>, u32), String> {
+async fn sound_ready(state: &AppState, id: &str) -> Result<player::Sound, String> {
     let rate = state.player.out_rate();
-    if let Some((b, r)) = state.sounds.lock().unwrap().get(id) {
-        if *r == rate {
-            return Ok((b.clone(), *r));
+    if let Some(s) = state.sounds.lock().unwrap().get(id) {
+        if s.rate == rate {
+            return Ok(s.clone());
         }
     }
     let res = state.ai()?.call("sfx.decode", json!({ "id": id })).await?;
@@ -499,15 +515,18 @@ async fn sound_ready(state: &AppState, id: &str) -> Result<(Arc<Vec<f32>>, u32),
         .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
         .collect();
     let buf = Arc::new(player::resample(&samples, src_rate, rate));
-    state.sounds.lock().unwrap().insert(id.to_string(), (buf.clone(), rate));
-    Ok((buf, rate))
+    let whole = (buf.len() / 2) as f64 / rate as f64;
+    let end = res.get("end").and_then(Value::as_f64).unwrap_or(whole).clamp(0.0, whole);
+    let sound = player::Sound { buf, rate, end };
+    state.sounds.lock().unwrap().insert(id.to_string(), sound.clone());
+    Ok(sound)
 }
 
 /// Load soundboard sounds ahead of time, so the first press of each pad is instant.
 #[tauri::command]
 async fn sfx_load(state: State<'_, AppState>, ids: Vec<String>) -> Result<usize, String> {
     let mut n = 0;
-    for id in ids.iter().take(32) {
+    for id in ids.iter().take(64) {
         if sound_ready(&state, id).await.is_ok() {
             n += 1;
         }
@@ -515,15 +534,21 @@ async fn sfx_load(state: State<'_, AppState>, ids: Vec<String>) -> Result<usize,
     Ok(n)
 }
 
-/// Fire a soundboard sound `delay` seconds from now (the UI snaps it to the beat) at `gain`.
+/// Fire a soundboard sound `delay` seconds from now (the UI snaps it to the beat) at `gain`. With
+/// `at` (Unix milliseconds) it is heard at that moment of the clock instead: its first sample, or
+/// with `to_end` the point where it is over.
 #[tauri::command]
-async fn sfx_play(state: State<'_, AppState>, id: String, delay: f64, gain: f32) -> Result<f64, String> {
-    let (buf, rate) = sound_ready(&state, &id).await?;
-    match state.player.sfx(buf, rate, delay, gain) {
+async fn sfx_play(state: State<'_, AppState>, id: String, delay: f64, gain: f32, at: Option<f64>, to_end: Option<bool>) -> Result<f64, String> {
+    let when = match at {
+        Some(ms) => player::When::clock(ms, to_end == Some(true))?,
+        None => player::When::In(delay),
+    };
+    let sound = sound_ready(&state, &id).await?;
+    match state.player.sfx(&sound, when, gain) {
         Err(e) if e == "rate" => {
             state.sounds.lock().unwrap().remove(&id); // the device changed: decode again
-            let (buf, rate) = sound_ready(&state, &id).await?;
-            state.player.sfx(buf, rate, delay, gain)
+            let sound = sound_ready(&state, &id).await?;
+            state.player.sfx(&sound, when, gain)
         }
         r => r,
     }
@@ -748,6 +773,11 @@ pub fn run() {
                             continue;
                         }
                         let t = sh.position();
+                        if sh.remix.load(Ordering::SeqCst) {
+                            // A remix is not the set: the decks and the engine keep their place.
+                            let _ = clock.emit("remix://position", t);
+                            continue;
+                        }
                         let _ = clock.emit(
                             "player://position",
                             json!({
@@ -789,6 +819,7 @@ pub fn run() {
             engine_setup_retry,
             open_logs,
             play_from,
+            remix_play,
             stop,
             pause,
             set_volume,

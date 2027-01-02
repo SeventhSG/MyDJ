@@ -11,6 +11,8 @@ const local = Object.values(import.meta.glob("./demo.local.json", { eager: true,
   (typeof bundled & { fine?: Record<string, number[][]> }) | undefined;
 const demo = local ?? bundled;
 
+let demoCache = 21.4 * 2 ** 30;
+
 export function installDemo() {
   const saved = JSON.parse(localStorage.getItem("mydj.settings") ?? "{}");
   if (!saved.folders?.length) localStorage.setItem("mydj.settings", JSON.stringify({ ...saved, folders: ["C:/Music/New Year"] }));
@@ -27,8 +29,48 @@ export function installDemo() {
     if (cmd === "ai_call") {
       const c = args.cmd as string;
       if (c === "ping") return { pong: true, version: 1 };
-      if (c === "library.scan") return { files: demo.files };
-      if (c === "library.analyze") return { tracks };
+      if (c === "library.scan") return { files: new URLSearchParams(location.search).has("twice") ? [...demo.files, demo.files[0]] : demo.files };
+      if (c === "library.analyze") return new URLSearchParams(location.search).has("badsong")
+        ? { tracks: (args.args.paths as string[]).map((path) => ({ path, error: "The disk is full" })) } : { tracks };
+      if (c === "set.prepare") {
+        await new Promise((r) => setTimeout(r, 2000));
+        return { rendered: [args.args.index] };
+      }
+      if (c.startsWith("remix.")) return demoRemix(c, args.args, demo.files, (d) => emit("ai://event", { name: "remix", data: d }));
+      if (c === "cache.size") return { bytes: demoCache, files: demoCache ? 6890 : 0, failed: 0, why: "" };
+      if (c === "cache.clear") {
+        await new Promise((r) => setTimeout(r, 1500));
+        if (new URLSearchParams(location.search).has("slow")) throw "MyDJ is listening to a song. It pauses after this one: try again in a minute or two.";
+        const bytes = demoCache; demoCache = 0;
+        return { bytes, files: 6890, failed: 0, why: "" };
+      }
+      if (c === "library.genres") return { genres: Object.fromEntries((args.args.paths as string[]).map((p, i) => [p, ["Hip hop", "Pop folk", "Dance", "Pop"][i % 4]])) };
+      // ?slow: a prep and a deck import that take their time, with everything the real engine sends.
+      const slow = new URLSearchParams(location.search).get("slow");
+      const tell = (name: string, data: object) => emit("ai://event", { name, data });
+      const rest = (ms: number) => new Promise((r) => setTimeout(r, ms));
+      if (c === "set.plan" && slow !== null) {
+        const paths = args.args.paths as string[];
+        if (slow === "low") { await tell("notice", { message: "Drive C: is almost full (0.9 GB left). MyDJ needs about 2.1 GB there for 19 new songs. Free at least 1.2 GB, or prep may slow down or stop." }); }
+        for (let i = 0; i < paths.length; i++) {
+          await tell("progress", { task: "analyze", i, n: paths.length, path: paths[i] });
+          for (const [kind, n] of [["beats", 4], ["stems", 30]] as const) for (let k = 0; k < n; k++) {
+            await tell("song_work", { path: paths[i], kind, stage: "run", i: k, n, device: slow === "low" ? "cpu" : "gpu" });
+            await rest(150);
+          }
+          if (slow === "low" && i === 1) throw "This PC is low on memory (about 0.8 GB left, MyDJ needs about 4.0 GB). Close other programs and free at least 4.1 GB on drive C:, which Windows uses as extra memory, then prep again.";
+        }
+      }
+      if (c === "deck.import") {
+        const total = 9.1 * 2 ** 30, n = 97;
+        for (let k = 0; k <= 60; k++) {
+          const part = k < 40 ? "learned" : "songs", i = k < 40 ? 0 : Math.floor(((k - 40) / 20) * n);
+          await tell("progress", { task: "deck", stage: "import", i, n, title: part === "songs" ? `Demo artist - Demo song ${i + 1}` : null, done: (total * k) / 60, total, part });
+          await rest(150);
+          if (slow === "low" && k === 30) throw "The disk filled up. Free some space on C: and import the deck again: it goes on where it stopped";
+        }
+        return { name: "New Year", folder: "C:/Music/New Year", mood: "normal", focus: "off", relearn: 0, songs: demo.files.slice(0, 5).map((p: string) => ({ path: p, title: p, genre: "" })) };
+      }
       if (c === "set.plan" || c === "set.request") return tl;
       // The phone layout opens with the set already on the PC's decks.
       if (c === "set.state" && phoneDemo) return { timeline: tl, streaming: false, mood: "normal", ready: tl.decks.map((_: unknown, i: number) => i) };
@@ -75,7 +117,11 @@ export function installDemo() {
       if (c === "sfx.list") return { folder: "C:/Users/demo/AppData/Local/MyDJ/sounds", sounds: [
         ["Air horn", "horn"], ["Dub siren", "siren"], ["Sub drop boom", "boom"], ["Reverse cymbal", "sweep"],
         ["Crowd cheer", "crowd"], ["Laser", "laser"], ["Record scratch", "scratch"], ["Hey shout", "crowd"],
-        ["Tape rewind", "rewind"], ["Noise riser", "sweep"]].map(([name, kind]) => ({ id: `${name}.mp3`, name, kind })) };
+        ["Tape rewind", "rewind"], ["Noise riser", "sweep"], ["Air horn long", "horn"], ["Conga slap", "percussion"], ["Crowd yay", "crowd"],
+        ["Explosion boom", "boom"], ["Finger snap", "percussion"], ["Group hey", "shout"], ["Hand clap", "percussion"], ["Live kick", "percussion"],
+        ["Live snare", "percussion"], ["Rising siren", "siren"], ["Room applause", "crowd"], ["Stick swoosh", "sweep"], ["Vinyl stop", "scratch"],
+        ["Whistle", "whistle"], ["Woo yeah shout", "shout"], ["Wood tambourine", "percussion"],
+        ["MyDJ boom", "boom"], ["MyDJ horn", "horn"], ["MyDJ siren", "siren"]].map(([name, kind]) => ({ id: `${name}.mp3`, name, kind })) };
       // Saved decks: the demo plan with a silent sound file of the same length.
       if (c === "offline.make" || c === "offline.read") {
         const secs = Math.ceil(tl.duration), rate = 3000, wav = new Uint8Array(44 + secs * rate).fill(128);
@@ -103,6 +149,7 @@ export function installDemo() {
       }
     }
     // Voices are never spoken in the demo: it has no audio.
+    if (cmd === "plugin:dialog|open") return "D:/New Year.mydjdeck";
     if (cmd === "voice_say") return { seconds: 2.4, voice: "demo", note: null };
     if (cmd === "voice_play") return 2.4;
     // The soundboard is silent in the demo, like the voices.
@@ -122,6 +169,13 @@ export function installDemo() {
         return -66 + 54 * Math.min(1, Math.max(0, playing ? v : 0));
       });
     }
+    if (cmd === "remix_play") {
+      let at = args.t;
+      playing = false;
+      clearInterval(timer);
+      timer = setInterval(() => { at += 0.033; emit("remix://position", at); }, 33);
+      return;
+    }
     if (cmd === "play_from") {
       t = args.t; playing = true;
       clearInterval(timer);
@@ -139,4 +193,38 @@ export function installDemo() {
     return null;
   }, { shouldMockEvents: true });
   void playing;
+}
+
+/** Remix in the demo: made-up pairs and a made-up waveform, with the real engine's steps. ?remix=fail shows an error. */
+let demoRemixes: any[] = [];
+let demoStop = false;
+async function demoRemix(c: string, a: any, files: string[], tell: (d: object) => unknown) {
+  const rest = (ms: number) => new Promise((r) => setTimeout(r, ms));
+  const title = (p: string) => p.split(/[\\/]/).pop()!.replace(/\.[^.]+$/, "");
+  if (c === "remix.list") return { remixes: demoRemixes };
+  if (c === "remix.cancel") { demoStop = true; return {}; }
+  if (c === "remix.drop") { demoRemixes = demoRemixes.filter((r) => r.id !== a.id); return {}; }
+  if (c === "remix.save") { demoRemixes = demoRemixes.map((r) => (r.id === a.id ? { ...r, saved: a.file } : r)); return { file: a.file, folder: "" }; }
+  demoStop = false;
+  if (c === "remix.pairs") {
+    const paths = a.paths as string[];
+    for (let i = 0; i < Math.min(6, paths.length); i++) { if (demoStop) return { cancelled: true, pairs: [], skipped: [] }; await tell({ stage: "learn", i, n: paths.length, path: paths[i] }); await rest(250); }
+    return { skipped: [], pairs: paths.slice(1, 9).map((p, i) => ({ voice: paths[i], beat: p, score: 96 - 5 * i, why: ["the same tempo", i % 2 ? "related keys" : "the same key"] })) };
+  }
+  for (let i = 1; i <= 20; i++) {
+    if (demoStop) return { cancelled: true };
+    await tell({ stage: "mix", done: i / 20 }); await rest(120);
+    if (i === 8 && new URLSearchParams(location.search).get("remix") === "fail") throw "These two are too far apart in tempo (92 and 128 BPM). Try another pair.";
+  }
+  const voice = a.voice || a.a, beat = voice === a.a ? a.b : a.a;
+  const shape: [string, number][] = a.length === "short" ? [["intro", 8], ["verse", 15], ["build", 8], ["hook", 30], ["outro", 8]]
+    : [["intro", 15], ["verse", 30], ["build", 8], ["hook", 30], ["answer", 15], ["break", 15], ["hook", 30], ["outro", 15]];
+  let at = 0;
+  const parts = shape.map(([name, n]) => ({ name, start: at, end: (at += n) }));
+  const LOUD: Record<string, number> = { intro: 45, verse: 62, build: 50, hook: 95, answer: 90, break: 48, outro: 50 };
+  const peaks = Array.from({ length: 600 }, (_, i) => { const t = (i / 600) * at; return LOUD[parts.find((p) => t < p.end)!.name] * (0.72 + 0.28 * Math.abs(Math.sin(i * 1.7) * Math.cos(i * 0.37))); });
+  const r = { id: Math.random().toString(16).slice(2), title: `${title(voice)} x ${title(beat)}`, made: Date.now() / 1000, duration: at + 4, voice, beat, voice_title: title(voice),
+    beat_title: title(beat), score: 90, why: ["the same tempo"], length: a.length, variant: a.variant, saved: "", peaks, parts };
+  demoRemixes = [r, ...demoRemixes].slice(0, 12);
+  return r;
 }

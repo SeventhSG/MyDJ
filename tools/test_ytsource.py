@@ -102,4 +102,50 @@ _, it = run([("aaaaaaaaaa1", "a", "A"), ("aaaaaaaaaa2", "b", "B")], Slow(), time
 y.time.time = real
 assert it[0]["status"] == "error" and "timed out" in it[0]["error"]
 assert not list((TMP / "lib").glob("*.part")) and not list((TMP / "MyDJ" / "downloads").iterdir()), "nothing left behind"
+
+
+# A disk that fills up while songs arrive: what is there stays, the rest ends at once with the reason.
+class Filling(Fake):
+    def list_jobs(self):
+        out = super().list_jobs()
+        for j in out:
+            if j["status"] == "done" and j["id"] == 2:
+                j.update(status="error", error="ERROR: unable to write data: [Errno 28] No space left on device")
+        return out
+
+
+fake = Filling()
+got, it = run([(f"ccccccccca{k}", f"F{k}", "Q") for k in range(1, 5)], fake)
+assert [i["status"] for i in it] == ["done", "error", "error", "error"], it
+assert all("Free" in i["error"] and "space" in i["error"] for i in it[1:]), it
+assert fake.tried == {"ccccccccca1": 1, "ccccccccca2": 1}, "no second try"
+usage, clock = y.shutil.disk_usage, y.time.monotonic
+y.shutil.disk_usage = lambda p: type("U", (), {"free": (600 if ticks[0] < 40 else 90) * 2 ** 20})()
+ticks = [0.0]
+y.time.monotonic = lambda: ticks.__setitem__(0, ticks[0] + 5) or ticks[0]
+got, it = run([(f"ddddddddda{k % 10}", f"G{k}", "Q") for k in range(10)], Fake())
+assert it[0]["status"] == "done" and it[-1]["status"] == "error" and "Not enough space" in it[-1]["error"], it
+y.shutil.disk_usage, y.time.monotonic = usage, clock
+
+# The engine does not start: every song says so, also on the phone, which only sees these reports.
+seen = {}
+y._connect = lambda: (_ for _ in ()).throw(RuntimeError("YT7th did not start"))
+try:
+    y.fetch(["one", "two"], TMP / "lib", on_status=lambda m: None, on_item=lambda i: seen.__setitem__(i["i"], i))
+    raise AssertionError("no error")
+except RuntimeError:
+    assert [(i["status"], i["error"]) for i in seen.values()] == [("error", "YT7th did not start")] * 2, seen
+
+# What a crash left behind goes after a day; nobody else's files do.
+d, lib = TMP / "MyDJ" / "downloads" / "123-456", TMP / "lib"
+(d / "0").mkdir(parents=True)
+mine, fresh, other = lib / ".123-456.part", lib / ".123-789.part", lib / ".notes.part"
+for f in (mine, fresh, other):
+    f.write_bytes(b"x")
+for f in (mine, other, d):
+    os.utime(f, (1e9, 1e9))
+y._sweep(lib)
+assert not d.exists() and not mine.exists() and fresh.exists() and other.exists()
+fresh.unlink(); other.unlink()
+assert not list(lib.glob("*.part"))
 print("ok")

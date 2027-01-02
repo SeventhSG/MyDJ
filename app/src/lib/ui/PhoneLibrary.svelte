@@ -34,7 +34,7 @@
   const rows = $derived.by(() => {
     const q = query.trim().toLowerCase();
     const inside = list ? new Set(app.songsIn(list)) : null;
-    const out = app.tracks.filter((t) => (!inside || inside.has(t.path)) && (!q || t.title.toLowerCase().includes(q) || app.genreOf(t.path).toLowerCase().includes(q)));
+    const out = app.tracks.filter((t) => (!inside || inside.has(t.path)) && (!q || t.title.toLowerCase().includes(q) || (app.genreOf(t.path) || (app.heard[t.path] ?? "")).toLowerCase().includes(q)));
     const text = (a: string, b: string) => a.localeCompare(b, undefined, { sensitivity: "base", numeric: true });
     const by: Record<keyof typeof SORTS, (a: Track, b: Track) => number> = {
       title: (a, b) => text(split(a.title).title, split(b.title).title),

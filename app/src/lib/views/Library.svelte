@@ -3,9 +3,11 @@
   // delete. Each playlist can carry a genre; its songs are tagged with it, so MyDJ keeps a genre
   // together in the set and marks a change of genre with a clean move.
   import { open } from "@tauri-apps/plugin-dialog";
+  import { remix } from "$lib/remix.svelte";
   import { app, titleFromPath, type Playlist } from "../state.svelte";
   import { engine, type Track } from "../engine";
   import { clock } from "../board";
+  import { byCell, byText } from "../lists";
   import PlaylistMenu from "../ui/PlaylistMenu.svelte";
   import FolderPlusIcon from "phosphor-svelte/lib/FolderPlusIcon";
   import FolderIcon from "phosphor-svelte/lib/FolderIcon";
@@ -108,15 +110,17 @@
     return i < 0 ? "" : title.slice(0, i).trim();
   }
 
-  type Row = Track & { genre: string; missing: boolean };
+  type Row = Track & { genre: string; guess: boolean; missing: boolean };
   const rows = $derived.by((): Row[] => {
     const q = query.trim().toLowerCase();
     const g = genreFilter.toLowerCase();
     const out: Row[] = [];
-    for (const p of basePaths) {
+    for (const p of new Set(basePaths)) {
       const t = byPath.get(p);
-      const genre = app.genreOf(p);
-      const row: Row = t ? { ...t, genre, missing: false } : { path: p, title: titleFromPath(p), genre, missing: true };
+      // Without a tag of its own or its playlist's, a song shows the genre MyDJ hears, as a guess.
+      const tag = app.genreOf(p);
+      const genre = tag || (app.heard[p] ?? ""), guess = !tag && !!genre;
+      const row: Row = t ? { ...t, title: t.title || titleFromPath(p), genre, guess, missing: false } : { path: p, title: titleFromPath(p), genre, guess, missing: true };
       if (q && !row.title.toLowerCase().includes(q) && !genre.toLowerCase().includes(q)) continue;
       if (g && genre.toLowerCase() !== g) continue;
       out.push(row);
@@ -135,15 +139,7 @@
         default: return r.duration ?? null; // time
       }
     };
-    const text = (a: string, b: string) => a.localeCompare(b, undefined, { sensitivity: "base", numeric: true });
-    return out.sort((a, b) => {
-      const va = val(a), vb = val(b);
-      // Missing values go last in both directions, so they are settled before the direction applies.
-      if (va === null || vb === null) return va === vb ? 0 : va === null ? 1 : -1;
-      let c = typeof va === "string" && typeof vb === "string" ? text(va, vb) : (va as number) - (vb as number);
-      if (c === 0 && k === "artist") c = text(credit(a.title).title, credit(b.title).title);
-      return c * sortDir;
-    });
+    return out.sort((a, b) => byCell(val(a), val(b), sortDir, k === "artist" ? () => byText(credit(a.title).title, credit(b.title).title) : undefined));
   });
 
   const picked = $derived(new Set(app.selected));
@@ -526,7 +522,7 @@
           <button class="btn" onclick={openYouTube}><DownloadSimpleIcon size={15} /> Get songs</button>
           <button class="btn" disabled={!!app.deckJob} onclick={async () => { const p = await app.importDeck(); if (p) go({ kind: "playlist", id: p.id }); }}
             title="Open a .mydjdeck file made on another PC: its songs and everything MyDJ learned about them">
-            <ArchiveIcon size={15} /> {app.deckJob?.stage === "import" ? (app.deckJob.n ? `Importing ${Math.min(app.deckJob.i + 1, app.deckJob.n)} of ${app.deckJob.n}...` : "Importing...") : "Import deck"}</button>
+            <ArchiveIcon size={15} /> {app.deckJob?.stage === "import" ? "Importing..." : "Import deck"}</button>
         {/if}
         {#if app.timeline && app.newPicks.length}
           <button class="btn primary" onclick={() => app.addToSet()}>Add {app.newPicks.length} to the set</button>
@@ -594,6 +590,7 @@
           {#if cur}<button class="btn" onclick={removePickedHere}><MinusCircleIcon size={14} /> Remove from {cur.name}</button>{/if}
           <input class="input gin" list="genres" placeholder="Genre" bind:value={bulkGenre} onkeydown={(e) => e.key === "Enter" && setPickedGenre()} />
           <button class="btn" onclick={setPickedGenre}>Tag</button>
+          {#if pickedList.length >= 2}<button class="btn" onclick={() => remix.open(pickedList)}>{pickedList.length === 2 ? "Remix these two" : "Find remixes"}</button>{/if}
           <button class="btn ghost" onclick={() => (app.selected = [])}>Clear picks</button>
         </div>
       {/if}
@@ -649,8 +646,9 @@
               <span class="ta" title={t.path}><span class="ta1">{c.title}{#if t.missing}<em class="err"> not on disk</em>{:else if t.error}<em class="err"> could not read</em>{/if}</span><span class="ta2">{c.artist || "Unknown artist"}</span></span>
               <span class="t mh" title={t.path}>{c.title}{#if t.missing}<em class="err"> not on disk</em>{:else if t.error}<em class="err"> could not read</em>{/if}</span>
               <span class="ar mh" title={c.artist}>{c.artist}</span>
-              <input class="gcell mh" list="genres" value={app.settings.songGenre[t.path] ?? ""} placeholder={t.genre || "-"}
-                aria-label={`Genre of ${t.title}`} onchange={(e) => app.setSongGenre([t.path], (e.currentTarget as HTMLInputElement).value)} />
+              <input class="gcell mh" class:guess={t.guess && !app.settings.songGenre[t.path]} list="genres"
+                title={t.guess ? "MyDJ's guess from listening. Type a genre to set your own." : undefined} value={app.settings.songGenre[t.path] ?? ""} placeholder={t.genre || "-"}
+                aria-label={`Genre of ${t.title}${t.guess ? `, MyDJ's guess: ${t.genre}` : ""}`} onchange={(e) => app.setSongGenre([t.path], (e.currentTarget as HTMLInputElement).value)} />
               <span class="mono num">{t.bpm ? t.bpm.toFixed(0) : "-"}</span>
               <span class="mono key">{#if t.camelot}<i style:background={keyHue(t.camelot)}></i>{/if}{t.camelot ?? "-"}</span>
               <span class="mono num mh">{t.duration ? clock(t.duration) : "-"}</span>
@@ -704,7 +702,6 @@
   .nname { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .count { font-size: 11px; color: var(--muted); }
   .chip { height: 18px; padding: 0 6px; font-size: 10px; max-width: 80px; overflow: hidden; text-overflow: ellipsis; }
-  .newin { height: 28px; width: 100%; font-size: 13px; }
   .pad { padding: 4px 8px; margin: 0; }
   .yt { margin: 10px 12px; justify-content: center; }
 
@@ -761,7 +758,8 @@
   .key i { width: 6px; height: 6px; border-radius: 50%; flex: none; }
   .gcell { height: 24px; width: 100%; border: 1px solid transparent; background: transparent; border-radius: var(--radius-sm); padding: 0 6px; font-size: 12px; color: var(--text-2); outline: none; }
   .gcell:hover, .gcell:focus { border-color: var(--line); background: var(--well); color: var(--text); }
-  .gcell::placeholder { color: var(--muted); }
+  .gcell::placeholder { color: var(--text-2); }
+  .gcell.guess::placeholder { color: var(--muted); font-style: italic; opacity: 0.75; }
   .racts { display: flex; justify-content: end; align-items: center; gap: 2px; opacity: 0.85; }
   .err { color: var(--danger); font-style: normal; font-size: 12px; font-weight: 400; }
   .put { min-width: 78px; }
